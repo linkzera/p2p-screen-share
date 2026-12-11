@@ -1,0 +1,115 @@
+import { app, BrowserWindow, desktopCapturer, ipcMain, session } from 'electron';
+import path from 'node:path';
+import { createAudioCaptureAdapter } from './audio';
+import type { StartAudioCaptureOptions, VideoSourceItem } from './audio/types';
+
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
+}
+
+const audioAdapter = createAudioCaptureAdapter();
+let mainWindow: BrowserWindow | null = null;
+
+function createWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 1200,
+    height: 800,
+    minWidth: 920,
+    minHeight: 620,
+    backgroundColor: '#1e1f22',
+    title: 'Salinha P2P — Transmissão de Tela',
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  if (!app.isPackaged) {
+    win.loadURL('http://localhost:5173');
+  } else {
+    win.loadFile(path.join(__dirname, '../../dist/index.html'));
+  }
+
+  win.on('closed', () => {
+    void audioAdapter.stopCapture();
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
+  });
+
+  return win;
+}
+
+app.whenReady().then(() => {
+  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+    const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+    const first = sources[0];
+    if (!first) {
+      callback({});
+      return;
+    }
+    callback({
+      video: first,
+      audio: process.platform === 'win32' ? 'loopback' : undefined,
+    });
+  });
+
+  ipcMain.handle('sources:list-video', async (): Promise<VideoSourceItem[]> => {
+    const sources = await desktopCapturer.getSources({
+      types: ['screen', 'window'],
+      thumbnailSize: { width: 320, height: 180 },
+      fetchWindowIcons: false,
+    });
+
+    return sources.map((source) => ({
+      id: source.id,
+      name: source.name,
+      kind: source.id.startsWith('screen:') ? 'screen' : 'window',
+      thumbnailDataUrl: source.thumbnail.toDataURL(),
+    }));
+  });
+
+  ipcMain.handle('sources:list-audio', async () => {
+    return audioAdapter.listSources();
+  });
+
+  ipcMain.handle('audio:start', async (_event, options: StartAudioCaptureOptions) => {
+    await audioAdapter.startCapture(
+      options,
+      (chunk) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('audio:pcm-chunk', chunk);
+        }
+      },
+      (err) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('audio:error', err.message);
+        }
+      },
+    );
+  });
+
+  ipcMain.handle('audio:stop', async () => {
+    await audioAdapter.stopCapture();
+  });
+
+  mainWindow = createWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      mainWindow = createWindow();
+    }
+  });
+});
+
+app.on('before-quit', () => {
+  void audioAdapter.stopCapture();
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});

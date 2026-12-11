@@ -1,0 +1,283 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type {
+  AudioCaptureMode,
+  AudioSourcesInfo,
+  VideoSourceItem,
+} from '../../../main/audio/types';
+
+export type QualityPreset = '720p30' | '1080p30' | '1080p60';
+
+export interface CaptureSelection {
+  videoSource: VideoSourceItem;
+  audioMode: AudioCaptureMode;
+  appIndex?: number;
+  quality: QualityPreset;
+}
+
+interface SourcePickerModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  onConfirm: (selection: CaptureSelection) => void;
+}
+
+function findMatchingAppIndex(
+  windowTitle: string,
+  audioInfo: AudioSourcesInfo | null,
+): number | undefined {
+  if (!audioInfo || audioInfo.apps.length === 0) return undefined;
+  const normalizedTitle = windowTitle.toLowerCase();
+  const match = audioInfo.apps.find((app) => {
+    const appName = app.appName.toLowerCase();
+    const binary = app.binary?.toLowerCase() ?? '';
+    return (
+      (appName.length > 2 && normalizedTitle.includes(appName)) ||
+      (binary.length > 2 && normalizedTitle.includes(binary))
+    );
+  });
+  return match?.index ?? audioInfo.apps[0]?.index;
+}
+
+export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerModalProps) {
+  const [tab, setTab] = useState<'screen' | 'window'>('screen');
+  const [videoSources, setVideoSources] = useState<VideoSourceItem[]>([]);
+  const [audioInfo, setAudioInfo] = useState<AudioSourcesInfo | null>(null);
+  const [selectedSourceId, setSelectedSourceId] = useState<string>('');
+  const [audioMode, setAudioMode] = useState<AudioCaptureMode>('system');
+  const [selectedAppIndex, setSelectedAppIndex] = useState<number | undefined>(undefined);
+  const [quality, setQuality] = useState<QualityPreset>('1080p30');
+  const [loading, setLoading] = useState(false);
+
+  const loadSources = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [videos, audio] = await Promise.all([
+        window.electronAPI.listVideoSources(),
+        window.electronAPI.listAudioSources(),
+      ]);
+      setVideoSources(videos);
+      setAudioInfo(audio);
+
+      setSelectedSourceId((prev) => {
+        if (prev && videos.some((v) => v.id === prev)) return prev;
+        return videos.find((v) => v.kind === 'screen')?.id ?? videos[0]?.id ?? '';
+      });
+
+      if (audio.apps.length > 0) {
+        setSelectedAppIndex((prev) =>
+          prev !== undefined && audio.apps.some((a) => a.index === prev)
+            ? prev
+            : audio.apps[0]?.index,
+        );
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isOpen) {
+      void loadSources();
+    }
+  }, [isOpen, loadSources]);
+
+  const filteredSources = useMemo(
+    () => videoSources.filter((s) => s.kind === tab),
+    [videoSources, tab],
+  );
+
+  const selectedSource = useMemo(
+    () => videoSources.find((s) => s.id === selectedSourceId) ?? null,
+    [videoSources, selectedSourceId],
+  );
+
+  const handleSelectSource = (source: VideoSourceItem) => {
+    setSelectedSourceId(source.id);
+    if (source.kind === 'screen') {
+      setAudioMode(audioInfo?.supportsSystemAudio ? 'system' : 'none');
+    } else {
+      if (audioInfo?.supportsAppIsolation && audioInfo.apps.length > 0) {
+        setAudioMode('app');
+        setSelectedAppIndex(findMatchingAppIndex(source.name, audioInfo));
+      } else if (audioInfo?.supportsSystemAudio) {
+        setAudioMode('system');
+      } else {
+        setAudioMode('none');
+      }
+    }
+  };
+
+  if (!isOpen) return null;
+
+  const canConfirm =
+    selectedSource !== null &&
+    (audioMode !== 'app' || selectedAppIndex !== undefined);
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-card">
+        <div className="modal-header">
+          <h2>Selecionar Tela ou Aplicativo</h2>
+          <button className="btn btn-secondary" onClick={onClose}>
+            Cancelar
+          </button>
+        </div>
+
+        <div className="tabs-row">
+          <div className="tabs">
+            <button
+              className={`tab-btn ${tab === 'screen' ? 'active' : ''}`}
+              onClick={() => setTab('screen')}
+            >
+              Telas ({videoSources.filter((s) => s.kind === 'screen').length})
+            </button>
+            <button
+              className={`tab-btn ${tab === 'window' ? 'active' : ''}`}
+              onClick={() => setTab('window')}
+            >
+              Janelas ({videoSources.filter((s) => s.kind === 'window').length})
+            </button>
+          </div>
+          <button
+            className="btn btn-secondary"
+            onClick={() => void loadSources()}
+            disabled={loading}
+          >
+            {loading ? 'Atualizando...' : 'Atualizar'}
+          </button>
+        </div>
+
+        <div className="sources-grid">
+          {filteredSources.map((source) => (
+            <button
+              key={source.id}
+              type="button"
+              className={`source-tile ${source.id === selectedSourceId ? 'selected' : ''}`}
+              onClick={() => handleSelectSource(source)}
+            >
+              <img src={source.thumbnailDataUrl} alt={source.name} />
+              <span className="source-name" title={source.name}>
+                {source.name}
+              </span>
+            </button>
+          ))}
+          {filteredSources.length === 0 && (
+            <div className="video-placeholder">
+              Nenhuma fonte disponível nesta aba.
+            </div>
+          )}
+        </div>
+
+        <div className="audio-panel">
+          <span className="field-label">Captura de Áudio</span>
+          <div className="radio-row">
+            <label className="radio-chip">
+              <input
+                type="radio"
+                name="audioMode"
+                checked={audioMode === 'none'}
+                onChange={() => setAudioMode('none')}
+              />
+              Sem áudio
+            </label>
+
+            <label
+              className={`radio-chip ${!audioInfo?.supportsSystemAudio ? 'disabled' : ''}`}
+            >
+              <input
+                type="radio"
+                name="audioMode"
+                disabled={!audioInfo?.supportsSystemAudio}
+                checked={audioMode === 'system'}
+                onChange={() => setAudioMode('system')}
+              />
+              Áudio do sistema inteiro
+            </label>
+
+            <label
+              className={`radio-chip ${!audioInfo?.supportsAppIsolation ? 'disabled' : ''}`}
+            >
+              <input
+                type="radio"
+                name="audioMode"
+                disabled={!audioInfo?.supportsAppIsolation}
+                checked={audioMode === 'app'}
+                onChange={() => setAudioMode('app')}
+              />
+              Áudio isolado por aplicativo
+            </label>
+          </div>
+
+          {audioMode === 'app' && (
+            <div className="field-group">
+              <label className="field-label" htmlFor="app-audio-select">
+                Aplicativo com áudio ativo (PipeWire)
+              </label>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <select
+                  id="app-audio-select"
+                  className="select"
+                  value={selectedAppIndex ?? ''}
+                  onChange={(e) => setSelectedAppIndex(Number(e.target.value))}
+                >
+                  {audioInfo?.apps.length === 0 && (
+                    <option value="">Nenhum app reproduzindo áudio no momento</option>
+                  )}
+                  {audioInfo?.apps.map((app) => (
+                    <option key={app.index} value={app.index}>
+                      {app.appName}
+                      {app.mediaName ? ` — ${app.mediaName}` : ''} (#{app.index})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void loadSources()}
+                >
+                  Recarregar
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="field-group">
+          <label className="field-label" htmlFor="quality-select">
+            Qualidade da Transmissão
+          </label>
+          <select
+            id="quality-select"
+            className="select"
+            value={quality}
+            onChange={(e) => setQuality(e.target.value as QualityPreset)}
+          >
+            <option value="720p30">720p — 30 FPS (menor consumo)</option>
+            <option value="1080p30">1080p — 30 FPS (recomendado)</option>
+            <option value="1080p60">1080p — 60 FPS (alta fluidez)</option>
+          </select>
+        </div>
+
+        <div className="modal-footer">
+          <button className="btn btn-secondary" onClick={onClose}>
+            Cancelar
+          </button>
+          <button
+            className="btn btn-primary"
+            disabled={!canConfirm}
+            onClick={() => {
+              if (!selectedSource) return;
+              onConfirm({
+                videoSource: selectedSource,
+                audioMode,
+                appIndex: audioMode === 'app' ? selectedAppIndex : undefined,
+                quality,
+              });
+            }}
+          >
+            Iniciar Transmissão
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
