@@ -12,6 +12,7 @@
     "build": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/signaling run build && npm --workspace=@p2p/desktop run build",
     "dist:linux": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/desktop run dist:linux",
     "dist:win": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/desktop run dist:win",
+    "dist:mac": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/desktop run dist:mac",
     "typecheck": "npm --workspace=@p2p/shared run typecheck && npm --workspace=@p2p/signaling run typecheck && npm --workspace=@p2p/desktop run typecheck",
     "test": "npm --workspace=@p2p/shared run test && npm --workspace=@p2p/signaling run test && npm --workspace=@p2p/desktop run test"
   },
