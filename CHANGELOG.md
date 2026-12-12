@@ -2,6 +2,11 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.3.4
+
+- Barra de menu padrão do Electron (File/Edit/View/Window) removida em todos os sistemas: a janela abre direto na interface do Salinha P2P, sem a faixa de menu no topo (Windows/Linux) nem na barra superior do sistema (macOS).
+- Atalhos de edição preservados sem o menu: copiar, recortar, colar, selecionar tudo e desfazer/refazer (Cmd/Ctrl) continuam funcionando nos campos, assim como Cmd+Q para sair no macOS.
+
 ## v0.3.3
 
 - Visual renovado: ícones nas ações, sistema de cores/estados consistente, foco de teclado visível em todos os controles, scrollbars discretas no tema escuro e respeito a `prefers-reduced-motion`.
