@@ -485,22 +485,34 @@ export class RoomPeerManager {
   }
 
   /**
-   * Applies the receiver's pause state to outbound video. Disabling the
-   * sender's video track stops screen frames from being sent to a peer who
-   * hid this stream, saving bandwidth on both sides.
+   * Applies the receiver's pause state to ONE outbound video sender via its
+   * encoding `active` flag. The same MediaStreamTrack object is shared by
+   * every outbound RTCPeerConnection — toggling `track.enabled` would pause
+   * the stream for ALL peers (and the local preview), so it must never be
+   * used for per-receiver pausing.
    */
   private applyPausedOutboundState(targetPeerId: string): void {
     const entry = this.outboundPeers.get(targetPeerId);
     if (!entry || typeof entry.pc.getSenders !== 'function') return;
-    const enabled = !this.pausedOutboundPeers.has(targetPeerId);
-    try {
-      for (const sender of entry.pc.getSenders()) {
-        if (sender.track?.kind === 'video') {
-          sender.track.enabled = enabled;
-        }
+    const active = !this.pausedOutboundPeers.has(targetPeerId);
+    for (const sender of entry.pc.getSenders()) {
+      if (sender.track?.kind !== 'video') continue;
+      if (
+        typeof sender.getParameters !== 'function' ||
+        typeof sender.setParameters !== 'function'
+      ) {
+        continue;
       }
-    } catch {
-      // Sender/track access can fail while the connection is closing.
+      try {
+        const params = sender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0] = { ...params.encodings[0], active };
+        void Promise.resolve(sender.setParameters(params)).catch(() => {});
+      } catch {
+        // Sender parameters can be inaccessible while the connection closes.
+      }
     }
   }
 

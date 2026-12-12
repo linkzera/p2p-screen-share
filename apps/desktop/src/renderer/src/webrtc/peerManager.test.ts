@@ -464,23 +464,65 @@ describe('RoomPeerManager', () => {
     expect(onLocalTrackEnded).toHaveBeenCalledTimes(1);
   });
 
-  it('pauses only the video sender track when the receiver hides this stream', async () => {
+  it('pauses only the hiding peer sender encoding, never the shared track or other peers', async () => {
     const manager = new RoomPeerManager({ send: () => {} }, 'local-1', {
       onRemoteStream: vi.fn(),
       onRemoteStreamRemoved: vi.fn(),
     });
 
-    manager.setInitialPeers(['peer-a']);
+    manager.setInitialPeers(['peer-a', 'peer-b']);
     const videoTrack = { id: 'v1', kind: 'video' as const, stop: vi.fn(), enabled: true };
     const audioTrack = { id: 'a1', kind: 'audio' as const, stop: vi.fn(), enabled: true };
     manager.setLocalStream(new MockMediaStream([videoTrack, audioTrack]) as unknown as MediaStream);
     await flushMicrotasks();
+    await flushMicrotasks();
+
+    // Both outbound PCs share the SAME track objects (like in a browser);
+    // each has its own RTCRtpSender with independent parameters.
+    const makeVideoSender = () => {
+      let params: RTCRtpSendParameters = {
+        transactionId: 'tx',
+        codecs: [],
+        headerExtensions: [],
+        rtcp: {},
+        encodings: [{ active: true }],
+      };
+      return {
+        track: videoTrack,
+        getParameters: () => params,
+        setParameters: vi.fn(async (next: RTCRtpSendParameters) => {
+          params = next;
+        }),
+      };
+    };
+    const senderA = makeVideoSender();
+    const senderB = makeVideoSender();
+    const pcA = MockRTCPeerConnection.instances[0]!;
+    const pcB = MockRTCPeerConnection.instances[1]!;
+    (pcA as unknown as { getSenders: () => unknown[] }).getSenders = () => [senderA];
+    (pcB as unknown as { getSenders: () => unknown[] }).getSenders = () => [senderB];
 
     manager.handleReceiverState('peer-a', 'local-1', false);
-    expect(videoTrack.enabled).toBe(false);
+
+    expect(senderA.setParameters).toHaveBeenCalledWith(
+      expect.objectContaining({
+        encodings: [expect.objectContaining({ active: false })],
+      }),
+    );
+    expect(senderB.setParameters).not.toHaveBeenCalled();
+    expect(videoTrack.enabled).toBe(true);
     expect(audioTrack.enabled).toBe(true);
 
+    // Another peer unpausing must not affect peer-a's paused sender either.
+    manager.handleReceiverState('peer-b', 'local-1', true);
+    expect(senderA.setParameters).toHaveBeenCalledTimes(1);
+
     manager.handleReceiverState('peer-a', 'local-1', true);
+    expect(senderA.setParameters).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        encodings: [expect.objectContaining({ active: true })],
+      }),
+    );
     expect(videoTrack.enabled).toBe(true);
   });
 
