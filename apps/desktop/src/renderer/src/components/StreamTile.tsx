@@ -82,8 +82,16 @@ export const StreamTile = memo(function StreamTile({
           <span className="stream-tile-name" title={label}>
             {label}
           </span>
-          {audioBadge && <span className="status-pill">{audioBadge}</span>}
-          {statusText && <span className="status-pill">{statusText}</span>}
+          {audioBadge && (
+            <span className="status-pill" title={audioBadge}>
+              {audioBadge}
+            </span>
+          )}
+          {statusText && (
+            <span className="status-pill" title={statusText}>
+              {statusText}
+            </span>
+          )}
         </div>
         <div className="stream-tile-actions">
           {isLocal && (
