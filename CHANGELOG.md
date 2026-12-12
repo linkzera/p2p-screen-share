@@ -2,6 +2,10 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.3.7
+
+- Correção ao iniciar ou trocar a transmissão já dentro de uma sala: clicar em **Iniciar Transmissão** voltou a atualizar o estado local de transmissão (exibindo a prévia, os controles de troca/parada e o indicador ao vivo), e falhas ao trocar de fonte voltam a reverter o estado corretamente.
+
 ## v0.3.6
 
 - Abertura do AppImage no Linux voltou a ser rápida: o build deixou de usar `compression: "maximum"` (squashfs XZ com blocos de 1 MiB), que reduzia o download para ~102 MB mas fazia o app levar vários segundos a mais para carregar. O padrão (gzip) adiciona ~25 MB ao AppImage e mantém o script de build como estava até a 0.3.2.
