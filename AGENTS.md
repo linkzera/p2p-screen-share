@@ -16,21 +16,19 @@
 - `apps/desktop/src/main/` — processo main Electron: `index.ts` (janela, IPC, display-media), `ipcValidation.ts` (validação de payloads IPC), `navigation.ts` (CSP, guarda de navegação, resolução de fonte sem fallback), `logger.ts` (arquivo rotativo), `updater.ts` (electron-updater), `hardwareAccel.ts`, `audio/` (adapters Linux/Windows/fallback, `captureWatchdog.ts`, parsers).
 - `apps/desktop/src/preload/index.ts` — única ponte `contextBridge` (`window.electronAPI`).
 - `apps/desktop/src/renderer/src/` — UI React: `App.tsx` (lobby/stage), `hooks/useRoomSession.ts` (sessão de sala/sinalização/WebRTC), `hooks/useUpdateStatus.ts`, `webrtc/` (`signalingClient.ts` com backoff+jitter, `peerManager.ts` com TURN via `VITE_ICE_SERVERS`, recuperação ICE e pausa por receiver via sender), `audio/`, `components/`, `storage/` (histórico/preferências/`localStorage`).
-- `scripts/` — `sync-version.mjs`, `generate-release-notes.mjs`. Releases publicados no repo externo `linkzera/salinha-p2p-releases` (ver `apps/desktop/package.json > build.publish`).
+- `scripts/` e `apps/desktop/scripts/` — `sync-version.mjs`, `generate-release-notes.mjs`, `build-win-audio.mjs` (helper C++ WASAPI). Releases publicados em `linkzera/salinha-p2p-releases` (`apps/desktop/package.json > build.publish`).
+- `vitest.config.ts` — configuração e thresholds de cobertura por workspace (`packages/shared`, `apps/signaling`, `apps/desktop`).
 
 ## 3. Comandos Oficiais de Validação
 
-Na raiz, nesta ordem (mesma do CI em `.github/workflows/ci.yml`):
-
-```bash
-npm run version:check
-npm run lint
-npm run format:check    # corrige com: npm run format
-npm run typecheck
-npm run test:coverage   # thresholds por workspace em vitest.config.ts
-npm run build
-npm test                # sem coverage, mais rápido
-```
+- **Rápida** (por arquivo/workspace alterado):
+  - `npx prettier --check <arquivos>` e `npx eslint <arquivos>`
+  - `npm --workspace=@p2p/<pkg> run typecheck` e `npm --workspace=@p2p/<pkg> run test` (rode `npm --workspace=@p2p/shared run build` antes se `@p2p/shared` mudou)
+- **Padrão** (ordem do CI em `.github/workflows/ci.yml`):
+  - `npm run version:check` → `npm run lint` → `npm run format:check` (`npm run format` corrige) → `npm run typecheck` → `npm run test:coverage` → `npm run build` (ou `npm test` sem coverage)
+- **Crítica** (mudanças de protocolo, signaling, IPC, CSP, auth ou release):
+  - Gates **Padrão** + checagem de compatibilidade (`PROTOCOL_VERSION`, limites/parsers nos dois lados, sincronia CSP `renderer/index.html` ↔ `navigation.ts`) + revisão independente (Seção 6).
+- _Nota de validação:_ todos os 6 gates Padrão (`sync-version`, `eslint`, `prettier`, `tsc`, `vitest --coverage`, `vite build`) foram validados localmente via binários em `node_modules/.bin`.
 
 ## 4. Arquitetura, Contratos e Regras de Negócio
 
@@ -47,10 +45,16 @@ npm test                # sem coverage, mais rápido
 - Nunca logar senhas de sala, tokens ou SDP completo; diagnóstico copiável (`renderer/src/log.ts`) não inclui senha.
 - Servidor público deve rodar atrás de `wss://`; limitar `maxPayload`/rate-limit ao mudar o relay.
 - Releases desktop **sem assinatura de código** (`CSC_IDENTITY_AUTO_DISCOVERY=false` no CI) — não remover esse fato da documentação.
-- Não commitar `dist/`, `release/`, `.env` (já no `.gitignore`); URL pública padrão entra via `VITE_SIGNALING_URL` (variável do GitHub em releases por tag).
+- Não commitar `dist/`, `release/`, `.env` (já no `.gitignore`).
+- **Variáveis de ambiente (nomes e finalidade apenas; nunca expor valores):**
+  - Build desktop: `VITE_SIGNALING_URL` (URL padrão `wss://`/`ws://`, obrigatória em tags `v*`), `VITE_ICE_SERVERS` (JSON opcional de TURN/STUN).
+  - Signaling runtime: `PORT`, `HOST`, `TRUST_PROXY` (`1` apenas atrás de proxy confiável).
+  - Desktop Linux/CI: `SALINHA_DISABLE_HW_ACCEL` (`1` desativa VA-API), `CSC_IDENTITY_AUTO_DISCOVERY` (`false` no CI), `RELEASES_REPO_TOKEN` (secret do Actions para publicar releases).
 
 ## 6. Infraestrutura de IA do Repositório
 
-- Cada tarefa com edição roda em `git worktree` próprio e é removida ao concluir, sem comandos destrutivos de git.
-- Validação proporcional: testes do workspace afetado primeiro; gates completos (seção 3) antes de concluir qualquer mudança em protocolo, signaling, segurança ou build.
-- Delegação só com ganho líquido (leitura paralela/revisão); mudanças de médio/alto risco merecem revisão independente do diff contra os critérios de aceitação.
+- **Isolamento:** cada tarefa com edição roda em `git worktree` próprio e é removida ao concluir, sem comandos destrutivos de Git.
+- **Hook de guarda (`.agents/hooks.json`):** `PreToolUse` (`matcher: "run_command"`, timeout `5s`) executa `node ./hooks/pretool-guard.mjs` para bloquear comandos destrutivos de Git e leitura direta de `.env`/`.env.local`.
+- **Validação proporcional:** aplicar nível Rápida durante iteração e Padrão/Crítica antes de concluir.
+- **Revisor Independente (contexto isolado, somente leitura):** obrigatório em mudanças de médio/alto risco (protocolo, signaling, IPC, CSP, senha/auth, build/release). Tiers de modelo: `flash`/`flash_lite` para leitura/exploração, `inherit` para implementação, `pro` para revisão crítica.
+  - **Contrato de saída:** `fatos`, `evidências`, `blocking_issues`, `non_blocking_issues`, `verdict` (`approved` | `changes_requested`) e `próximo_passo`.
