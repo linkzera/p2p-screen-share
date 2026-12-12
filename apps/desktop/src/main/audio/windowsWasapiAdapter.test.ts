@@ -5,6 +5,7 @@ vi.mock('electron', () => ({
 }));
 
 import {
+  buildExcludeAppArgs,
   buildWindowsCaptureArgs,
   extractHwndFromVideoSourceId,
   parseWindowsAudioApps,
@@ -68,6 +69,7 @@ describe('windowsWasapiAdapter', () => {
     expect(buildWindowsCaptureArgs({ mode: 'system' }, 9999)).toEqual([
       '--capture-exclude-pid',
       '9999',
+      ...buildExcludeAppArgs(),
     ]);
 
     expect(buildWindowsCaptureArgs({ mode: 'app', pid: '4120', appIndex: 4120 }, 9999)).toEqual([

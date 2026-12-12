@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import { app } from 'electron';
+import { ECHO_EXCLUDED_APP_TOKENS, isEchoExcludedApp } from './excludedApps';
 import type {
   AppAudioSource,
   AudioCaptureAdapter,
@@ -75,12 +76,16 @@ export function parseWindowsAudioApps(stdout: string): AppAudioSource[] {
   return apps;
 }
 
+export function buildExcludeAppArgs(): string[] {
+  return ECHO_EXCLUDED_APP_TOKENS.flatMap((token) => ['--exclude-app', token]);
+}
+
 export function buildWindowsCaptureArgs(
   options: StartAudioCaptureOptions,
   selfPid: number,
 ): string[] {
   if (options.mode === 'system') {
-    return ['--capture-exclude-pid', String(selfPid)];
+    return ['--capture-exclude-pid', String(selfPid), ...buildExcludeAppArgs()];
   }
 
   const pid = options.pid?.trim();
@@ -141,14 +146,22 @@ export class WindowsWasapiAudioAdapter implements AudioCaptureAdapter {
     try {
       const { stdout } = await execFileAsync(
         this.getHelperPath(),
-        ['--list', '--exclude-pid', String(process.pid)],
+        ['--list', '--exclude-pid', String(process.pid), ...buildExcludeAppArgs()],
         {
           timeout: 4000,
           maxBuffer: 4 * 1024 * 1024,
           windowsHide: true,
         },
       );
-      apps = parseWindowsAudioApps(stdout);
+      apps = parseWindowsAudioApps(stdout).filter(
+        (item) =>
+          !isEchoExcludedApp({
+            appName: item.appName,
+            binary: item.binary,
+            pid: item.pid,
+            selfPid: process.pid,
+          }),
+      );
     } catch {
       apps = [];
     }

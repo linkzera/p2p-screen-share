@@ -206,6 +206,12 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
             </span>
           )}
 
+          {audioMode === 'system' && audioInfo?.captureMethod === 'pcm-ipc' && (
+            <span className="field-label" style={{ opacity: 0.8 }}>
+              Discord, Vesktop e Salinha são removidos automaticamente do áudio para evitar eco.
+            </span>
+          )}
+
           {audioMode === 'app' && (
             <div className="field-group">
               <label className="field-label" htmlFor="app-audio-select">

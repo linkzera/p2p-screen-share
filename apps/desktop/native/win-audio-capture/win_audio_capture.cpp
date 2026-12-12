@@ -25,12 +25,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -148,6 +152,109 @@ std::map<DWORD, DWORD> buildParentPidMap() {
   }
   CloseHandle(snap);
   return parents;
+}
+
+bool isExcludedBinaryName(const std::string& binary, const std::vector<std::string>& excludedTokens) {
+  if (binary.empty() || excludedTokens.empty()) return false;
+  std::string normalized = toLowerAscii(stripExeSuffix(binary));
+  for (const auto& token : excludedTokens) {
+    if (!token.empty() && normalized.find(toLowerAscii(token)) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isProcessOrAncestorExcluded(DWORD pid,
+                                 DWORD excludePid,
+                                 const std::vector<std::string>& excludedTokens,
+                                 const std::map<DWORD, DWORD>& parentMap) {
+  if (pid == 0) return false;
+  DWORD cursor = pid;
+  for (int depth = 0; depth < 10 && cursor != 0; ++depth) {
+    if (excludePid != 0 && cursor == excludePid) {
+      return true;
+    }
+    if (!excludedTokens.empty()) {
+      std::string bin = getProcessBinaryName(cursor);
+      if (isExcludedBinaryName(bin, excludedTokens)) {
+        return true;
+      }
+    }
+    auto it = parentMap.find(cursor);
+    if (it == parentMap.end() || it->second == 0 || it->second == cursor) {
+      break;
+    }
+    cursor = it->second;
+  }
+  return false;
+}
+
+bool hasAnyThirdPartyExcludedProcessRunning(DWORD selfPid,
+                                            const std::vector<std::string>& excludedTokens,
+                                            const std::map<DWORD, DWORD>& parentMap) {
+  if (excludedTokens.empty()) return false;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return false;
+
+  bool found = false;
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  if (Process32FirstW(snap, &entry)) {
+    do {
+      DWORD pid = entry.th32ProcessID;
+      if (pid == 0 || pid == selfPid) continue;
+
+      // Check whether this process is part of our own process tree.
+      bool isOwnTree = false;
+      DWORD cursor = pid;
+      for (int depth = 0; depth < 10 && cursor != 0; ++depth) {
+        if (cursor == selfPid) {
+          isOwnTree = true;
+          break;
+        }
+        auto it = parentMap.find(cursor);
+        if (it == parentMap.end() || it->second == 0 || it->second == cursor) {
+          break;
+        }
+        cursor = it->second;
+      }
+      if (isOwnTree) continue;
+
+      std::string exeName = wideToUtf8(entry.szExeFile);
+      if (isExcludedBinaryName(exeName, excludedTokens)) {
+        found = true;
+        break;
+      }
+    } while (Process32NextW(snap, &entry));
+  }
+
+  CloseHandle(snap);
+  return found;
+}
+
+DWORD resolveRootAudioPid(DWORD audioPid, const std::map<DWORD, DWORD>& parentMap) {
+  if (audioPid == 0) return 0;
+  std::string audioBinaryLower = toLowerAscii(getProcessBinaryName(audioPid));
+  if (audioBinaryLower.empty()) return audioPid;
+
+  DWORD rootPid = audioPid;
+  DWORD cursor = audioPid;
+  for (int depth = 0; depth < 8; ++depth) {
+    auto it = parentMap.find(cursor);
+    if (it == parentMap.end() || it->second == 0 || it->second == cursor) {
+      break;
+    }
+    DWORD parentPid = it->second;
+    std::string parentBinaryLower = toLowerAscii(getProcessBinaryName(parentPid));
+    if (parentBinaryLower == audioBinaryLower) {
+      rootPid = parentPid;
+      cursor = parentPid;
+    } else {
+      break;
+    }
+  }
+  return rootPid;
 }
 
 struct UwpChildSearch {
@@ -289,7 +396,7 @@ struct AppListItem {
   bool hasAudio = false;
 };
 
-int runListCommand(DWORD excludePid) {
+int runListCommand(DWORD excludePid, const std::vector<std::string>& excludedTokens) {
   std::vector<WindowEntry> windows;
   EnumWindows(enumTopLevelWindows, reinterpret_cast<LPARAM>(&windows));
 
@@ -309,7 +416,9 @@ int runListCommand(DWORD excludePid) {
   };
 
   for (const auto& win : windows) {
-    if (win.pid == 0 || win.pid == excludePid) continue;
+    if (win.pid == 0 || isProcessOrAncestorExcluded(win.pid, excludePid, excludedTokens, parentMap)) {
+      continue;
+    }
     AppListItem& item = ensureItem(win.pid);
     if (item.mediaName.empty()) {
       item.mediaName = win.title;
@@ -322,7 +431,9 @@ int runListCommand(DWORD excludePid) {
   // Associate child audio sessions (e.g. Chromium utility/renderer subprocesses) with
   // the ancestor process that owns a visible window with the same executable name.
   for (DWORD audioPid : audioPids) {
-    if (audioPid == 0 || audioPid == excludePid) continue;
+    if (audioPid == 0 || isProcessOrAncestorExcluded(audioPid, excludePid, excludedTokens, parentMap)) {
+      continue;
+    }
     std::string audioBinaryLower = toLowerAscii(getProcessBinaryName(audioPid));
 
     DWORD matchedAncestor = 0;
@@ -344,7 +455,7 @@ int runListCommand(DWORD excludePid) {
     }
 
     DWORD targetPid = matchedAncestor != 0 ? matchedAncestor : audioPid;
-    if (targetPid == excludePid) continue;
+    if (isProcessOrAncestorExcluded(targetPid, excludePid, excludedTokens, parentMap)) continue;
     AppListItem& item = ensureItem(targetPid);
     item.hasAudio = true;
   }
@@ -723,10 +834,441 @@ int runCaptureCommand(DWORD targetPid, bool includeTree) {
 
 } // namespace
 
+class LoopbackSession {
+ public:
+  LoopbackSession(DWORD targetPid, bool includeTree, HANDLE globalStopEvent)
+      : m_targetPid(targetPid), m_includeTree(includeTree), m_globalStopEvent(globalStopEvent) {}
+
+  ~LoopbackSession() { stop(); }
+
+  LoopbackSession(const LoopbackSession&) = delete;
+  LoopbackSession& operator=(const LoopbackSession&) = delete;
+
+  void start() {
+    if (m_started) return;
+    m_localStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!m_localStopEvent) {
+      m_failed.store(true);
+      return;
+    }
+    m_started = true;
+    m_thread = std::thread(&LoopbackSession::runLoop, this);
+  }
+
+  void stop() {
+    if (!m_started) return;
+    if (m_localStopEvent) {
+      SetEvent(m_localStopEvent);
+    }
+    if (m_thread.joinable()) {
+      m_thread.join();
+    }
+    if (m_localStopEvent) {
+      CloseHandle(m_localStopEvent);
+      m_localStopEvent = nullptr;
+    }
+    m_started = false;
+  }
+
+  void drainInto(std::vector<float>& out, size_t maxSamples) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const size_t count = std::min(maxSamples, m_samples.size());
+    out.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      out[i] = m_samples.front();
+      m_samples.pop_front();
+    }
+  }
+
+  void drainAll(std::vector<float>& out) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    out.assign(m_samples.begin(), m_samples.end());
+    m_samples.clear();
+  }
+
+  bool hasFailed() const { return m_failed.load(); }
+
+ private:
+  static constexpr size_t kMaxBufferedSamples = kSampleRate * kChannels / 4; // 250 ms
+
+  void pushSamples(const float* data, size_t count) {
+    if (count == 0) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (size_t i = 0; i < count; ++i) {
+      if (m_samples.size() >= kMaxBufferedSamples) {
+        m_samples.pop_front();
+      }
+      m_samples.push_back(data[i]);
+    }
+  }
+
+  void runLoop() {
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool shouldUninit = SUCCEEDED(hrCo);
+
+    HANDLE hActivateEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE hSampleEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!hActivateEvent || !hSampleEvent) {
+      if (hActivateEvent) CloseHandle(hActivateEvent);
+      if (hSampleEvent) CloseHandle(hSampleEvent);
+      if (shouldUninit) CoUninitialize();
+      m_failed.store(true);
+      return;
+    }
+
+    AUDIOCLIENT_ACTIVATION_PARAMS activationParams{};
+    activationParams.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    activationParams.ProcessLoopbackParams.TargetProcessId = m_targetPid;
+    activationParams.ProcessLoopbackParams.ProcessLoopbackMode =
+        m_includeTree ? PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                      : PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+
+    PROPVARIANT activateProp{};
+    activateProp.vt = VT_BLOB;
+    activateProp.blob.cbSize = sizeof(activationParams);
+    activateProp.blob.pBlobData = reinterpret_cast<BYTE*>(&activationParams);
+
+    auto* handler = new ProcessLoopbackActivationHandler(hActivateEvent);
+    IActivateAudioInterfaceAsyncOperation* asyncOp = nullptr;
+
+    HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+                                             __uuidof(IAudioClient), &activateProp, handler,
+                                             &asyncOp);
+    if (FAILED(hr)) {
+      handler->Release();
+      CloseHandle(hSampleEvent);
+      CloseHandle(hActivateEvent);
+      if (shouldUninit) CoUninitialize();
+      m_failed.store(true);
+      return;
+    }
+
+    HANDLE activateWaitHandles[3] = {hActivateEvent, m_localStopEvent, m_globalStopEvent};
+    DWORD waitRes = WaitForMultipleObjects(3, activateWaitHandles, FALSE, 10000);
+    if (asyncOp) {
+      asyncOp->Release();
+      asyncOp = nullptr;
+    }
+
+    if (waitRes != WAIT_OBJECT_0) {
+      handler->Release();
+      CloseHandle(hSampleEvent);
+      CloseHandle(hActivateEvent);
+      if (shouldUninit) CoUninitialize();
+      if (waitRes == WAIT_TIMEOUT) {
+        m_failed.store(true);
+      }
+      return;
+    }
+
+    IAudioClient* audioClient = handler->detachAudioClient();
+    HRESULT activateHr = handler->activateHr();
+    handler->Release();
+
+    if (!audioClient || FAILED(activateHr)) {
+      if (audioClient) audioClient->Release();
+      CloseHandle(hSampleEvent);
+      CloseHandle(hActivateEvent);
+      if (shouldUninit) CoUninitialize();
+      m_failed.store(true);
+      return;
+    }
+
+    WAVEFORMATEX floatFormat{};
+    floatFormat.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    floatFormat.nChannels = kChannels;
+    floatFormat.nSamplesPerSec = kSampleRate;
+    floatFormat.wBitsPerSample = 32;
+    floatFormat.nBlockAlign = (kChannels * 32) / 8;
+    floatFormat.nAvgBytesPerSec = kSampleRate * floatFormat.nBlockAlign;
+    floatFormat.cbSize = 0;
+
+    WAVEFORMATEX pcm16Format{};
+    pcm16Format.wFormatTag = WAVE_FORMAT_PCM;
+    pcm16Format.nChannels = kChannels;
+    pcm16Format.nSamplesPerSec = kSampleRate;
+    pcm16Format.wBitsPerSample = 16;
+    pcm16Format.nBlockAlign = (kChannels * 16) / 8;
+    pcm16Format.nAvgBytesPerSec = kSampleRate * pcm16Format.nBlockAlign;
+    pcm16Format.cbSize = 0;
+
+    const REFERENCE_TIME bufferDuration = 200000; // 20 ms
+    bool isInt16Fallback = false;
+
+    DWORD baseFlags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    DWORD convertFlags =
+        baseFlags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+    hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, baseFlags, bufferDuration, 0,
+                                 &floatFormat, nullptr);
+    if (FAILED(hr)) {
+      hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, convertFlags, bufferDuration, 0,
+                                   &floatFormat, nullptr);
+    }
+    if (FAILED(hr)) {
+      hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, convertFlags, bufferDuration, 0,
+                                   &pcm16Format, nullptr);
+      isInt16Fallback = SUCCEEDED(hr);
+    }
+
+    if (FAILED(hr) || FAILED(audioClient->SetEventHandle(hSampleEvent))) {
+      audioClient->Release();
+      CloseHandle(hSampleEvent);
+      CloseHandle(hActivateEvent);
+      if (shouldUninit) CoUninitialize();
+      m_failed.store(true);
+      return;
+    }
+
+    IAudioCaptureClient* captureClient = nullptr;
+    hr = audioClient->GetService(__uuidof(IAudioCaptureClient),
+                                 reinterpret_cast<void**>(&captureClient));
+    if (FAILED(hr) || !captureClient) {
+      audioClient->Release();
+      CloseHandle(hSampleEvent);
+      CloseHandle(hActivateEvent);
+      if (shouldUninit) CoUninitialize();
+      m_failed.store(true);
+      return;
+    }
+
+    if (FAILED(audioClient->Start())) {
+      captureClient->Release();
+      audioClient->Release();
+      CloseHandle(hSampleEvent);
+      CloseHandle(hActivateEvent);
+      if (shouldUninit) CoUninitialize();
+      m_failed.store(true);
+      return;
+    }
+
+    std::vector<float> tempBuffer;
+    HANDLE loopHandles[3] = {hSampleEvent, m_localStopEvent, m_globalStopEvent};
+
+    while (true) {
+      DWORD wait = WaitForMultipleObjects(3, loopHandles, FALSE, 50);
+      if (wait == WAIT_OBJECT_0 + 1 || wait == WAIT_OBJECT_0 + 2) {
+        break;
+      }
+
+      UINT32 packetFrames = 0;
+      while (SUCCEEDED(captureClient->GetNextPacketSize(&packetFrames)) && packetFrames > 0) {
+        BYTE* data = nullptr;
+        UINT32 numFrames = 0;
+        DWORD flags = 0;
+        HRESULT hrBuf = captureClient->GetBuffer(&data, &numFrames, &flags, nullptr, nullptr);
+        if (FAILED(hrBuf)) {
+          break;
+        }
+
+        const size_t totalSamples = static_cast<size_t>(numFrames) * kChannels;
+        tempBuffer.resize(totalSamples);
+
+        if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
+          std::fill(tempBuffer.begin(), tempBuffer.end(), 0.0f);
+        } else if (isInt16Fallback) {
+          const auto* samples = reinterpret_cast<const int16_t*>(data);
+          for (size_t i = 0; i < totalSamples; ++i) {
+            tempBuffer[i] = static_cast<float>(samples[i]) / 32768.0f;
+          }
+        } else {
+          std::memcpy(tempBuffer.data(), data, totalSamples * sizeof(float));
+        }
+
+        captureClient->ReleaseBuffer(numFrames);
+        pushSamples(tempBuffer.data(), totalSamples);
+      }
+
+      if (WaitForSingleObject(m_localStopEvent, 0) == WAIT_OBJECT_0 ||
+          WaitForSingleObject(m_globalStopEvent, 0) == WAIT_OBJECT_0) {
+        break;
+      }
+    }
+
+    audioClient->Stop();
+    captureClient->Release();
+    audioClient->Release();
+    CloseHandle(hSampleEvent);
+    CloseHandle(hActivateEvent);
+    if (shouldUninit) CoUninitialize();
+  }
+
+  DWORD m_targetPid;
+  bool m_includeTree;
+  HANDLE m_globalStopEvent;
+  HANDLE m_localStopEvent = nullptr;
+  bool m_started = false;
+  std::atomic<bool> m_failed{false};
+  std::thread m_thread;
+  std::mutex m_mutex;
+  std::deque<float> m_samples;
+};
+
+int runSelectiveSystemCapture(DWORD selfPid, const std::vector<std::string>& excludedTokens) {
+  if (_setmode(_fileno(stdout), _O_BINARY) == -1) {
+    std::fprintf(stderr, "Failed to switch stdout to binary mode.\n");
+    return 1;
+  }
+
+  HANDLE hStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!hStopEvent) {
+    std::fprintf(stderr, "Failed to create stop event.\n");
+    return 1;
+  }
+
+  g_stopEvent = hStopEvent;
+  SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+
+  std::thread stdinWatcher([hStopEvent]() {
+    char buf[64];
+    while (std::fread(buf, 1, sizeof(buf), stdin) > 0) {
+      // Drain until EOF
+    }
+    SetEvent(hStopEvent);
+  });
+  stdinWatcher.detach();
+
+  constexpr size_t kChunkFrames = 480; // 10 ms at 48 kHz
+  constexpr size_t kChunkSamples = kChunkFrames * kChannels;
+
+  std::unique_ptr<LoopbackSession> fastPathSession;
+  std::map<DWORD, std::unique_ptr<LoopbackSession>> perAppSessions;
+  std::map<DWORD, std::chrono::steady_clock::time_point> failedCooldowns;
+  bool mixerMode = false;
+
+  auto lastTopologyCheck = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+  auto nextTick = std::chrono::steady_clock::now();
+  std::vector<float> mixBuffer(kChunkSamples, 0.0f);
+  std::vector<float> drainBuffer;
+
+  while (WaitForSingleObject(hStopEvent, 0) != WAIT_OBJECT_0) {
+    auto now = std::chrono::steady_clock::now();
+    if (now - lastTopologyCheck >= std::chrono::milliseconds(500)) {
+      lastTopologyCheck = now;
+      std::map<DWORD, DWORD> parentMap = buildParentPidMap();
+      bool thirdPartyExcludedRunning =
+          hasAnyThirdPartyExcludedProcessRunning(selfPid, excludedTokens, parentMap);
+
+      if (thirdPartyExcludedRunning && !mixerMode) {
+        if (fastPathSession) {
+          fastPathSession->stop();
+          fastPathSession.reset();
+        }
+        mixerMode = true;
+      }
+
+      if (!mixerMode) {
+        if (!fastPathSession) {
+          fastPathSession = std::make_unique<LoopbackSession>(selfPid, false, hStopEvent);
+          fastPathSession->start();
+        }
+      } else {
+        std::set<DWORD> desiredRootPids;
+        for (DWORD audioPid : listActiveAudioSessionPids()) {
+          if (isProcessOrAncestorExcluded(audioPid, selfPid, excludedTokens, parentMap)) {
+            continue;
+          }
+          DWORD rootPid = resolveRootAudioPid(audioPid, parentMap);
+          if (rootPid == 0 || isProcessOrAncestorExcluded(rootPid, selfPid, excludedTokens, parentMap)) {
+            continue;
+          }
+          desiredRootPids.insert(rootPid);
+        }
+
+        for (auto it = perAppSessions.begin(); it != perAppSessions.end();) {
+          if (desiredRootPids.find(it->first) == desiredRootPids.end() || it->second->hasFailed()) {
+            if (it->second->hasFailed()) {
+              failedCooldowns[it->first] = now + std::chrono::seconds(5);
+            }
+            it->second->stop();
+            it = perAppSessions.erase(it);
+          } else {
+            ++it;
+          }
+        }
+
+        for (DWORD rootPid : desiredRootPids) {
+          if (perAppSessions.find(rootPid) != perAppSessions.end()) continue;
+          auto cdIt = failedCooldowns.find(rootPid);
+          if (cdIt != failedCooldowns.end() && now < cdIt->second) {
+            continue;
+          }
+          auto session = std::make_unique<LoopbackSession>(rootPid, true, hStopEvent);
+          session->start();
+          perAppSessions.emplace(rootPid, std::move(session));
+        }
+      }
+    }
+
+    if (!mixerMode && fastPathSession) {
+      fastPathSession->drainAll(drainBuffer);
+      if (!drainBuffer.empty()) {
+        size_t bytesToWrite = drainBuffer.size() * sizeof(float);
+        if (std::fwrite(drainBuffer.data(), 1, bytesToWrite, stdout) != bytesToWrite) {
+          SetEvent(hStopEvent);
+          break;
+        }
+        std::fflush(stdout);
+      }
+      WaitForSingleObject(hStopEvent, 10);
+      continue;
+    }
+
+    std::fill(mixBuffer.begin(), mixBuffer.end(), 0.0f);
+    for (auto& kv : perAppSessions) {
+      kv.second->drainInto(drainBuffer, kChunkSamples);
+      const size_t n = std::min(kChunkSamples, drainBuffer.size());
+      for (size_t i = 0; i < n; ++i) {
+        mixBuffer[i] += drainBuffer[i];
+      }
+    }
+    for (float& sample : mixBuffer) {
+      sample = std::clamp(sample, -1.0f, 1.0f);
+    }
+
+    size_t bytesToWrite = mixBuffer.size() * sizeof(float);
+    if (std::fwrite(mixBuffer.data(), 1, bytesToWrite, stdout) != bytesToWrite) {
+      SetEvent(hStopEvent);
+      break;
+    }
+    std::fflush(stdout);
+
+    nextTick += std::chrono::milliseconds(10);
+    auto afterWrite = std::chrono::steady_clock::now();
+    if (nextTick > afterWrite) {
+      auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(nextTick - afterWrite).count();
+      if (waitMs > 0) {
+        WaitForSingleObject(hStopEvent, static_cast<DWORD>(waitMs));
+      }
+    } else if (afterWrite - nextTick > std::chrono::milliseconds(50)) {
+      nextTick = afterWrite;
+    }
+  }
+
+  if (fastPathSession) {
+    fastPathSession->stop();
+    fastPathSession.reset();
+  }
+  for (auto& kv : perAppSessions) {
+    kv.second->stop();
+  }
+  perAppSessions.clear();
+
+  CloseHandle(hStopEvent);
+  return 0;
+}
+
 int main(int argc, char* argv[]) {
   if (argc < 2) {
-    std::fprintf(stderr, "Usage: win-audio-capture (--list [--exclude-pid PID] | --capture-pid PID | --capture-hwnd HWND | --capture-exclude-pid PID)\n");
+    std::fprintf(stderr, "Usage: win-audio-capture (--list [--exclude-pid PID] [--exclude-app TOKEN]... | --capture-pid PID | --capture-hwnd HWND | --capture-exclude-pid PID [--exclude-app TOKEN]...)\n");
     return 2;
+  }
+
+  std::vector<std::string> excludedTokens;
+  for (int i = 2; i + 1 < argc; ++i) {
+    if (std::string(argv[i]) == "--exclude-app") {
+      excludedTokens.emplace_back(argv[i + 1]);
+    }
   }
 
   std::string mode = argv[1];
@@ -737,7 +1279,7 @@ int main(int argc, char* argv[]) {
         excludePid = static_cast<DWORD>(std::strtoul(argv[i + 1], nullptr, 10));
       }
     }
-    return runListCommand(excludePid);
+    return runListCommand(excludePid, excludedTokens);
   }
 
   if (mode == "--capture-pid" && argc >= 3) {
@@ -758,6 +1300,9 @@ int main(int argc, char* argv[]) {
 
   if (mode == "--capture-exclude-pid" && argc >= 3) {
     DWORD pid = static_cast<DWORD>(std::strtoul(argv[2], nullptr, 10));
+    if (!excludedTokens.empty()) {
+      return runSelectiveSystemCapture(pid, excludedTokens);
+    }
     return runCaptureCommand(pid, false);
   }
 

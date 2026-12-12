@@ -1,7 +1,13 @@
-import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
+import { execFile, spawn, type ChildProcess, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import { promisify } from 'node:util';
+import {
+  isEchoExcludedApp,
+  readLinuxAncestorPids,
+  readLinuxCmdline,
+} from './excludedApps';
 import { parsePactlSinkInputs } from './pactlParser';
+import { computeDesiredSystemLinks, parsePipeWireGraph } from './pipewireGraph';
 import type {
   AppAudioSource,
   AudioCaptureAdapter,
@@ -13,6 +19,10 @@ const execFileAsync = promisify(execFile);
 
 const MAX_APP_RECONNECT_ATTEMPTS = 5;
 const APP_RECONNECT_DELAY_MS = 500;
+const LINK_INIT_POLL_MS = 50;
+const LINK_INIT_MAX_ATTEMPTS = 20;
+const LINK_DEBOUNCE_MS = 120;
+const LINK_SAFETY_POLL_MS = 2000;
 
 /**
  * Strips AppImage-injected library paths so host audio binaries (`pactl`, `parecord`,
@@ -44,6 +54,7 @@ export interface LinuxCaptureCommandParams {
   defaultSink: string | null;
   hasParecord: boolean;
   hasPwRecord: boolean;
+  captureNodeName?: string;
 }
 
 /**
@@ -54,6 +65,24 @@ export function buildLinuxCaptureCommand(params: LinuxCaptureCommandParams): {
   args: string[];
 } {
   if (params.mode === 'system') {
+    if (params.hasPwRecord && params.captureNodeName) {
+      return {
+        command: 'pw-record',
+        args: [
+          '--raw',
+          '--format=f32',
+          '--rate=48000',
+          '--channels=2',
+          '--latency=20ms',
+          '--target',
+          '0',
+          '-P',
+          `node.name=${params.captureNodeName}`,
+          '-',
+        ],
+      };
+    }
+
     if (params.hasParecord) {
       return {
         command: 'parecord',
@@ -167,7 +196,13 @@ export function findReplacementAppStream(
 
 export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
   private activeProcess: ChildProcessByStdio<null, Readable, Readable> | null = null;
+  private linkMonitorProcess: ChildProcess | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private initPollTimer: NodeJS.Timeout | null = null;
+  private syncDebounceTimer: NodeJS.Timeout | null = null;
+  private syncPollInterval: NodeJS.Timeout | null = null;
+  private syncInFlight = false;
+  private syncPending = false;
   private captureGeneration = 0;
   private binaryCache = new Map<string, boolean>();
 
@@ -221,7 +256,17 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
         ['--format=json', 'list', 'sink-inputs'],
         { env: buildHostToolEnv(), timeout: 3000, maxBuffer: 4 * 1024 * 1024 },
       );
-      apps = parsePactlSinkInputs(stdout);
+      apps = parsePactlSinkInputs(stdout).filter((item) => {
+        const numericPid = item.pid && /^\d+$/.test(item.pid) ? Number(item.pid) : null;
+        return !isEchoExcludedApp({
+          appName: item.appName,
+          binary: item.binary,
+          pid: item.pid,
+          selfPid: process.pid,
+          ancestorPids: numericPid ? readLinuxAncestorPids(numericPid) : undefined,
+          cmdline: numericPid ? readLinuxCmdline(numericPid) : null,
+        });
+      });
     } catch {
       apps = [];
     }
@@ -244,29 +289,182 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
     await this.stopCapture();
     const generation = ++this.captureGeneration;
 
-    const [defaultSink, hasParecord, hasPwRecord] = await Promise.all([
+    const [defaultSink, hasParecord, hasPwRecord, hasPwDump, hasPwLink] = await Promise.all([
       options.mode === 'system' ? this.getDefaultSink() : Promise.resolve(null),
       this.hasBinary('parecord'),
       this.hasBinary('pw-record'),
+      options.mode === 'system' ? this.hasBinary('pw-dump') : Promise.resolve(false),
+      options.mode === 'system' ? this.hasBinary('pw-link') : Promise.resolve(false),
     ]);
 
     if (generation !== this.captureGeneration) {
       return;
     }
 
+    const useSelectiveSystemLinks =
+      options.mode === 'system' && hasPwRecord && hasPwDump && hasPwLink;
+    const captureNodeName = useSelectiveSystemLinks
+      ? `salinha-p2p-sys-${process.pid}-${generation}`
+      : undefined;
+
     this.spawnCaptureProcess(
       options,
-      { defaultSink, hasParecord, hasPwRecord },
+      { defaultSink, hasParecord, hasPwRecord, captureNodeName },
       generation,
       0,
       onChunk,
       onError,
     );
+
+    if (captureNodeName) {
+      this.startSelectiveLinkSync(captureNodeName, generation);
+    }
+  }
+
+  private startSelectiveLinkSync(captureNodeName: string, generation: number): void {
+    const scheduleDebouncedSync = () => {
+      if (generation !== this.captureGeneration || this.syncDebounceTimer) return;
+      this.syncDebounceTimer = setTimeout(() => {
+        this.syncDebounceTimer = null;
+        void this.syncCaptureLinks(captureNodeName, generation);
+      }, LINK_DEBOUNCE_MS);
+    };
+
+    const monitor = spawn('pw-link', ['-m', '-o'], {
+      env: buildHostToolEnv(),
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    this.linkMonitorProcess = monitor;
+    monitor.stdout?.on('data', () => {
+      scheduleDebouncedSync();
+    });
+    monitor.on('error', () => {
+      if (this.linkMonitorProcess === monitor) {
+        this.linkMonitorProcess = null;
+      }
+    });
+    monitor.on('exit', () => {
+      if (this.linkMonitorProcess === monitor) {
+        this.linkMonitorProcess = null;
+      }
+    });
+
+    let attempts = 0;
+    const pollUntilNodeReady = () => {
+      if (generation !== this.captureGeneration) return;
+      attempts++;
+      void this.syncCaptureLinks(captureNodeName, generation).then((found) => {
+        if (generation !== this.captureGeneration) return;
+        if (found) {
+          if (!this.syncPollInterval) {
+            this.syncPollInterval = setInterval(() => {
+              void this.syncCaptureLinks(captureNodeName, generation);
+            }, LINK_SAFETY_POLL_MS);
+          }
+          return;
+        }
+        if (attempts < LINK_INIT_MAX_ATTEMPTS) {
+          this.initPollTimer = setTimeout(pollUntilNodeReady, LINK_INIT_POLL_MS);
+        }
+      });
+    };
+
+    this.initPollTimer = setTimeout(pollUntilNodeReady, LINK_INIT_POLL_MS);
+  }
+
+  private async syncCaptureLinks(captureNodeName: string, generation: number): Promise<boolean> {
+    if (generation !== this.captureGeneration) return false;
+    if (this.syncInFlight) {
+      this.syncPending = true;
+      return false;
+    }
+
+    this.syncInFlight = true;
+    let captureNodeFound = false;
+
+    try {
+      const env = buildHostToolEnv();
+      const { stdout } = await execFileAsync('pw-dump', {
+        env,
+        timeout: 3000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (generation !== this.captureGeneration) return false;
+
+      const graph = parsePipeWireGraph(stdout);
+      const ancestorCache = new Map<number, Set<number>>();
+      const cmdlineCache = new Map<number, string | null>();
+
+      const plan = computeDesiredSystemLinks(graph, captureNodeName, (node) => {
+        const numericPid = node.pid && /^\d+$/.test(node.pid) ? Number(node.pid) : null;
+        let ancestorPids: Set<number> | undefined;
+        let cmdline: string | null = null;
+
+        if (numericPid) {
+          ancestorPids = ancestorCache.get(numericPid);
+          if (!ancestorPids) {
+            ancestorPids = readLinuxAncestorPids(numericPid);
+            ancestorCache.set(numericPid, ancestorPids);
+          }
+          if (!cmdlineCache.has(numericPid)) {
+            cmdlineCache.set(numericPid, readLinuxCmdline(numericPid));
+          }
+          cmdline = cmdlineCache.get(numericPid) ?? null;
+        }
+
+        return isEchoExcludedApp({
+          appName: node.appName,
+          binary: node.binary,
+          nodeName: node.nodeName,
+          pid: node.pid,
+          selfPid: process.pid,
+          ancestorPids,
+          cmdline,
+        });
+      });
+
+      captureNodeFound = plan.captureNodeFound;
+      if (!plan.captureNodeFound) {
+        return false;
+      }
+
+      for (const linkId of plan.toRemove) {
+        if (generation !== this.captureGeneration) return captureNodeFound;
+        await execFileAsync('pw-link', ['-d', String(linkId)], {
+          env,
+          timeout: 2000,
+        }).catch(() => {});
+      }
+
+      for (const pair of plan.toCreate) {
+        if (generation !== this.captureGeneration) return captureNodeFound;
+        await execFileAsync(
+          'pw-link',
+          ['-P', String(pair.outputPortId), String(pair.inputPortId)],
+          { env, timeout: 2000 },
+        ).catch(() => {});
+      }
+    } catch {
+      // Transient pw-dump/pw-link failures are retried by monitor/safety poll
+    } finally {
+      this.syncInFlight = false;
+      if (this.syncPending && generation === this.captureGeneration) {
+        this.syncPending = false;
+        void this.syncCaptureLinks(captureNodeName, generation);
+      }
+    }
+
+    return captureNodeFound;
   }
 
   private spawnCaptureProcess(
     options: StartAudioCaptureOptions,
-    caps: { defaultSink: string | null; hasParecord: boolean; hasPwRecord: boolean },
+    caps: {
+      defaultSink: string | null;
+      hasParecord: boolean;
+      hasPwRecord: boolean;
+      captureNodeName?: string;
+    },
     generation: number,
     retryCount: number,
     onChunk: (pcmChunk: Buffer) => void,
@@ -278,6 +476,7 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
       defaultSink: caps.defaultSink,
       hasParecord: caps.hasParecord,
       hasPwRecord: caps.hasPwRecord,
+      captureNodeName: caps.captureNodeName,
     });
 
     const child = spawn(command, args, {
@@ -407,6 +606,30 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.initPollTimer) {
+      clearTimeout(this.initPollTimer);
+      this.initPollTimer = null;
+    }
+    if (this.syncDebounceTimer) {
+      clearTimeout(this.syncDebounceTimer);
+      this.syncDebounceTimer = null;
+    }
+    if (this.syncPollInterval) {
+      clearInterval(this.syncPollInterval);
+      this.syncPollInterval = null;
+    }
+    this.syncInFlight = false;
+    this.syncPending = false;
+
+    const monitor = this.linkMonitorProcess;
+    this.linkMonitorProcess = null;
+    if (monitor) {
+      try {
+        monitor.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
     }
 
     const proc = this.activeProcess;

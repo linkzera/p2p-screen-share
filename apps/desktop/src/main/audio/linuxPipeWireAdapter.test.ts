@@ -28,6 +28,32 @@ describe('buildHostToolEnv', () => {
 });
 
 describe('buildLinuxCaptureCommand', () => {
+  it('uses pw-record --target 0 with captureNodeName for selective system audio', () => {
+    expect(
+      buildLinuxCaptureCommand({
+        mode: 'system',
+        defaultSink: 'alsa_output.usb',
+        hasParecord: true,
+        hasPwRecord: true,
+        captureNodeName: 'salinha-p2p-sys-123-1',
+      }),
+    ).toEqual({
+      command: 'pw-record',
+      args: [
+        '--raw',
+        '--format=f32',
+        '--rate=48000',
+        '--channels=2',
+        '--latency=20ms',
+        '--target',
+        '0',
+        '-P',
+        'node.name=salinha-p2p-sys-123-1',
+        '-',
+      ],
+    });
+  });
+
   it('uses parecord @DEFAULT_MONITOR@ for system audio when available', () => {
     expect(
       buildLinuxCaptureCommand({
