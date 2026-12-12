@@ -7,7 +7,7 @@ import type {
 } from '../../../main/audio/types';
 import { startPcmAudioStream, type PcmAudioStreamHandle } from './pcmAudioStream';
 
-export type QualityPreset = '720p30' | '1080p30' | '1080p60';
+export type QualityPreset = '720p15' | '720p30' | '1080p30' | '1080p60';
 
 export interface CaptureSelection {
   videoSource: VideoSourceItem;
@@ -38,10 +38,22 @@ export interface CaptureMediaDeps {
 }
 
 const QUALITY_PRESETS: Record<QualityPreset, { width: number; height: number; fps: number }> = {
+  '720p15': { width: 1280, height: 720, fps: 15 },
   '720p30': { width: 1280, height: 720, fps: 30 },
   '1080p30': { width: 1920, height: 1080, fps: 30 },
   '1080p60': { width: 1920, height: 1080, fps: 60 },
 };
+
+function applyVideoContentHint(track: MediaStreamTrack | undefined, quality: QualityPreset): void {
+  if (!track) return;
+  try {
+    if ('contentHint' in track) {
+      track.contentHint = quality === '1080p60' ? 'motion' : 'detail';
+    }
+  } catch {
+    // Ignore in environments where contentHint is read-only or unsupported.
+  }
+}
 
 export function getDesktopVideoConstraints(
   sourceId: string,
@@ -88,6 +100,7 @@ export async function captureMediaStream(
 
     const { width, height, fps } = QUALITY_PRESETS[selection.quality];
     const videoTrack = stream.getVideoTracks()[0];
+    applyVideoContentHint(videoTrack, selection.quality);
     if (videoTrack) {
       await videoTrack
         .applyConstraints({
@@ -120,6 +133,7 @@ export async function captureMediaStream(
     audio: false,
     video: getDesktopVideoConstraints(selection.videoSource.id, selection.quality),
   });
+  applyVideoContentHint(videoStream.getVideoTracks()[0], selection.quality);
 
   if (selection.audioMode !== 'none' && selection.captureMethod === 'pcm-ipc') {
     let audioHandle: PcmAudioStreamHandle;

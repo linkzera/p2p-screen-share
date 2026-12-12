@@ -22,7 +22,7 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
   const [selectedSourceId, setSelectedSourceId] = useState<string>('');
   const [audioMode, setAudioMode] = useState<AudioCaptureMode>('system');
   const [selectedAppIndex, setSelectedAppIndex] = useState<number | undefined>(undefined);
-  const [quality, setQuality] = useState<QualityPreset>('1080p30');
+  const [quality, setQuality] = useState<QualityPreset>('720p30');
   const [loading, setLoading] = useState(false);
 
   const loadSources = useCallback(async () => {
@@ -67,8 +67,20 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
   useEffect(() => {
     if (isOpen) {
       void loadSources();
+    } else {
+      setVideoSources([]);
     }
   }, [isOpen, loadSources]);
+
+  const { screenCount, windowCount } = useMemo(() => {
+    let screens = 0;
+    let windows = 0;
+    for (const s of videoSources) {
+      if (s.kind === 'screen') screens++;
+      else windows++;
+    }
+    return { screenCount: screens, windowCount: windows };
+  }, [videoSources]);
 
   const filteredSources = useMemo(
     () => videoSources.filter((s) => s.kind === tab),
@@ -121,13 +133,13 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
               className={`tab-btn ${tab === 'screen' ? 'active' : ''}`}
               onClick={() => setTab('screen')}
             >
-              Telas ({videoSources.filter((s) => s.kind === 'screen').length})
+              Telas ({screenCount})
             </button>
             <button
               className={`tab-btn ${tab === 'window' ? 'active' : ''}`}
               onClick={() => setTab('window')}
             >
-              Janelas ({videoSources.filter((s) => s.kind === 'window').length})
+              Janelas ({windowCount})
             </button>
           </div>
           <button
@@ -258,8 +270,9 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
             value={quality}
             onChange={(e) => setQuality(e.target.value as QualityPreset)}
           >
-            <option value="720p30">720p — 30 FPS (menor consumo)</option>
-            <option value="1080p30">1080p — 30 FPS (recomendado)</option>
+            <option value="720p15">720p — 15 FPS (ultra leve)</option>
+            <option value="720p30">720p — 30 FPS (recomendado — leve)</option>
+            <option value="1080p30">1080p — 30 FPS</option>
             <option value="1080p60">1080p — 60 FPS (alta fluidez)</option>
           </select>
         </div>

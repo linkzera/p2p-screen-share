@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ClientMessage } from '@p2p/shared';
-import { RoomPeerManager, preferStereoOpus } from './peerManager';
+import {
+  RoomPeerManager,
+  computeOutboundVideoEncoding,
+  preferStereoOpus,
+  sortLightweightVideoCodecs,
+} from './peerManager';
 
 interface MockTrack {
   id: string;
+  kind?: 'video' | 'audio';
   stop: () => void;
 }
 
@@ -248,5 +254,101 @@ describe('RoomPeerManager', () => {
     manager.handlePeerStreamStopped('peer-a');
     expect(inboundPc.closed).toBe(true);
     expect(onRemoteStreamRemoved).toHaveBeenCalledWith('peer-a');
+  });
+
+  it('replaces tracks in place without renegotiating SDP when kinds match, and falls back when track set changes', async () => {
+    const sent: ClientMessage[] = [];
+    const replacedTracks: MockTrack[] = [];
+    const manager = new RoomPeerManager({ send: (m) => sent.push(m) }, 'local-1', {
+      onRemoteStream: vi.fn(),
+      onRemoteStreamRemoved: vi.fn(),
+    });
+
+    manager.setInitialPeers(['peer-a']);
+    const v1: MockTrack = { id: 'v1', kind: 'video', stop: vi.fn() };
+    const a1: MockTrack = { id: 'a1', kind: 'audio', stop: vi.fn() };
+    manager.setLocalStream(new MockMediaStream([v1, a1]) as unknown as MediaStream, '720p30');
+    await flushMicrotasks();
+
+    const outboundPc = MockRTCPeerConnection.instances[0]!;
+    const senders = outboundPc.addedTracks.map((track) => ({
+      track,
+      replaceTrack: vi.fn(async (next: MockTrack) => {
+        replacedTracks.push(next);
+      }),
+    }));
+    outboundPc.getSenders = () => senders;
+
+    expect(sent.filter((m) => m.type === 'offer')).toHaveLength(1);
+
+    const v2: MockTrack = { id: 'v2', kind: 'video', stop: vi.fn() };
+    const a2: MockTrack = { id: 'a2', kind: 'audio', stop: vi.fn() };
+    manager.setLocalStream(new MockMediaStream([v2, a2]) as unknown as MediaStream, '720p15');
+    await flushMicrotasks();
+
+    expect(replacedTracks).toEqual([v2, a2]);
+    expect(sent.filter((m) => m.type === 'offer')).toHaveLength(1);
+
+    // Changing track count (video only) must fall back to removeTrack + addTrack + new offer
+    const v3: MockTrack = { id: 'v3', kind: 'video', stop: vi.fn() };
+    manager.setLocalStream(new MockMediaStream([v3]) as unknown as MediaStream, '720p30');
+    await flushMicrotasks();
+
+    expect(sent.filter((m) => m.type === 'offer')).toHaveLength(2);
+  });
+});
+
+describe('sortLightweightVideoCodecs', () => {
+  it('prioritizes H.264 Baseline/Main, then other H.264, VP8, auxiliary, VP9, and AV1 last', () => {
+    const codecs = [
+      { mimeType: 'video/AV1', clockRate: 90000 },
+      { mimeType: 'video/VP9', clockRate: 90000 },
+      { mimeType: 'video/rtx', clockRate: 90000 },
+      { mimeType: 'video/VP8', clockRate: 90000 },
+      { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'profile-level-id=64001f' },
+      { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'profile-level-id=42e01f' },
+    ] as RTCRtpCodec[];
+
+    const sorted = sortLightweightVideoCodecs(codecs);
+    expect(sorted.map((c) => `${c.mimeType}:${c.sdpFmtpLine ?? ''}`)).toEqual([
+      'video/H264:profile-level-id=42e01f',
+      'video/H264:profile-level-id=64001f',
+      'video/VP8:',
+      'video/rtx:',
+      'video/VP9:',
+      'video/AV1:',
+    ]);
+  });
+});
+
+describe('computeOutboundVideoEncoding', () => {
+  it('scales bitrate and resolution down as peer count increases', () => {
+    expect(computeOutboundVideoEncoding('720p15', 1)).toEqual({
+      maxBitrate: 800_000,
+      maxFramerate: 15,
+      scaleResolutionDownBy: 1,
+      degradationPreference: 'balanced',
+    });
+
+    expect(computeOutboundVideoEncoding('720p30', 2)).toEqual({
+      maxBitrate: 1_200_000,
+      maxFramerate: 30,
+      scaleResolutionDownBy: 1,
+      degradationPreference: 'balanced',
+    });
+
+    expect(computeOutboundVideoEncoding('1080p30', 3)).toEqual({
+      maxBitrate: 1_625_000,
+      maxFramerate: 30,
+      scaleResolutionDownBy: 1,
+      degradationPreference: 'balanced',
+    });
+
+    expect(computeOutboundVideoEncoding('1080p60', 4)).toEqual({
+      maxBitrate: 2_000_000,
+      maxFramerate: 60,
+      scaleResolutionDownBy: 1.5,
+      degradationPreference: 'maintain-framerate',
+    });
   });
 });

@@ -18,6 +18,7 @@ export interface ElectronAPI {
   checkForUpdates: () => Promise<UpdateStatus>;
   getUpdateStatus: () => Promise<UpdateStatus>;
   getAppVersion: () => Promise<string>;
+  setBackgroundThrottling: (enabled: boolean) => Promise<void>;
   openReleasesPage: () => Promise<void>;
   installUpdate: () => Promise<void>;
   onUpdateStatus: (listener: (status: UpdateStatus) => void) => () => void;
@@ -50,6 +51,7 @@ const electronAPI: ElectronAPI = {
   checkForUpdates: () => ipcRenderer.invoke('updater:check'),
   getUpdateStatus: () => ipcRenderer.invoke('updater:get-status'),
   getAppVersion: () => ipcRenderer.invoke('app:version'),
+  setBackgroundThrottling: (enabled) => ipcRenderer.invoke('app:set-background-throttling', enabled),
   openReleasesPage: () => ipcRenderer.invoke('updater:open-releases'),
   installUpdate: () => ipcRenderer.invoke('updater:install'),
   onUpdateStatus: (listener) => {

@@ -595,6 +595,7 @@ select {
   display: flex;
   flex-direction: column;
   min-height: 260px;
+  contain: layout style paint;
 }
 
 .streams-grid.count-1 .stream-tile {
@@ -652,6 +653,7 @@ select {
   align-items: center;
   justify-content: center;
   position: relative;
+  contain: layout style paint;
 }
 
 .stream-tile-video video {

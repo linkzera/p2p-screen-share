@@ -6,7 +6,7 @@ import {
   sanitizeDisplayName,
   type PeerInfo,
 } from '@p2p/shared';
-import { captureMediaStream, type CaptureSelection } from './audio/mediaCapture';
+import { captureMediaStream, type CaptureSelection, type QualityPreset } from './audio/mediaCapture';
 import type { PcmAudioStreamHandle } from './audio/pcmAudioStream';
 import {
   getPeerAudioSetting,
@@ -95,6 +95,7 @@ export function App() {
   const signalingRef = useRef<SignalingClient | null>(null);
   const peerManagerRef = useRef<RoomPeerManager | null>(null);
   const pickerIntentRef = useRef<PickerIntent>('create-and-stream');
+  const activeQualityRef = useRef<QualityPreset>('720p30');
 
   const stopLocalMedia = useCallback(async () => {
     if (audioHandleRef.current) {
@@ -130,6 +131,10 @@ export function App() {
     setFocusedStreamId(null);
     setConnectionState('Desconectado');
   }, [stopLocalMedia]);
+
+  useEffect(() => {
+    void window.electronAPI.setBackgroundThrottling?.(!(inRoom || isLocalStreaming)).catch(() => {});
+  }, [inRoom, isLocalStreaming]);
 
   useEffect(() => {
     const unsubscribe = window.electronAPI.onUpdateStatus((status) => {
@@ -241,7 +246,7 @@ export function App() {
             setConnectionState('Na sala (P2P)');
 
             if (initialStream) {
-              manager.setLocalStream(initialStream);
+              manager.setLocalStream(initialStream, activeQualityRef.current);
               setIsLocalStreaming(true);
               client.send({ type: 'stream-state', isStreaming: true });
             } else {
@@ -328,11 +333,12 @@ export function App() {
   const handleConfirmSource = async (selection: CaptureSelection) => {
     setPickerOpen(false);
     setError(null);
+    activeQualityRef.current = selection.quality;
 
     if (inRoomRef.current && pickerIntentRef.current === 'in-room-stream') {
       try {
         const stream = await startCaptureWithSelection(selection);
-        peerManagerRef.current?.setLocalStream(stream);
+        peerManagerRef.current?.setLocalStream(stream, selection.quality);
         if (!isLocalStreamingRef.current) {
           setIsLocalStreaming(true);
           signalingRef.current?.send({ type: 'stream-state', isStreaming: true });
@@ -446,6 +452,18 @@ export function App() {
 
   const handleShowAllStreams = useCallback(() => {
     setHiddenStreamIds([]);
+  }, []);
+
+  const handleTileVolumeChange = useCallback((peerId: string, volume: number) => {
+    setPeerAudioSettings((prev) => setPeerVolume(prev, peerId, volume));
+  }, []);
+
+  const handleTileToggleMute = useCallback((peerId: string) => {
+    setPeerAudioSettings((prev) => togglePeerMute(prev, peerId));
+  }, []);
+
+  const handleTileToggleFocus = useCallback((tileId: string) => {
+    setFocusedStreamId((prev) => (prev === tileId ? null : tileId));
   }, []);
 
   const activeTiles = useMemo(() => {
@@ -864,21 +882,10 @@ export function App() {
                     muted={audioSetting.muted}
                     audioBadge={tile.audioBadge}
                     statusText={tile.statusText}
-                    onVolumeChange={
-                      tile.isLocal
-                        ? undefined
-                        : (volume) =>
-                            setPeerAudioSettings((prev) => setPeerVolume(prev, tile.id, volume))
-                    }
-                    onToggleMute={
-                      tile.isLocal
-                        ? undefined
-                        : () => setPeerAudioSettings((prev) => togglePeerMute(prev, tile.id))
-                    }
-                    onToggleFocus={() =>
-                      setFocusedStreamId((prev) => (prev === tile.id ? null : tile.id))
-                    }
-                    onHide={() => handleHideStream(tile.id)}
+                    onVolumeChange={tile.isLocal ? undefined : handleTileVolumeChange}
+                    onToggleMute={tile.isLocal ? undefined : handleTileToggleMute}
+                    onToggleFocus={handleTileToggleFocus}
+                    onHide={handleHideStream}
                   />
                 );
               })}

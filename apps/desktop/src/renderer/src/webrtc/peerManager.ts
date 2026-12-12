@@ -1,4 +1,5 @@
 import type { IceCandidatePayload, SessionDescriptionPayload } from '@p2p/shared';
+import type { QualityPreset } from '../audio/mediaCapture';
 import type { SignalingClient } from './signalingClient';
 
 const RTC_CONFIG: RTCConfiguration = {
@@ -7,6 +8,85 @@ const RTC_CONFIG: RTCConfiguration = {
     { urls: 'stun:stun1.l.google.com:19302' },
   ],
 };
+
+export interface OutboundVideoEncoding {
+  maxBitrate: number;
+  maxFramerate: number;
+  scaleResolutionDownBy: number;
+  degradationPreference: RTCDegradationPreference;
+}
+
+const BASE_VIDEO_ENCODINGS: Record<
+  QualityPreset,
+  { maxBitrate: number; maxFramerate: number; degradationPreference: RTCDegradationPreference }
+> = {
+  '720p15': { maxBitrate: 800_000, maxFramerate: 15, degradationPreference: 'balanced' },
+  '720p30': { maxBitrate: 1_500_000, maxFramerate: 30, degradationPreference: 'balanced' },
+  '1080p30': { maxBitrate: 2_500_000, maxFramerate: 30, degradationPreference: 'balanced' },
+  '1080p60': { maxBitrate: 4_000_000, maxFramerate: 60, degradationPreference: 'maintain-framerate' },
+};
+
+/**
+ * Computes outbound WebRTC video encoding parameters scaled by active peer count
+ * to avoid CPU/upload saturation in multi-peer mesh rooms.
+ */
+export function computeOutboundVideoEncoding(
+  quality: QualityPreset,
+  peerCount: number,
+): OutboundVideoEncoding {
+  const base = BASE_VIDEO_ENCODINGS[quality];
+  const effectivePeers = Math.max(1, peerCount);
+
+  if (effectivePeers === 1) {
+    return { ...base, scaleResolutionDownBy: 1 };
+  }
+  if (effectivePeers === 2) {
+    return {
+      maxBitrate: Math.round(base.maxBitrate * 0.8),
+      maxFramerate: base.maxFramerate,
+      scaleResolutionDownBy: 1,
+      degradationPreference: base.degradationPreference,
+    };
+  }
+  if (effectivePeers === 3) {
+    return {
+      maxBitrate: Math.round(base.maxBitrate * 0.65),
+      maxFramerate: base.maxFramerate,
+      scaleResolutionDownBy: 1,
+      degradationPreference: base.degradationPreference,
+    };
+  }
+
+  return {
+    maxBitrate: Math.max(450_000, Math.round(base.maxBitrate / Math.sqrt(effectivePeers))),
+    maxFramerate: base.maxFramerate,
+    scaleResolutionDownBy: quality === '1080p30' || quality === '1080p60' ? 1.5 : 1,
+    degradationPreference: base.degradationPreference,
+  };
+}
+
+function getCodecPriority(codec: RTCRtpCodec): number {
+  const mime = codec.mimeType.toLowerCase();
+  if (mime === 'video/h264') {
+    const fmtp = codec.sdpFmtpLine?.toLowerCase() ?? '';
+    if (/profile-level-id=(?:42e0|4200|4d00)/.test(fmtp)) {
+      return 0;
+    }
+    return 1;
+  }
+  if (mime === 'video/vp8') return 2;
+  if (mime === 'video/vp9') return 4;
+  if (mime === 'video/av1') return 5;
+  return 3;
+}
+
+/**
+ * Sorts video codecs to prefer hardware-friendly H.264 (Baseline/Main) and VP8
+ * over heavy software codecs (VP9/AV1).
+ */
+export function sortLightweightVideoCodecs(codecs: RTCRtpCodec[]): RTCRtpCodec[] {
+  return [...codecs].sort((a, b) => getCodecPriority(a) - getCodecPriority(b));
+}
 
 /**
  * Ensures WebRTC Opus SDP negotiates stereo desktop audio instead of mono voice defaults.
@@ -78,6 +158,7 @@ interface PeerConnectionEntry {
 export class RoomPeerManager {
   private remotePeerIds = new Set<string>();
   private localStream: MediaStream | null = null;
+  private localQuality: QualityPreset = '720p30';
   private outboundPeers = new Map<string, PeerConnectionEntry>();
   private inboundPeers = new Map<string, PeerConnectionEntry>();
 
@@ -105,8 +186,9 @@ export class RoomPeerManager {
     }
   }
 
-  setLocalStream(stream: MediaStream): void {
+  setLocalStream(stream: MediaStream, quality: QualityPreset = '720p30'): void {
     this.localStream = stream;
+    this.localQuality = quality;
     for (const targetPeerId of this.remotePeerIds) {
       const existing = this.outboundPeers.get(targetPeerId);
       if (existing) {
@@ -159,7 +241,72 @@ export class RoomPeerManager {
       pc.addTrack(track, stream);
     }
 
+    this.applyLightweightVideoCodecPreferences(pc);
+    void this.reapplyAllOutboundVideoEncodings();
     await this.createAndSendOffer(targetPeerId, entry);
+  }
+
+  private applyLightweightVideoCodecPreferences(pc: RTCPeerConnection): void {
+    if (
+      typeof RTCRtpSender === 'undefined' ||
+      typeof RTCRtpSender.getCapabilities !== 'function' ||
+      typeof pc.getTransceivers !== 'function'
+    ) {
+      return;
+    }
+
+    try {
+      const capabilities = RTCRtpSender.getCapabilities('video');
+      if (!capabilities?.codecs?.length) return;
+      const sortedCodecs = sortLightweightVideoCodecs(capabilities.codecs);
+
+      for (const transceiver of pc.getTransceivers()) {
+        if (
+          transceiver.sender?.track?.kind === 'video' &&
+          typeof transceiver.setCodecPreferences === 'function'
+        ) {
+          transceiver.setCodecPreferences(sortedCodecs);
+        }
+      }
+    } catch {
+      // Ignore if browser/WebRTC implementation rejects codec preferences.
+    }
+  }
+
+  private async applyOutboundVideoEncoding(pc: RTCPeerConnection): Promise<void> {
+    if (typeof pc.getSenders !== 'function') return;
+    const videoSender = pc.getSenders().find((sender) => sender.track?.kind === 'video');
+    if (
+      !videoSender ||
+      typeof videoSender.getParameters !== 'function' ||
+      typeof videoSender.setParameters !== 'function'
+    ) {
+      return;
+    }
+
+    try {
+      const params = videoSender.getParameters();
+      const target = computeOutboundVideoEncoding(this.localQuality, this.outboundPeers.size);
+      params.degradationPreference = target.degradationPreference;
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0] = {
+        ...params.encodings[0],
+        maxBitrate: target.maxBitrate,
+        maxFramerate: target.maxFramerate,
+        scaleResolutionDownBy: target.scaleResolutionDownBy,
+      };
+      await videoSender.setParameters(params).catch(() => {});
+    } catch {
+      // Ignore if sender parameters cannot be updated in this state.
+    }
+  }
+
+  private async reapplyAllOutboundVideoEncodings(): Promise<void> {
+    await Promise.all(
+      Array.from(this.outboundPeers.values(), (entry) => this.applyOutboundVideoEncoding(entry.pc)),
+    );
   }
 
   private async syncTracksAndRenegotiate(
@@ -168,12 +315,49 @@ export class RoomPeerManager {
     stream: MediaStream,
   ): Promise<void> {
     const { pc } = entry;
-    for (const sender of pc.getSenders()) {
+    const senders = pc.getSenders();
+    const newTracks = stream.getTracks();
+
+    const canReplaceInPlace =
+      senders.length === newTracks.length &&
+      senders.every((sender) => typeof sender.replaceTrack === 'function') &&
+      senders.every((sender) => {
+        const kind = sender.track?.kind;
+        return kind === 'video' || kind === 'audio';
+      });
+
+    if (canReplaceInPlace) {
+      const remainingTracks = [...newTracks];
+      const paired: Array<{ sender: RTCRtpSender; track: MediaStreamTrack }> = [];
+
+      for (const sender of senders) {
+        const kind = sender.track?.kind;
+        const matchIdx = remainingTracks.findIndex((t) => t.kind === kind);
+        if (matchIdx === -1) {
+          paired.length = 0;
+          break;
+        }
+        const [matched] = remainingTracks.splice(matchIdx, 1);
+        paired.push({ sender, track: matched! });
+      }
+
+      if (paired.length === senders.length) {
+        for (const { sender, track } of paired) {
+          await sender.replaceTrack(track);
+        }
+        await this.applyOutboundVideoEncoding(pc);
+        return;
+      }
+    }
+
+    for (const sender of senders) {
       pc.removeTrack(sender);
     }
-    for (const track of stream.getTracks()) {
+    for (const track of newTracks) {
       pc.addTrack(track, stream);
     }
+    this.applyLightweightVideoCodecPreferences(pc);
+    await this.applyOutboundVideoEncoding(pc);
     entry.remoteDescriptionSet = false;
     entry.pendingCandidates = [];
     await this.createAndSendOffer(targetPeerId, entry);
@@ -346,6 +530,9 @@ export class RoomPeerManager {
     if (!entry) return;
     entry.pc.close();
     this.outboundPeers.delete(targetPeerId);
+    if (this.outboundPeers.size > 0) {
+      void this.reapplyAllOutboundVideoEncodings();
+    }
   }
 
   closeAll(): void {

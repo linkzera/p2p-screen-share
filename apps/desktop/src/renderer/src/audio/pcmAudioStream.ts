@@ -9,8 +9,9 @@ const PCM_PROCESSOR_CODE = `
 class PcmRingBufferProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    // 48kHz stereo * 0.25s = 12000 frames (24000 interleaved float32 samples)
-    this.capacityFrames = 12000;
+    // 48kHz stereo * ~0.34s = 16384 frames (power of 2 for bitmask wrapping)
+    this.capacityFrames = 16384;
+    this.mask = this.capacityFrames - 1;
     this.left = new Float32Array(this.capacityFrames);
     this.right = new Float32Array(this.capacityFrames);
     this.writeIndex = 0;
@@ -25,13 +26,13 @@ class PcmRingBufferProcessor extends AudioWorkletProcessor {
       for (let i = 0; i < frameCount; i++) {
         this.left[this.writeIndex] = interleaved[i * 2];
         this.right[this.writeIndex] = interleaved[i * 2 + 1];
-        this.writeIndex = (this.writeIndex + 1) % this.capacityFrames;
+        this.writeIndex = (this.writeIndex + 1) & this.mask;
 
         if (this.availableFrames < this.capacityFrames) {
           this.availableFrames++;
         } else {
           // Drop oldest frame on overflow to keep latency bounded
-          this.readIndex = (this.readIndex + 1) % this.capacityFrames;
+          this.readIndex = (this.readIndex + 1) & this.mask;
         }
       }
     };
@@ -45,11 +46,19 @@ class PcmRingBufferProcessor extends AudioWorkletProcessor {
     const outRight = output[1] || output[0];
     const framesNeeded = outLeft.length;
 
+    if (this.availableFrames === 0) {
+      outLeft.fill(0);
+      if (outRight !== outLeft) {
+        outRight.fill(0);
+      }
+      return true;
+    }
+
     for (let i = 0; i < framesNeeded; i++) {
       if (this.availableFrames > 0) {
         outLeft[i] = this.left[this.readIndex];
         outRight[i] = this.right[this.readIndex];
-        this.readIndex = (this.readIndex + 1) % this.capacityFrames;
+        this.readIndex = (this.readIndex + 1) & this.mask;
         this.availableFrames--;
       } else {
         outLeft[i] = 0;
@@ -104,7 +113,24 @@ export async function startPcmAudioStream(
   let remainder = new Uint8Array(0);
 
   const unsubscribeChunk = window.electronAPI.onAudioPcmChunk((chunk) => {
-    if (stopped) return;
+    if (stopped || chunk.byteLength === 0) return;
+
+    // Fast path: 8-byte-aligned chunk with no pending remainder avoids double-copy.
+    if (remainder.length === 0 && chunk.byteLength % 8 === 0) {
+      if (chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength) {
+        const floats = new Float32Array(chunk.buffer);
+        workletNode.port.postMessage(floats, [floats.buffer]);
+      } else {
+        const copiedBuffer = chunk.buffer.slice(
+          chunk.byteOffset,
+          chunk.byteOffset + chunk.byteLength,
+        );
+        const floats = new Float32Array(copiedBuffer);
+        workletNode.port.postMessage(floats, [floats.buffer]);
+      }
+      return;
+    }
+
     // Ensure byte alignment to 8 bytes (2 channels * 4 bytes per float32)
     let combined: Uint8Array;
     if (remainder.length > 0) {

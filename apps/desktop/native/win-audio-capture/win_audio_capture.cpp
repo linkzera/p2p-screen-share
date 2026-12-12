@@ -38,6 +38,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #pragma comment(lib, "ole32.lib")
@@ -138,6 +139,36 @@ std::string getProcessBinaryName(DWORD pid) {
   return result;
 }
 
+struct ProcessSnapshotMap {
+  std::unordered_map<DWORD, DWORD> parents;
+  std::unordered_map<DWORD, std::string> exeNames;
+};
+
+ProcessSnapshotMap buildProcessSnapshotMap() {
+  ProcessSnapshotMap snapMap;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return snapMap;
+
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  if (Process32FirstW(snap, &entry)) {
+    do {
+      snapMap.parents[entry.th32ProcessID] = entry.th32ParentProcessID;
+      snapMap.exeNames[entry.th32ProcessID] = wideToUtf8(entry.szExeFile);
+    } while (Process32NextW(snap, &entry));
+  }
+  CloseHandle(snap);
+  return snapMap;
+}
+
+std::string getBinaryNameFromSnapshot(DWORD pid, const ProcessSnapshotMap& snapMap) {
+  auto it = snapMap.exeNames.find(pid);
+  if (it != snapMap.exeNames.end() && !it->second.empty()) {
+    return it->second;
+  }
+  return getProcessBinaryName(pid);
+}
+
 std::map<DWORD, DWORD> buildParentPidMap() {
   std::map<DWORD, DWORD> parents;
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -163,6 +194,85 @@ bool isExcludedBinaryName(const std::string& binary, const std::vector<std::stri
     }
   }
   return false;
+}
+
+bool isProcessOrAncestorExcludedSnap(DWORD pid,
+                                     DWORD excludePid,
+                                     const std::vector<std::string>& excludedTokens,
+                                     const ProcessSnapshotMap& snapMap) {
+  if (pid == 0) return false;
+  DWORD cursor = pid;
+  for (int depth = 0; depth < 10 && cursor != 0; ++depth) {
+    if (excludePid != 0 && cursor == excludePid) {
+      return true;
+    }
+    if (!excludedTokens.empty()) {
+      std::string bin = getBinaryNameFromSnapshot(cursor, snapMap);
+      if (isExcludedBinaryName(bin, excludedTokens)) {
+        return true;
+      }
+    }
+    auto it = snapMap.parents.find(cursor);
+    if (it == snapMap.parents.end() || it->second == 0 || it->second == cursor) {
+      break;
+    }
+    cursor = it->second;
+  }
+  return false;
+}
+
+bool hasAnyThirdPartyExcludedProcessRunningSnap(DWORD selfPid,
+                                                const std::vector<std::string>& excludedTokens,
+                                                const ProcessSnapshotMap& snapMap) {
+  if (excludedTokens.empty()) return false;
+  for (const auto& kv : snapMap.exeNames) {
+    DWORD pid = kv.first;
+    if (pid == 0 || pid == selfPid) continue;
+
+    bool isOwnTree = false;
+    DWORD cursor = pid;
+    for (int depth = 0; depth < 10 && cursor != 0; ++depth) {
+      if (cursor == selfPid) {
+        isOwnTree = true;
+        break;
+      }
+      auto it = snapMap.parents.find(cursor);
+      if (it == snapMap.parents.end() || it->second == 0 || it->second == cursor) {
+        break;
+      }
+      cursor = it->second;
+    }
+    if (isOwnTree) continue;
+
+    if (isExcludedBinaryName(kv.second, excludedTokens)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+DWORD resolveRootAudioPidSnap(DWORD audioPid, const ProcessSnapshotMap& snapMap) {
+  if (audioPid == 0) return 0;
+  std::string audioBinaryLower = toLowerAscii(getBinaryNameFromSnapshot(audioPid, snapMap));
+  if (audioBinaryLower.empty()) return audioPid;
+
+  DWORD rootPid = audioPid;
+  DWORD cursor = audioPid;
+  for (int depth = 0; depth < 8; ++depth) {
+    auto it = snapMap.parents.find(cursor);
+    if (it == snapMap.parents.end() || it->second == 0 || it->second == cursor) {
+      break;
+    }
+    DWORD parentPid = it->second;
+    std::string parentBinaryLower = toLowerAscii(getBinaryNameFromSnapshot(parentPid, snapMap));
+    if (parentBinaryLower == audioBinaryLower) {
+      rootPid = parentPid;
+      cursor = parentPid;
+    } else {
+      break;
+    }
+  }
+  return rootPid;
 }
 
 bool isProcessOrAncestorExcluded(DWORD pid,
@@ -332,10 +442,8 @@ BOOL CALLBACK enumTopLevelWindows(HWND hwnd, LPARAM lParam) {
   return TRUE;
 }
 
-std::set<DWORD> listActiveAudioSessionPids() {
+std::set<DWORD> listActiveAudioSessionPidsNoCoInit() {
   std::set<DWORD> pids;
-  HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  bool shouldUninit = SUCCEEDED(hrInit);
 
   IMMDeviceEnumerator* enumerator = nullptr;
   IMMDevice* device = nullptr;
@@ -381,6 +489,13 @@ std::set<DWORD> listActiveAudioSessionPids() {
     enumerator->Release();
   }
 
+  return pids;
+}
+
+std::set<DWORD> listActiveAudioSessionPids() {
+  HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  bool shouldUninit = SUCCEEDED(hrInit);
+  std::set<DWORD> pids = listActiveAudioSessionPidsNoCoInit();
   if (shouldUninit) {
     CoUninitialize();
   }
@@ -872,18 +987,32 @@ class LoopbackSession {
 
   void drainInto(std::vector<float>& out, size_t maxSamples) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    const size_t count = std::min(maxSamples, m_samples.size());
+    const size_t count = std::min(maxSamples, m_count);
     out.resize(count);
-    for (size_t i = 0; i < count; ++i) {
-      out[i] = m_samples.front();
-      m_samples.pop_front();
+    if (count == 0) return;
+
+    const size_t first = std::min(count, kMaxBufferedSamples - m_readPos);
+    std::memcpy(out.data(), m_ring.data() + m_readPos, first * sizeof(float));
+    if (count > first) {
+      std::memcpy(out.data() + first, m_ring.data(), (count - first) * sizeof(float));
     }
+    m_readPos = (m_readPos + count) % kMaxBufferedSamples;
+    m_count -= count;
   }
 
   void drainAll(std::vector<float>& out) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    out.assign(m_samples.begin(), m_samples.end());
-    m_samples.clear();
+    out.resize(m_count);
+    if (m_count == 0) return;
+
+    const size_t first = std::min(m_count, kMaxBufferedSamples - m_readPos);
+    std::memcpy(out.data(), m_ring.data() + m_readPos, first * sizeof(float));
+    if (m_count > first) {
+      std::memcpy(out.data() + first, m_ring.data(), (m_count - first) * sizeof(float));
+    }
+    m_readPos = 0;
+    m_writePos = 0;
+    m_count = 0;
   }
 
   bool hasFailed() const { return m_failed.load(); }
@@ -894,12 +1023,31 @@ class LoopbackSession {
   void pushSamples(const float* data, size_t count) {
     if (count == 0) return;
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (size_t i = 0; i < count; ++i) {
-      if (m_samples.size() >= kMaxBufferedSamples) {
-        m_samples.pop_front();
-      }
-      m_samples.push_back(data[i]);
+
+    if (count >= kMaxBufferedSamples) {
+      const float* tail = data + (count - kMaxBufferedSamples);
+      std::memcpy(m_ring.data(), tail, kMaxBufferedSamples * sizeof(float));
+      m_readPos = 0;
+      m_writePos = 0;
+      m_count = kMaxBufferedSamples;
+      return;
     }
+
+    const size_t overflow = (m_count + count > kMaxBufferedSamples)
+                                ? (m_count + count - kMaxBufferedSamples)
+                                : 0;
+    if (overflow > 0) {
+      m_readPos = (m_readPos + overflow) % kMaxBufferedSamples;
+      m_count -= overflow;
+    }
+
+    const size_t first = std::min(count, kMaxBufferedSamples - m_writePos);
+    std::memcpy(m_ring.data() + m_writePos, data, first * sizeof(float));
+    if (count > first) {
+      std::memcpy(m_ring.data(), data + first, (count - first) * sizeof(float));
+    }
+    m_writePos = (m_writePos + count) % kMaxBufferedSamples;
+    m_count += count;
   }
 
   void runLoop() {
@@ -1101,7 +1249,10 @@ class LoopbackSession {
   std::atomic<bool> m_failed{false};
   std::thread m_thread;
   std::mutex m_mutex;
-  std::deque<float> m_samples;
+  std::vector<float> m_ring = std::vector<float>(kMaxBufferedSamples, 0.0f);
+  size_t m_readPos = 0;
+  size_t m_writePos = 0;
+  size_t m_count = 0;
 };
 
 int runSelectiveSystemCapture(DWORD selfPid, const std::vector<std::string>& excludedTokens) {
@@ -1128,7 +1279,10 @@ int runSelectiveSystemCapture(DWORD selfPid, const std::vector<std::string>& exc
   });
   stdinWatcher.detach();
 
-  constexpr size_t kChunkFrames = 480; // 10 ms at 48 kHz
+  HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  bool shouldUninit = SUCCEEDED(hrCo);
+
+  constexpr size_t kChunkFrames = 960; // 20 ms at 48 kHz
   constexpr size_t kChunkSamples = kChunkFrames * kChannels;
 
   std::unique_ptr<LoopbackSession> fastPathSession;
@@ -1136,18 +1290,18 @@ int runSelectiveSystemCapture(DWORD selfPid, const std::vector<std::string>& exc
   std::map<DWORD, std::chrono::steady_clock::time_point> failedCooldowns;
   bool mixerMode = false;
 
-  auto lastTopologyCheck = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+  auto lastTopologyCheck = std::chrono::steady_clock::now() - std::chrono::seconds(3);
   auto nextTick = std::chrono::steady_clock::now();
   std::vector<float> mixBuffer(kChunkSamples, 0.0f);
   std::vector<float> drainBuffer;
 
   while (WaitForSingleObject(hStopEvent, 0) != WAIT_OBJECT_0) {
     auto now = std::chrono::steady_clock::now();
-    if (now - lastTopologyCheck >= std::chrono::milliseconds(500)) {
+    if (now - lastTopologyCheck >= std::chrono::milliseconds(2000)) {
       lastTopologyCheck = now;
-      std::map<DWORD, DWORD> parentMap = buildParentPidMap();
+      ProcessSnapshotMap snapMap = buildProcessSnapshotMap();
       bool thirdPartyExcludedRunning =
-          hasAnyThirdPartyExcludedProcessRunning(selfPid, excludedTokens, parentMap);
+          hasAnyThirdPartyExcludedProcessRunningSnap(selfPid, excludedTokens, snapMap);
 
       if (thirdPartyExcludedRunning && !mixerMode) {
         if (fastPathSession) {
@@ -1164,12 +1318,13 @@ int runSelectiveSystemCapture(DWORD selfPid, const std::vector<std::string>& exc
         }
       } else {
         std::set<DWORD> desiredRootPids;
-        for (DWORD audioPid : listActiveAudioSessionPids()) {
-          if (isProcessOrAncestorExcluded(audioPid, selfPid, excludedTokens, parentMap)) {
+        for (DWORD audioPid : listActiveAudioSessionPidsNoCoInit()) {
+          if (isProcessOrAncestorExcludedSnap(audioPid, selfPid, excludedTokens, snapMap)) {
             continue;
           }
-          DWORD rootPid = resolveRootAudioPid(audioPid, parentMap);
-          if (rootPid == 0 || isProcessOrAncestorExcluded(rootPid, selfPid, excludedTokens, parentMap)) {
+          DWORD rootPid = resolveRootAudioPidSnap(audioPid, snapMap);
+          if (rootPid == 0 ||
+              isProcessOrAncestorExcludedSnap(rootPid, selfPid, excludedTokens, snapMap)) {
             continue;
           }
           desiredRootPids.insert(rootPid);
@@ -1210,7 +1365,7 @@ int runSelectiveSystemCapture(DWORD selfPid, const std::vector<std::string>& exc
         }
         std::fflush(stdout);
       }
-      WaitForSingleObject(hStopEvent, 10);
+      WaitForSingleObject(hStopEvent, 20);
       continue;
     }
 
@@ -1233,14 +1388,14 @@ int runSelectiveSystemCapture(DWORD selfPid, const std::vector<std::string>& exc
     }
     std::fflush(stdout);
 
-    nextTick += std::chrono::milliseconds(10);
+    nextTick += std::chrono::milliseconds(20);
     auto afterWrite = std::chrono::steady_clock::now();
     if (nextTick > afterWrite) {
       auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(nextTick - afterWrite).count();
       if (waitMs > 0) {
         WaitForSingleObject(hStopEvent, static_cast<DWORD>(waitMs));
       }
-    } else if (afterWrite - nextTick > std::chrono::milliseconds(50)) {
+    } else if (afterWrite - nextTick > std::chrono::milliseconds(60)) {
       nextTick = afterWrite;
     }
   }
@@ -1255,6 +1410,9 @@ int runSelectiveSystemCapture(DWORD selfPid, const std::vector<std::string>& exc
   perAppSessions.clear();
 
   CloseHandle(hStopEvent);
+  if (shouldUninit) {
+    CoUninitialize();
+  }
   return 0;
 }
 

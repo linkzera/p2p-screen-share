@@ -103,6 +103,49 @@ export function readLinuxCmdline(pid: number): string | null {
 }
 
 /**
+ * Async version of `readLinuxAncestorPids` using `fs.promises.readFile` to avoid
+ * blocking the Electron main event loop during PipeWire graph syncs.
+ */
+export async function readLinuxAncestorPidsAsync(
+  pid: number,
+  maxDepth = 10,
+): Promise<Set<number>> {
+  const ancestors = new Set<number>();
+  if (!Number.isInteger(pid) || pid <= 0) return ancestors;
+
+  let current = pid;
+  for (let depth = 0; depth < maxDepth; depth++) {
+    try {
+      const statContent = await fs.promises.readFile(`/proc/${current}/stat`, 'utf8');
+      const ppid = parseLinuxProcStatPpid(statContent);
+      if (!ppid || ppid === current || ancestors.has(ppid)) {
+        break;
+      }
+      ancestors.add(ppid);
+      current = ppid;
+    } catch {
+      break;
+    }
+  }
+
+  return ancestors;
+}
+
+/**
+ * Async version of `readLinuxCmdline` using `fs.promises.readFile`.
+ */
+export async function readLinuxCmdlineAsync(pid: number): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const raw = await fs.promises.readFile(`/proc/${pid}/cmdline`, 'utf8');
+    const normalized = raw.replace(/\0+/g, ' ').trim();
+    return normalized.length > 0 ? normalized : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Returns true if the audio source belongs to Discord, Vesktop, Salinha, or our own process tree
  * so it can be automatically excluded to prevent voice/stream echo.
  * Never inspects media/window titles so unrelated browsers playing videos are not muted.

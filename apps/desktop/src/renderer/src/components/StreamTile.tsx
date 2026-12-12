@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 
 interface StreamTileProps {
   id: string;
@@ -11,13 +11,13 @@ interface StreamTileProps {
   muted: boolean;
   statusText?: string;
   audioBadge?: string;
-  onVolumeChange?: (volume: number) => void;
-  onToggleMute?: () => void;
-  onToggleFocus?: () => void;
-  onHide?: () => void;
+  onVolumeChange?: (id: string, volume: number) => void;
+  onToggleMute?: (id: string) => void;
+  onToggleFocus?: (id: string) => void;
+  onHide?: (id: string) => void;
 }
 
-export function StreamTile({
+export const StreamTile = memo(function StreamTile({
   id,
   label,
   stream,
@@ -34,22 +34,33 @@ export function StreamTile({
   onHide,
 }: StreamTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [previewHidden, setPreviewHidden] = useState(false);
+  const [documentHidden, setDocumentHidden] = useState(
+    () => typeof document !== 'undefined' && document.hidden,
+  );
+
+  useEffect(() => {
+    if (!isLocal || typeof document === 'undefined') return;
+    const handleVisibility = () => setDocumentHidden(document.hidden);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [isLocal]);
+
+  const pauseLocalPreview = isLocal && (previewHidden || documentHidden);
 
   useEffect(() => {
     const videoEl = videoRef.current;
     if (!videoEl) return;
 
-    if (videoEl.srcObject !== stream) {
-      videoEl.srcObject = stream;
+    const targetStream = pauseLocalPreview ? null : stream;
+    if (videoEl.srcObject !== targetStream) {
+      videoEl.srcObject = targetStream;
     }
 
-    videoEl.volume = isLocal ? 0 : volume;
-    videoEl.muted = isLocal || muted;
-
-    if (stream) {
+    if (targetStream) {
       void videoEl.play().catch(() => {});
     }
-  }, [stream, isLocal, volume, muted]);
+  }, [stream, pauseLocalPreview]);
 
   useEffect(() => {
     const videoEl = videoRef.current;
@@ -75,15 +86,28 @@ export function StreamTile({
           {statusText && <span className="status-pill">{statusText}</span>}
         </div>
         <div className="stream-tile-actions">
+          {isLocal && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setPreviewHidden((prev) => !prev)}
+            >
+              {previewHidden ? 'Mostrar prévia' : 'Ocultar prévia'}
+            </button>
+          )}
           {canFocus && onToggleFocus && (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onToggleFocus}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => onToggleFocus(id)}
+            >
               {isFocused ? 'Grade' : 'Destacar'}
             </button>
           )}
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            disabled={!stream}
+            disabled={!stream || pauseLocalPreview}
             onClick={() => void videoRef.current?.requestFullscreen()}
           >
             Tela Cheia
@@ -93,7 +117,7 @@ export function StreamTile({
               type="button"
               className="btn btn-secondary btn-sm"
               title={isLocal ? 'Ocultar sua prévia local' : 'Não ver esta transmissão'}
-              onClick={onHide}
+              onClick={() => onHide(id)}
             >
               Ocultar
             </button>
@@ -104,6 +128,11 @@ export function StreamTile({
       <div className="stream-tile-video">
         <video ref={videoRef} autoPlay playsInline muted={isLocal || muted} />
         {!stream && <div className="video-placeholder">Conectando à transmissão...</div>}
+        {stream && pauseLocalPreview && (
+          <div className="video-placeholder">
+            Prévia local pausada para economizar CPU/GPU
+          </div>
+        )}
       </div>
 
       <div className="stream-tile-footer">
@@ -113,7 +142,11 @@ export function StreamTile({
           </span>
         ) : (
           <>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onToggleMute}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => onToggleMute?.(id)}
+            >
               {muted ? 'Ativar Áudio' : 'Silenciar'}
             </button>
             <label className="field-label" htmlFor={`volume-${id}`}>
@@ -127,7 +160,7 @@ export function StreamTile({
               max={1}
               step={0.05}
               value={muted ? 0 : volume}
-              onChange={(e) => onVolumeChange?.(Number(e.target.value))}
+              onChange={(e) => onVolumeChange?.(id, Number(e.target.value))}
             />
             <span className="volume-percent">{effectivePercent}%</span>
           </>
@@ -135,4 +168,4 @@ export function StreamTile({
       </div>
     </section>
   );
-}
+});

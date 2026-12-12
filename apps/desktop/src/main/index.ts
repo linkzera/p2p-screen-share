@@ -1,6 +1,7 @@
 import { app, BrowserWindow, desktopCapturer, ipcMain, session } from 'electron';
 import path from 'node:path';
 import { createAudioCaptureAdapter } from './audio';
+import { PcmChunkBatcher } from './audio/pcmBatcher';
 import type {
   PrepareDisplayMediaOptions,
   StartAudioCaptureOptions,
@@ -16,6 +17,7 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 const audioAdapter = createAudioCaptureAdapter();
 let mainWindow: BrowserWindow | null = null;
 let pendingDisplayMedia: PrepareDisplayMediaOptions | null = null;
+let activePcmBatcher: PcmChunkBatcher | null = null;
 
 function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
@@ -30,7 +32,7 @@ function createWindow(): BrowserWindow {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
-      backgroundThrottling: false,
+      backgroundThrottling: true,
     },
   });
 
@@ -42,6 +44,8 @@ function createWindow(): BrowserWindow {
 
   win.on('closed', () => {
     pendingDisplayMedia = null;
+    activePcmBatcher?.dispose();
+    activePcmBatcher = null;
     void audioAdapter.stopCapture();
     if (mainWindow === win) {
       mainWindow = null;
@@ -68,7 +72,11 @@ app.whenReady().then(() => {
     pendingDisplayMedia = null;
 
     try {
-      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+      const sources = await desktopCapturer.getSources({
+        types: ['screen', 'window'],
+        thumbnailSize: { width: 0, height: 0 },
+        fetchWindowIcons: false,
+      });
       const selected = selection
         ? (sources.find((s) => s.id === selection.videoSourceId) ?? sources[0])
         : sources[0];
@@ -97,7 +105,7 @@ app.whenReady().then(() => {
   ipcMain.handle('sources:list-video', async (): Promise<VideoSourceItem[]> => {
     const sources = await desktopCapturer.getSources({
       types: ['screen', 'window'],
-      thumbnailSize: { width: 320, height: 180 },
+      thumbnailSize: { width: 240, height: 135 },
       fetchWindowIcons: false,
     });
 
@@ -105,8 +113,14 @@ app.whenReady().then(() => {
       id: source.id,
       name: source.name,
       kind: source.id.startsWith('screen:') ? 'screen' : 'window',
-      thumbnailDataUrl: source.thumbnail.toDataURL(),
+      thumbnailDataUrl: `data:image/jpeg;base64,${source.thumbnail.toJPEG(70).toString('base64')}`,
     }));
+  });
+
+  ipcMain.handle('app:set-background-throttling', (_event, enabled: boolean) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.setBackgroundThrottling(Boolean(enabled));
+    }
   });
 
   ipcMain.handle('sources:list-audio', async () => {
@@ -114,12 +128,19 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('audio:start', async (_event, options: StartAudioCaptureOptions) => {
+    activePcmBatcher?.dispose();
+    activePcmBatcher = new PcmChunkBatcher({
+      onBatch: (batch) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('audio:pcm-chunk', batch);
+        }
+      },
+    });
+
     await audioAdapter.startCapture(
       options,
       (chunk) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('audio:pcm-chunk', chunk);
-        }
+        activePcmBatcher?.push(chunk);
       },
       (err) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -130,6 +151,8 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('audio:stop', async () => {
+    activePcmBatcher?.dispose();
+    activePcmBatcher = null;
     await audioAdapter.stopCapture();
   });
 
@@ -144,6 +167,8 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  activePcmBatcher?.dispose();
+  activePcmBatcher = null;
   void audioAdapter.stopCapture();
 });
 
