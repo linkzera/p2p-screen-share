@@ -2,6 +2,10 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## Não lançado
+
+- Abertura do AppImage no Linux voltou a ser rápida: o build deixou de usar `compression: "maximum"` (squashfs XZ com blocos de 1 MiB), que reduzia o download para ~102 MB mas fazia o app levar vários segundos a mais para carregar. O padrão (gzip) adiciona ~25 MB ao AppImage e mantém o script de build como estava até a 0.3.2.
+
 ## v0.3.5
 
 - Correção do áudio do sistema no Linux: a captura seletiva ociosa (nenhum aplicativo tocando ou linkado) não é mais encerrada pelo watchdog após ~15s — os links do PipeWire são re-sincronizados e o áudio volta sozinho quando uma fonte aparece, sem precisar reiniciar a transmissão.

@@ -75,8 +75,7 @@
         "repo": "salinha-p2p-releases"
       }
     ],
-    "executableName": "salinha-p2p",
-    "compression": "maximum"
+    "executableName": "salinha-p2p"
   },
   "dependencies": {
     "@p2p/shared": "*",
