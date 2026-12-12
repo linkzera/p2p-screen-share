@@ -2,6 +2,16 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.3.3
+
+- Visual renovado: ícones nas ações, sistema de cores/estados consistente, foco de teclado visível em todos os controles, scrollbars discretas no tema escuro e respeito a `prefers-reduced-motion`.
+- Lobby mais direto: senha da sala em campo único, código com rótulo e formato explicado, botões desabilitados até URL/código válidos, feedback do botão clicado ("Conectando…"/"Entrando…") e **Entrar e Transmitir** em um fluxo só.
+- Seletor de tela/janela melhor: busca por nome, navegação por teclado (setas, Enter e duplo-clique confirmam), foco preso ao modal, escolha manual de áudio preservada ao trocar de fonte, resumo da seleção no rodapé e estados de carregamento/erro claros.
+- Sala mais legível: grade que se ajusta à janela sem rolagem da página, contadores corretos de ao vivo/conectando/visíveis, chips de participantes com presença unificada (ao vivo, conectando, oculta) e restauração individual no estado "tudo oculto".
+- Diagnóstico de conexão nos tiles: bitrate, fps, resolução, perda e jitter do recebimento; qualidade efetiva quando o envio é limitado pelo número de participantes; estado dos seus envios visível para quem transmite; banner de reconexão da sinalização com tentativa e próxima espera.
+- Última tela transmitida lembrada: botão **Transmitir de novo** retransmite em um clique; prévia pausa sozinha quando a janela fica oculta.
+- Desempenho: áudio com buffers pré-alocados e lotes maiores (menos eventos de IPC), janelas de envio limitadas desde o primeiro frame no Windows, menos trabalho repetido de `pw-dump`/`/proc` no Linux, instalador do Linux ~20% menor (102 MB) e release sem artefatos macOS por enquanto (build macOS desativado no CI).
+
 ## v0.3.2
 
 - Salas com **senha opcional**: defina-a ao criar a sala e informe a mesma senha ao entrar; senhas nunca são salvas no histórico nem registradas em logs.
