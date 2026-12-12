@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.3.0
+
+- Aceleração de vídeo por hardware (VA-API) ativada por padrão no Linux (Electron/Chromium) para reduzir o uso de CPU em transmissões WebRTC, com fallback via `SALINHA_DISABLE_HW_ACCEL=1`.
+- Preferência por codecs leves/acelerados por hardware (H.264/VP8) também no recebimento de streams e aplicação confiável dos parâmetros de encoding WebRTC após a negociação SDP.
+- Suporte a códigos de sala fixos/personalizados com criação automática ao entrar.
+
 ## v0.2.4
 
 - Opção de ocultar e reexibir transmissões específicas na sala (pelo cabeçalho do tile ou pela barra de participantes), desabilitando as tracks remotas ocultas.
