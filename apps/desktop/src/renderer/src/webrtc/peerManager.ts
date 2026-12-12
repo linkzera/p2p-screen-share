@@ -220,12 +220,16 @@ export class RoomPeerManager {
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
-        this.signaling.send({
-          type: 'ice-candidate',
-          targetPeerId,
-          streamPeerId: this.localPeerId,
-          candidate: event.candidate.toJSON() as IceCandidatePayload,
-        });
+        try {
+          this.signaling.send({
+            type: 'ice-candidate',
+            targetPeerId,
+            streamPeerId: this.localPeerId,
+            candidate: event.candidate.toJSON() as IceCandidatePayload,
+          });
+        } catch {
+          // Ignore ICE trickling errors while signaling is reconnecting.
+        }
       }
     };
 
@@ -411,12 +415,16 @@ export class RoomPeerManager {
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
-        this.signaling.send({
-          type: 'ice-candidate',
-          targetPeerId: fromPeerId,
-          streamPeerId,
-          candidate: event.candidate.toJSON() as IceCandidatePayload,
-        });
+        try {
+          this.signaling.send({
+            type: 'ice-candidate',
+            targetPeerId: fromPeerId,
+            streamPeerId,
+            candidate: event.candidate.toJSON() as IceCandidatePayload,
+          });
+        } catch {
+          // Ignore ICE trickling errors while signaling is reconnecting.
+        }
       }
     };
 

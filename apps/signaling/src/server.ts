@@ -15,6 +15,7 @@ interface Peer {
   roomCode: string | null;
   displayName: string;
   isStreaming: boolean;
+  isAlive: boolean;
 }
 
 interface Room {
@@ -59,6 +60,12 @@ function resolveDisplayName(rawName: string | undefined, room: Room): string {
   return sanitized || `Participante ${participantNumber}`;
 }
 
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 25_000;
+
+export interface SignalingServerOptions {
+  heartbeatIntervalMs?: number;
+}
+
 export interface SignalingServerHandle {
   wss: WebSocketServer;
   port: number;
@@ -73,10 +80,28 @@ export interface SignalingServerHandle {
 export async function createSignalingServer(
   port = 8787,
   host = '0.0.0.0',
+  options: SignalingServerOptions = {},
 ): Promise<SignalingServerHandle> {
   const wss = new WebSocketServer({ port, host });
   const peers = new Map<string, Peer>();
   const rooms = new Map<string, Room>();
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+
+  const heartbeatTimer =
+    heartbeatIntervalMs > 0
+      ? setInterval(() => {
+          for (const peer of peers.values()) {
+            if (peer.ws.readyState !== WebSocket.OPEN) continue;
+            if (!peer.isAlive) {
+              peer.ws.terminate();
+              continue;
+            }
+            peer.isAlive = false;
+            peer.ws.ping();
+          }
+        }, heartbeatIntervalMs)
+      : null;
+  heartbeatTimer?.unref();
 
   function broadcastToRoom(room: Room, excludePeerId: string, msg: ServerMessage): void {
     for (const participantId of room.participants) {
@@ -113,10 +138,16 @@ export async function createSignalingServer(
       roomCode: null,
       displayName: '',
       isStreaming: false,
+      isAlive: true,
     };
     peers.set(peer.id, peer);
 
+    ws.on('pong', () => {
+      peer.isAlive = true;
+    });
+
     ws.on('message', (data) => {
+      peer.isAlive = true;
       const raw = typeof data === 'string' ? data : data.toString('utf8');
       const msg = parseClientMessage(raw);
       if (!msg) {
@@ -298,6 +329,9 @@ export async function createSignalingServer(
     port: actualPort,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+        }
         for (const client of wss.clients) {
           client.terminate();
         }

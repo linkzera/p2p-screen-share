@@ -331,4 +331,49 @@ describe('signaling server', () => {
       message: expect.any(String),
     });
   });
+
+  it('sends WebSocket ping keep-alives and terminates unresponsive clients', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1', { heartbeatIntervalMs: 40 });
+    handles.push(srv);
+
+    const healthy = await connectClient(srv.port);
+    sockets.push(healthy);
+    let pingsReceived = 0;
+    healthy.on('ping', () => {
+      pingsReceived += 1;
+    });
+
+    const createdPromise = nextMessage(healthy);
+    healthy.send(JSON.stringify({ type: 'create-room', displayName: 'Alice' }));
+    const created = await createdPromise;
+    if (created.type !== 'room-created') throw new Error('Expected room-created');
+
+    const unresponsive = new WebSocket(`ws://127.0.0.1:${srv.port}`, { autoPong: false });
+    sockets.push(unresponsive);
+    await new Promise<void>((resolve, reject) => {
+      unresponsive.once('open', () => resolve());
+      unresponsive.once('error', reject);
+    });
+
+    const healthySawJoin = nextMessage(healthy);
+    const unresponsiveJoined = nextMessage(unresponsive);
+    unresponsive.send(
+      JSON.stringify({ type: 'join-room', roomCode: created.roomCode, displayName: 'Ghost' }),
+    );
+    const [joined] = await Promise.all([unresponsiveJoined, healthySawJoin]);
+    if (joined.type !== 'room-joined') throw new Error('Expected room-joined');
+
+    const peerLeftPromise = nextMessage(healthy);
+    const unresponsiveClosed = new Promise<void>((resolve) => {
+      unresponsive.once('close', () => resolve());
+    });
+
+    const [peerLeft] = await Promise.all([peerLeftPromise, unresponsiveClosed]);
+    expect(peerLeft).toEqual({
+      type: 'peer-left',
+      peerId: joined.peerId,
+    });
+    expect(healthy.readyState).toBe(WebSocket.OPEN);
+    expect(pingsReceived).toBeGreaterThanOrEqual(2);
+  });
 });

@@ -70,6 +70,7 @@ export function App() {
   const [roomCodeInput, setRoomCodeInput] = useState('');
   const [activeRoomCode, setActiveRoomCode] = useState('');
   const [connectionState, setConnectionState] = useState<string>('Desconectado');
+  const [isSignalingConnected, setIsSignalingConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -87,6 +88,11 @@ export function App() {
 
   const inRoomRef = useRef(inRoom);
   inRoomRef.current = inRoom;
+  const activeRoomCodeRef = useRef(activeRoomCode);
+  activeRoomCodeRef.current = activeRoomCode;
+  const localDisplayNameRef = useRef(localDisplayName);
+  localDisplayNameRef.current = localDisplayName;
+  const isReconnectingRef = useRef(false);
   const isLocalStreamingRef = useRef(isLocalStreaming);
   isLocalStreamingRef.current = isLocalStreaming;
   const localStreamRef = useRef<MediaStream | null>(localStream);
@@ -129,6 +135,8 @@ export function App() {
     setPeerAudioSettings({});
     setHiddenStreamIds([]);
     setFocusedStreamId(null);
+    setIsSignalingConnected(false);
+    isReconnectingRef.current = false;
     setConnectionState('Desconectado');
   }, [stopLocalMedia]);
 
@@ -227,6 +235,7 @@ export function App() {
       const trimmedUrl = signalingUrl.trim();
       const client = new SignalingClient();
       await client.connect(trimmedUrl);
+      setIsSignalingConnected(true);
       recordSignalingUrl(trimmedUrl);
       signalingRef.current = client;
 
@@ -243,6 +252,7 @@ export function App() {
             setActiveRoomCode(msg.roomCode);
             setPeers([]);
             setInRoom(true);
+            setIsSignalingConnected(true);
             setConnectionState('Na sala (P2P)');
 
             if (initialStream) {
@@ -255,6 +265,7 @@ export function App() {
             break;
           }
           case 'room-joined': {
+            peerManagerRef.current?.closeAll();
             const manager = createRoomPeerManager(client, msg.peerId);
             peerManagerRef.current = manager;
             manager.setInitialPeers(msg.peers.map((p) => p.peerId));
@@ -262,9 +273,28 @@ export function App() {
             setLocalDisplayName(msg.displayName);
             setActiveRoomCode(msg.roomCode);
             setPeers(msg.peers);
+            setRemoteStreams({});
+            setRemoteConnectionStates({});
+            const peerIdSet = new Set(msg.peers.map((p) => p.peerId));
+            setHiddenStreamIds((prev) => prev.filter((id) => id === 'local' || peerIdSet.has(id)));
             setInRoom(true);
-            setIsLocalStreaming(false);
+            setIsSignalingConnected(true);
+            isReconnectingRef.current = false;
+            setError(null);
             setConnectionState('Na sala (P2P)');
+
+            const activeLocalStream = localStreamRef.current;
+            const hasLiveLocalStream =
+              isLocalStreamingRef.current &&
+              activeLocalStream !== null &&
+              activeLocalStream.getTracks().some((t) => t.readyState === 'live');
+            if (hasLiveLocalStream) {
+              manager.setLocalStream(activeLocalStream, activeQualityRef.current);
+              setIsLocalStreaming(true);
+              client.send({ type: 'stream-state', isStreaming: true });
+            } else {
+              setIsLocalStreaming(false);
+            }
             break;
           }
           case 'peer-joined': {
@@ -307,16 +337,53 @@ export function App() {
             );
             break;
           case 'error':
-            setError(msg.message);
-            if (!inRoomRef.current) {
-              void cleanupSession();
+            if (isReconnectingRef.current && msg.code === 'ROOM_NOT_FOUND') {
+              isReconnectingRef.current = false;
+              setIsSignalingConnected(false);
+              setConnectionState('Sala encerrada no servidor');
+              setError(
+                'A sala não existe mais no servidor (ele pode ter reiniciado). Saia e crie uma nova sala.',
+              );
+            } else {
+              setError(msg.message);
+              if (!inRoomRef.current) {
+                void cleanupSession();
+              }
             }
             break;
         }
       });
 
       client.onClose(() => {
+        setIsSignalingConnected(false);
         setConnectionState('Sinalização desconectada');
+      });
+
+      client.onReconnecting((attempt) => {
+        isReconnectingRef.current = true;
+        setIsSignalingConnected(false);
+        setConnectionState(
+          attempt > 1
+            ? `Reconectando sinalização (${attempt})...`
+            : 'Reconectando sinalização...',
+        );
+      });
+
+      client.onReconnect(() => {
+        if (inRoomRef.current && activeRoomCodeRef.current) {
+          const name = localDisplayNameRef.current;
+          try {
+            client.send(
+              name
+                ? { type: 'join-room', roomCode: activeRoomCodeRef.current, displayName: name }
+                : { type: 'join-room', roomCode: activeRoomCodeRef.current },
+            );
+          } catch {
+            // Ignore transient send error; close/reconnect handlers will retry if needed
+          }
+          return;
+        }
+        setIsSignalingConnected(true);
       });
 
       onConnected(client);
@@ -336,6 +403,10 @@ export function App() {
     activeQualityRef.current = selection.quality;
 
     if (inRoomRef.current && pickerIntentRef.current === 'in-room-stream') {
+      if (!signalingRef.current?.isConnected()) {
+        setError('Aguardando reconexão com o servidor de sinalização.');
+        return;
+      }
       try {
         const stream = await startCaptureWithSelection(selection);
         peerManagerRef.current?.setLocalStream(stream, selection.quality);
@@ -548,8 +619,10 @@ export function App() {
               {updateStatus.state === 'checking' ? 'Verificando...' : 'Verificar atualização'}
             </button>
           )}
-          <div className={`status-pill ${inRoom ? 'connected' : ''}`}>
-            {inRoom && isLocalStreaming ? 'Transmitindo (P2P)' : connectionState}
+          <div className={`status-pill ${inRoom && isSignalingConnected ? 'connected' : ''}`}>
+            {inRoom && isSignalingConnected && isLocalStreaming
+              ? 'Transmitindo (P2P)'
+              : connectionState}
           </div>
         </div>
       </header>
@@ -730,6 +803,12 @@ export function App() {
               {!isLocalStreaming ? (
                 <button
                   className="btn btn-primary"
+                  disabled={!isSignalingConnected}
+                  title={
+                    !isSignalingConnected
+                      ? 'Aguardando reconexão com o servidor de sinalização'
+                      : undefined
+                  }
                   onClick={() => {
                     setError(null);
                     pickerIntentRef.current = 'in-room-stream';
@@ -742,6 +821,12 @@ export function App() {
                 <>
                   <button
                     className="btn btn-secondary"
+                    disabled={!isSignalingConnected}
+                    title={
+                      !isSignalingConnected
+                        ? 'Aguardando reconexão com o servidor de sinalização'
+                        : undefined
+                    }
                     onClick={() => {
                       setError(null);
                       pickerIntentRef.current = 'in-room-stream';
