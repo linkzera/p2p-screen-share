@@ -680,10 +680,7 @@ export function App() {
                   className={`participant-chip ${isLocalStreaming ? 'streaming' : ''} ${localHidden ? 'hidden-stream' : ''}`}
                 >
                   <span className={isLocalStreaming ? 'live-dot' : 'idle-dot'} />
-                  <span
-                    className="participant-name"
-                    title={`${localDisplayName || 'Você'} (Você)`}
-                  >
+                  <span className="participant-name" title={`${localDisplayName || 'Você'} (Você)`}>
                     {localDisplayName || 'Você'} (Você)
                   </span>
                   {isLocalStreaming && (

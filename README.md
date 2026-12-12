@@ -65,12 +65,12 @@ O CI (`.github/workflows/ci.yml`) roda todos esses gates em push/PR; o workflow 
 
 ## Variáveis de ambiente
 
-| Variável                     | Onde                     | Efeito                                                                                                                                                              |
-| ---------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `VITE_SIGNALING_URL`         | build (desktop)          | URL `wss://`/`ws://` padrão do servidor embutida no executável. Releases por tag falham se ela estiver vazia.                                                       |
+| Variável                     | Onde                     | Efeito                                                                                                                                                                                                                                                              |
+| ---------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `VITE_SIGNALING_URL`         | build (desktop)          | URL `wss://`/`ws://` padrão do servidor embutida no executável. Releases por tag falham se ela estiver vazia.                                                                                                                                                       |
 | `VITE_ICE_SERVERS`           | build (desktop)          | JSON de ICE servers, ex.: `[{"urls":"turn:turn.exemplo.com:3478","username":"u","credential":"s"}]`. Sem ela, só STUN público (falha atrás de NAT simétrico/CGNAT). No release do GitHub, vem da variável/secret `VITE_ICE_SERVERS` do repositório quando definida. |
-| `PORT` / `HOST`              | signaling                | Porta/host de escuta (padrão `8787` / `0.0.0.0`).                                                                                                                   |
-| `SALINHA_DISABLE_HW_ACCEL=1` | runtime (desktop, Linux) | Desativa aceleração de hardware VA-API.                                                                                                                             |
+| `PORT` / `HOST`              | signaling                | Porta/host de escuta (padrão `8787` / `0.0.0.0`).                                                                                                                                                                                                                   |
+| `SALINHA_DISABLE_HW_ACCEL=1` | runtime (desktop, Linux) | Desativa aceleração de hardware VA-API.                                                                                                                                                                                                                             |
 
 ## Troubleshooting
 
