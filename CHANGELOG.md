@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.3.5
+
+- Correção do áudio do sistema no Linux: a captura seletiva ociosa (nenhum aplicativo tocando ou linkado) não é mais encerrada pelo watchdog após ~15s — os links do PipeWire são re-sincronizados e o áudio volta sozinho quando uma fonte aparece, sem precisar reiniciar a transmissão.
+- Erro duplicado removido: o encerramento pelo watchdog não gera mais um segundo log "encerrou (código 1)" (o `pw-record` responde ao SIGTERM saindo com código 1).
+- Sincronização de links mais robusta: se o nó de captura demora a aparecer ou o monitor `pw-link` cai, a criação de links continua por polling em vez de ser abandonada silenciosamente.
+
 ## v0.3.4
 
 - Barra de menu padrão do Electron (File/Edit/View/Window) removida em todos os sistemas: a janela abre direto na interface do Salinha P2P, sem a faixa de menu no topo (Windows/Linux) nem na barra superior do sistema (macOS).
