@@ -4,6 +4,7 @@ import {
   crashReporter,
   desktopCapturer,
   ipcMain,
+  Menu,
   session,
   type IpcMainInvokeEvent,
 } from 'electron';
@@ -18,6 +19,7 @@ import {
   validateStartAudioCaptureOptions,
 } from './ipcValidation';
 import { appLogger } from './logger';
+import { menuShortcutAction } from './menuShortcuts';
 import { isAllowedNavigation, resolveDisplayMediaSource } from './navigation';
 import { setupAutoUpdater } from './updater';
 import { applyCommandLineSwitches } from './hardwareAccel';
@@ -65,6 +67,7 @@ function createWindow(): BrowserWindow {
     minHeight: 620,
     backgroundColor: '#1e1f22',
     title: 'Salinha P2P — Transmissão de Tela',
+    autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -73,6 +76,39 @@ function createWindow(): BrowserWindow {
       webSecurity: true,
       backgroundThrottling: true,
     },
+  });
+
+  // No File/Edit/View/Window menu bar on any platform (see the
+  // setApplicationMenu(null) call in whenReady). Keep the edit/quit
+  // accelerators that menu used to provide working without it.
+  win.setMenuBarVisibility(false);
+  win.webContents.on('before-input-event', (event, input) => {
+    const action = menuShortcutAction(input);
+    if (!action) return;
+    event.preventDefault();
+    switch (action) {
+      case 'quit':
+        app.quit();
+        break;
+      case 'copy':
+        win.webContents.copy();
+        break;
+      case 'cut':
+        win.webContents.cut();
+        break;
+      case 'paste':
+        win.webContents.paste();
+        break;
+      case 'selectAll':
+        win.webContents.selectAll();
+        break;
+      case 'undo':
+        win.webContents.undo();
+        break;
+      case 'redo':
+        win.webContents.redo();
+        break;
+    }
   });
 
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -105,6 +141,10 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
+  // Remove the default File/Edit/View/Window menu bar on every platform
+  // (in-window on Windows/Linux, system menu bar on macOS).
+  Menu.setApplicationMenu(null);
+
   appLogger.info('main', `iniciado v${app.getVersion()} (${process.platform})`);
 
   session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
