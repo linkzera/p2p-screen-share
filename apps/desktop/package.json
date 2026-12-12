@@ -1,6 +1,6 @@
 {
   "name": "@p2p/desktop",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Aplicativo desktop P2P de transmissão de tela com áudio isolado",
   "author": "Salinha P2P",
   "private": true,
