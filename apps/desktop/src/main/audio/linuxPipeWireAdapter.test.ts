@@ -3,6 +3,7 @@ import {
   buildHostToolEnv,
   buildLinuxCaptureCommand,
   findReplacementAppStream,
+  resolveCaptureStallAction,
 } from './linuxPipeWireAdapter';
 
 describe('buildHostToolEnv', () => {
@@ -168,6 +169,24 @@ describe('buildLinuxCaptureCommand', () => {
         hasPwRecord: false,
       }),
     ).toThrow(/não encontrada/i);
+  });
+});
+
+describe('resolveCaptureStallAction', () => {
+  it('re-syncs links instead of killing selective system capture on idle silence', () => {
+    // pw-record --target 0 produces no PCM while no source is linked, so a
+    // watchdog stall there is expected idle, not a hung process.
+    expect(
+      resolveCaptureStallAction({ mode: 'system', captureNodeName: 'salinha-p2p-sys-123-1' }),
+    ).toBe('resync-links');
+  });
+
+  it('kills and reports modes whose source should produce continuous frames', () => {
+    expect(resolveCaptureStallAction({ mode: 'system' })).toBe('kill-and-report');
+    expect(resolveCaptureStallAction({ mode: 'app' })).toBe('kill-and-report');
+    expect(
+      resolveCaptureStallAction({ mode: 'app', captureNodeName: 'salinha-p2p-sys-123-1' }),
+    ).toBe('kill-and-report');
   });
 });
 

@@ -225,10 +225,14 @@ export class WindowsWasapiAudioAdapter implements AudioCaptureAdapter {
     });
     this.activeProcess = child;
 
+    // Set when the watchdog itself terminates this child: its exit must not
+    // be reported a second time once reconnect retries are exhausted.
+    let stallReported = false;
     const watchdog = new CaptureWatchdog({
       stallMs: WINDOWS_CAPTURE_STALL_MS,
       onStall: () => {
         if (this.activeProcess === child && generation === this.captureGeneration) {
+          stallReported = true;
           onError(new Error('win-audio-capture parou de enviar áudio (timeout de captura).'));
           try {
             child.kill();
@@ -290,6 +294,11 @@ export class WindowsWasapiAudioAdapter implements AudioCaptureAdapter {
           }
           this.spawnCaptureProcess(options, onChunk, onError, generation, currentRetryCount + 1);
         }, WINDOWS_RECONNECT_DELAY_MS);
+        return;
+      }
+
+      if (stallReported) {
+        // The watchdog already reported this termination.
         return;
       }
 

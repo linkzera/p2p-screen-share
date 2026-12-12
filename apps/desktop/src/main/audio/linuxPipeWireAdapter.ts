@@ -178,6 +178,24 @@ export function buildLinuxCaptureCommand(params: LinuxCaptureCommandParams): {
   );
 }
 
+export type CaptureStallAction = 'resync-links' | 'kill-and-report';
+
+/**
+ * Decides what a capture-watchdog stall means for a spawn. Selective system
+ * capture (`pw-record --target 0`, i.e. a `captureNodeName` is set) produces
+ * no PCM while no source is linked — PipeWire does not drive an unlinked
+ * stream — so silence there is expected idle, not a hang: re-syncing the
+ * links lets audio flow as soon as a source appears. Every other mode
+ * (parecord monitor, targeted `pw-record`) yields continuous frames even in
+ * silence, so a stall there is a real failure worth killing and reporting.
+ */
+export function resolveCaptureStallAction(params: {
+  mode: 'system' | 'app';
+  captureNodeName?: string;
+}): CaptureStallAction {
+  return params.mode === 'system' && params.captureNodeName ? 'resync-links' : 'kill-and-report';
+}
+
 /**
  * Finds a replacement stream index when an application recreates its PipeWire sink-input.
  */
@@ -408,8 +426,10 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
     monitor.on('exit', () => {
       if (this.linkMonitorProcess === monitor) {
         this.linkMonitorProcess = null;
-        if (generation === this.captureGeneration && this.syncPollInterval) {
-          clearInterval(this.syncPollInterval);
+        if (generation === this.captureGeneration) {
+          // Fall back to polling even if the init poll never found the node
+          // (no safety interval installed yet) — otherwise link sync stops.
+          if (this.syncPollInterval) clearInterval(this.syncPollInterval);
           this.syncPollInterval = setInterval(() => {
             void this.syncCaptureLinks(captureNodeName, generation);
           }, LINK_FALLBACK_POLL_MS);
@@ -439,6 +459,16 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
             pollUntilNodeReady,
             Math.min(LINK_INIT_POLL_MS * 2 ** Math.max(0, attempts - 1), LINK_INIT_MAX_DELAY_MS),
           );
+          return;
+        }
+        // The capture node never appeared within the init window (slow
+        // pw-record start). Keep polling at the fallback rate instead of
+        // abandoning link sync: an unlinked pw-record --target 0 produces
+        // no audio at all, and no monitor event guarantees a retry.
+        if (!this.syncPollInterval) {
+          this.syncPollInterval = setInterval(() => {
+            void this.syncCaptureLinks(captureNodeName, generation);
+          }, LINK_FALLBACK_POLL_MS);
         }
       });
     };
@@ -574,16 +604,38 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
     });
     this.activeProcess = child;
 
+    // Set when the watchdog itself terminates this child: its exit must not
+    // be reported a second time. pw-record answers SIGTERM by exiting with
+    // code 1 (signal === null), so the SIGTERM guard in the exit handler
+    // never matches it.
+    let stallReported = false;
     const watchdog = new CaptureWatchdog({
       stallMs: CAPTURE_STALL_MS,
-      onStall: () => {
-        if (this.activeProcess === child && generation === this.captureGeneration) {
-          onError(new Error(`${command} parou de enviar áudio (timeout de captura).`));
-          try {
-            child.kill('SIGTERM');
-          } catch {
-            // Process already gone.
-          }
+      onStall: (wd) => {
+        if (this.activeProcess !== child || generation !== this.captureGeneration) {
+          return;
+        }
+        if (
+          resolveCaptureStallAction({
+            mode: options.mode,
+            captureNodeName: caps.captureNodeName,
+          }) === 'resync-links' &&
+          caps.captureNodeName
+        ) {
+          // Idle selective capture (no linked source producing frames):
+          // re-sync links and grant another stall window instead of
+          // killing a healthy pw-record that would resume with the next
+          // source. Data arrival resets the window via touch() as usual.
+          wd.touch();
+          void this.syncCaptureLinks(caps.captureNodeName, generation);
+          return;
+        }
+        stallReported = true;
+        onError(new Error(`${command} parou de enviar áudio (timeout de captura).`));
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Process already gone.
         }
       },
     });
@@ -641,6 +693,13 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
             onError,
           );
         }, APP_RECONNECT_DELAY_MS);
+        return;
+      }
+
+      if (stallReported) {
+        // Watchdog already reported this termination (and, for app mode,
+        // recovery above was still attempted) — don't emit a second,
+        // misleading "encerrou (código 1)" error for the SIGTERM answer.
         return;
       }
 

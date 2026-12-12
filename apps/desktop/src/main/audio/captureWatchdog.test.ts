@@ -12,6 +12,8 @@ describe('CaptureWatchdog', () => {
 
     watchdog.check(now + 10_000);
     expect(onStall).toHaveBeenCalledTimes(1);
+    // The handler receives the watchdog itself so it can re-arm via touch().
+    expect(onStall).toHaveBeenCalledWith(watchdog);
 
     // Still stalled: no repeated firing until activity resumes.
     watchdog.check(now + 50_000);

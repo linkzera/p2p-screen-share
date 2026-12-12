@@ -1,7 +1,8 @@
 export interface CaptureWatchdogOptions {
   stallMs?: number;
   intervalMs?: number;
-  onStall: () => void;
+  /** Receives this watchdog so handlers can re-arm it via `touch()` (e.g. idle-resync instead of terminating). */
+  onStall: (watchdog: CaptureWatchdog) => void;
   now?: () => number;
 }
 
@@ -15,7 +16,7 @@ export const DEFAULT_WATCHDOG_INTERVAL_MS = 3_000;
 export class CaptureWatchdog {
   private readonly stallMs: number;
   private readonly intervalMs: number;
-  private readonly onStall: () => void;
+  private readonly onStall: (watchdog: CaptureWatchdog) => void;
   private readonly nowFn: () => number;
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastActivityAt: number;
@@ -45,7 +46,7 @@ export class CaptureWatchdog {
     if (this.stalled) return;
     if (now - this.lastActivityAt >= this.stallMs) {
       this.stalled = true;
-      this.onStall();
+      this.onStall(this);
     }
   }
 
