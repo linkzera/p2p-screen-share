@@ -2,6 +2,16 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.3.2
+
+- Salas com **senha opcional**: defina-a ao criar a sala e informe a mesma senha ao entrar; senhas nunca são salvas no histórico nem registradas em logs.
+- Servidor de sinalização reforçado: limites anti-abuso (tamanho de mensagens, taxa por conexão, tentativas de sala por IP, tetos de salas/participantes), endpoint de saúde (`GET /healthz`) e encerramento gracioso.
+- WebRTC mais resiliente: recuperação automática quando a conexão P2P cai, renegociação segura ao trocar de tela/áudio, detecção do fechamento da janela compartilhada e pausa do envio de vídeo apenas para quem ocultou a transmissão (economia de banda sem afetar os demais participantes).
+- Segurança do app desktop: renderer com sandbox, política de conteúdo (CSP), validação das chamadas IPC, navegação restrita e destino de captura nunca substituído silenciosamente quando a fonte some.
+- Diagnóstico mais fácil: botão **Copiar diagnóstico** na tela inicial e dentro da sala, com log local rotativo; aviso quando o servidor de sinalização usa `ws://` sem criptografia.
+- Seletor de fontes guarda a última qualidade e o modo de áudio escolhidos e mostra o ícone de cada janela.
+- Electron atualizado (35 → 45) e electron-builder 26, com correções de dependências de build.
+
 ## v0.3.1
 
 - Transmissões remotas agora iniciam mutadas por padrão (volume base 50% ao desmutar) na primeira conexão.
