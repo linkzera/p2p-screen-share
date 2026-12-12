@@ -2,6 +2,11 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.3.1
+
+- Transmissões remotas agora iniciam mutadas por padrão (volume base 50% ao desmutar) na primeira conexão.
+- Preferências de volume e mudo por participante são salvas localmente e restauradas automaticamente ao reconectar ou reentrar na sala.
+
 ## v0.3.0
 
 - Aceleração de vídeo por hardware (VA-API) ativada por padrão no Linux (Electron/Chromium) para reduzir o uso de CPU em transmissões WebRTC, com fallback via `SALINHA_DISABLE_HW_ACCEL=1`.
