@@ -245,30 +245,38 @@ export class RoomPeerManager {
       pc.addTrack(track, stream);
     }
 
-    this.applyLightweightVideoCodecPreferences(pc);
-    void this.reapplyAllOutboundVideoEncodings();
+    this.applyLightweightVideoCodecPreferences(pc, 'sender');
     await this.createAndSendOffer(targetPeerId, entry);
+    await this.reapplyAllOutboundVideoEncodings();
   }
 
-  private applyLightweightVideoCodecPreferences(pc: RTCPeerConnection): void {
-    if (
-      typeof RTCRtpSender === 'undefined' ||
-      typeof RTCRtpSender.getCapabilities !== 'function' ||
-      typeof pc.getTransceivers !== 'function'
-    ) {
+  private applyLightweightVideoCodecPreferences(
+    pc: RTCPeerConnection,
+    direction: 'sender' | 'receiver' = 'sender',
+  ): void {
+    if (typeof pc.getTransceivers !== 'function') {
       return;
     }
 
+    const capabilities =
+      direction === 'receiver' &&
+      typeof RTCRtpReceiver !== 'undefined' &&
+      typeof RTCRtpReceiver.getCapabilities === 'function'
+        ? RTCRtpReceiver.getCapabilities('video')
+        : typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function'
+          ? RTCRtpSender.getCapabilities('video')
+          : null;
+
+    if (!capabilities?.codecs?.length) return;
+
     try {
-      const capabilities = RTCRtpSender.getCapabilities('video');
-      if (!capabilities?.codecs?.length) return;
       const sortedCodecs = sortLightweightVideoCodecs(capabilities.codecs);
 
       for (const transceiver of pc.getTransceivers()) {
-        if (
-          transceiver.sender?.track?.kind === 'video' &&
-          typeof transceiver.setCodecPreferences === 'function'
-        ) {
+        const isVideoTransceiver =
+          transceiver.sender?.track?.kind === 'video' ||
+          transceiver.receiver?.track?.kind === 'video';
+        if (isVideoTransceiver && typeof transceiver.setCodecPreferences === 'function') {
           transceiver.setCodecPreferences(sortedCodecs);
         }
       }
@@ -450,6 +458,8 @@ export class RoomPeerManager {
     entry.remoteDescriptionSet = true;
     await this.drainPendingCandidates(entry);
 
+    this.applyLightweightVideoCodecPreferences(pc, 'receiver');
+
     const answer = await pc.createAnswer();
     const tunedAnswer: RTCSessionDescriptionInit = answer.sdp
       ? { type: answer.type, sdp: preferStereoOpus(answer.sdp) }
@@ -481,6 +491,7 @@ export class RoomPeerManager {
     await entry.pc.setRemoteDescription(new RTCSessionDescription(sdp));
     entry.remoteDescriptionSet = true;
     await this.drainPendingCandidates(entry);
+    await this.applyOutboundVideoEncoding(entry.pc);
   }
 
   async handleIceCandidate(

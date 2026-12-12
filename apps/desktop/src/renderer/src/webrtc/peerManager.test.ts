@@ -296,6 +296,91 @@ describe('RoomPeerManager', () => {
 
     expect(sent.filter((m) => m.type === 'offer')).toHaveLength(2);
   });
+
+  it('applies outbound video encoding parameters after handleAnswer resolves', async () => {
+    const sent: ClientMessage[] = [];
+    const manager = new RoomPeerManager({ send: (m) => sent.push(m) }, 'local-1', {
+      onRemoteStream: vi.fn(),
+      onRemoteStreamRemoved: vi.fn(),
+    });
+
+    manager.setInitialPeers(['peer-a']);
+    const videoTrack: MockTrack = { id: 'v1', kind: 'video', stop: vi.fn() };
+    manager.setLocalStream(new MockMediaStream([videoTrack]) as unknown as MediaStream, '720p15');
+    await flushMicrotasks();
+
+    const outboundPc = MockRTCPeerConnection.instances[0]!;
+    let currentParams: RTCRtpSendParameters = {
+      transactionId: 'tx-1',
+      codecs: [],
+      headerExtensions: [],
+      rtcp: {},
+      encodings: [{}],
+    };
+    const setParameters = vi.fn(async (next: RTCRtpSendParameters) => {
+      currentParams = next;
+    });
+    (outboundPc as unknown as { getSenders: () => unknown[] }).getSenders = () => [
+      {
+        track: videoTrack,
+        getParameters: () => currentParams,
+        setParameters,
+      },
+    ];
+
+    await manager.handleAnswer('peer-a', 'local-1', {
+      type: 'answer',
+      sdp: 'v=0\r\n',
+    });
+
+    expect(setParameters).toHaveBeenCalledTimes(1);
+    expect(currentParams.degradationPreference).toBe('balanced');
+    expect(currentParams.encodings[0]).toMatchObject({
+      maxBitrate: 800_000,
+      maxFramerate: 15,
+      scaleResolutionDownBy: 1,
+    });
+  });
+
+  it('applies lightweight video codec preferences on inbound video transceivers during handleOffer', async () => {
+    const setCodecPreferences = vi.fn();
+    vi.stubGlobal('RTCRtpReceiver', {
+      getCapabilities: () => ({
+        codecs: [
+          { mimeType: 'video/AV1', clockRate: 90000 },
+          { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'profile-level-id=42e01f' },
+          { mimeType: 'video/VP8', clockRate: 90000 },
+        ],
+        headerExtensions: [],
+      }),
+    });
+
+    const sent: ClientMessage[] = [];
+    const manager = new RoomPeerManager({ send: (m) => sent.push(m) }, 'local-1', {
+      onRemoteStream: vi.fn(),
+      onRemoteStreamRemoved: vi.fn(),
+    });
+
+    const offerPromise = manager.handleOffer('peer-a', 'peer-a', {
+      type: 'offer',
+      sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n',
+    });
+
+    const inboundPc = MockRTCPeerConnection.instances[0]!;
+    (inboundPc as unknown as { getTransceivers: () => unknown[] }).getTransceivers = () => [
+      {
+        sender: { track: null },
+        receiver: { track: { id: 'rv1', kind: 'video' } },
+        setCodecPreferences,
+      },
+    ];
+
+    await offerPromise;
+
+    expect(setCodecPreferences).toHaveBeenCalledTimes(1);
+    const preferred = setCodecPreferences.mock.calls[0]![0] as RTCRtpCodec[];
+    expect(preferred.map((c) => c.mimeType)).toEqual(['video/H264', 'video/VP8', 'video/AV1']);
+  });
 });
 
 describe('sortLightweightVideoCodecs', () => {

@@ -8,11 +8,9 @@ import type {
   VideoSourceItem,
 } from './audio/types';
 import { setupAutoUpdater } from './updater';
+import { applyCommandLineSwitches } from './hardwareAccel';
 
-if (process.platform === 'linux') {
-  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
-}
-app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+applyCommandLineSwitches(app.commandLine, process.platform, process.env);
 
 const audioAdapter = createAudioCaptureAdapter();
 let mainWindow: BrowserWindow | null = null;
