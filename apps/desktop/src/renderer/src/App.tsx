@@ -614,7 +614,9 @@ export function App() {
                 </span>
               )}
               {isLocalStreaming && activeAudioLabel && (
-                <span className="status-pill">{activeAudioLabel}</span>
+                <span className="status-pill" title={activeAudioLabel}>
+                  {activeAudioLabel}
+                </span>
               )}
             </div>
 
@@ -678,7 +680,12 @@ export function App() {
                   className={`participant-chip ${isLocalStreaming ? 'streaming' : ''} ${localHidden ? 'hidden-stream' : ''}`}
                 >
                   <span className={isLocalStreaming ? 'live-dot' : 'idle-dot'} />
-                  <span>{localDisplayName || 'Você'} (Você)</span>
+                  <span
+                    className="participant-name"
+                    title={`${localDisplayName || 'Você'} (Você)`}
+                  >
+                    {localDisplayName || 'Você'} (Você)
+                  </span>
                   {isLocalStreaming && (
                     <button
                       type="button"
@@ -704,7 +711,9 @@ export function App() {
                   className={`participant-chip ${peer.isStreaming ? 'streaming' : ''} ${peerHidden ? 'hidden-stream' : ''}`}
                 >
                   <span className={peer.isStreaming ? 'live-dot' : 'idle-dot'} />
-                  <span>{peer.displayName}</span>
+                  <span className="participant-name" title={peer.displayName}>
+                    {peer.displayName}
+                  </span>
                   {peerHasStream && (
                     <button
                       type="button"
