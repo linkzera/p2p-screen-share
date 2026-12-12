@@ -5,7 +5,7 @@ Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema 
 ## Estrutura
 
 - `packages/shared`: protocolo e validadores de sinalização WebRTC.
-- `apps/signaling`: servidor WebSocket leve para pareamento de salas (1 transmissor para até 6 espectadores).
+- `apps/signaling`: servidor WebSocket leve para pareamento de salas multi-transmissão (até 7 participantes simultâneos, onde qualquer participante pode transmitir e assistir aos demais com controle de volume individual).
 - `apps/desktop`: app Electron + React + Vite com captura de vídeo (`desktopCapturer`) e áudio (`pactl`/`parecord` + `AudioWorklet` no Linux).
 
 ## Como rodar

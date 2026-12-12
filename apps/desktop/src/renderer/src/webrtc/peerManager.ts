@@ -57,55 +57,91 @@ export function preferStereoOpus(sdp: string): string {
   return updated.join(lineEnding);
 }
 
-export class BroadcasterPeerManager {
-  private peers = new Map<string, RTCPeerConnection>();
-  private stream: MediaStream | null = null;
-  private onViewerCountChange?: (count: number) => void;
+export interface RoomPeerManagerCallbacks {
+  onRemoteStream: (peerId: string, stream: MediaStream) => void;
+  onRemoteStreamRemoved: (peerId: string) => void;
+  onInboundStateChange?: (peerId: string, state: RTCPeerConnectionState) => void;
+}
+
+interface PeerConnectionEntry {
+  pc: RTCPeerConnection;
+  pendingCandidates: IceCandidatePayload[];
+  remoteDescriptionSet: boolean;
+  fallbackStream?: MediaStream;
+}
+
+/**
+ * Manages unidirectional WebRTC connections for a symmetric multi-stream room:
+ * - Outbound connections (streamPeerId === localPeerId) send localStream to each remote peer.
+ * - Inbound connections (streamPeerId === remotePeerId) receive each remote broadcaster's stream.
+ */
+export class RoomPeerManager {
+  private remotePeerIds = new Set<string>();
+  private localStream: MediaStream | null = null;
+  private outboundPeers = new Map<string, PeerConnectionEntry>();
+  private inboundPeers = new Map<string, PeerConnectionEntry>();
 
   constructor(
-    private signaling: SignalingClient,
-    onViewerCountChange?: (count: number) => void,
-  ) {
-    this.onViewerCountChange = onViewerCountChange;
+    private signaling: Pick<SignalingClient, 'send'>,
+    private localPeerId: string,
+    private callbacks: RoomPeerManagerCallbacks,
+  ) {}
+
+  setInitialPeers(peerIds: string[]): void {
+    for (const peerId of peerIds) {
+      if (peerId === this.localPeerId) continue;
+      this.remotePeerIds.add(peerId);
+      if (this.localStream && !this.outboundPeers.has(peerId)) {
+        void this.ensureOutboundAndOffer(peerId, this.localStream);
+      }
+    }
   }
 
-  setStream(stream: MediaStream): void {
-    this.stream = stream;
-    for (const [peerId, pc] of this.peers.entries()) {
-      void this.syncTracksAndRenegotiate(peerId, pc, stream);
+  handlePeerJoined(peerId: string): void {
+    if (peerId === this.localPeerId) return;
+    this.remotePeerIds.add(peerId);
+    if (this.localStream && !this.outboundPeers.has(peerId)) {
+      void this.ensureOutboundAndOffer(peerId, this.localStream);
     }
   }
 
-  private async syncTracksAndRenegotiate(
-    peerId: string,
-    pc: RTCPeerConnection,
-    stream: MediaStream,
-  ): Promise<void> {
-    const senders = pc.getSenders();
-    for (const sender of senders) {
-      pc.removeTrack(sender);
+  setLocalStream(stream: MediaStream): void {
+    this.localStream = stream;
+    for (const targetPeerId of this.remotePeerIds) {
+      const existing = this.outboundPeers.get(targetPeerId);
+      if (existing) {
+        void this.syncTracksAndRenegotiate(targetPeerId, existing, stream);
+      } else {
+        void this.ensureOutboundAndOffer(targetPeerId, stream);
+      }
     }
-    for (const track of stream.getTracks()) {
-      pc.addTrack(track, stream);
-    }
-    await this.createAndSendOffer(peerId, pc);
   }
 
-  async handlePeerJoined(peerId: string): Promise<void> {
-    if (this.peers.has(peerId)) {
-      this.peers.get(peerId)?.close();
-      this.peers.delete(peerId);
+  clearLocalStream(): void {
+    this.localStream = null;
+    for (const entry of this.outboundPeers.values()) {
+      entry.pc.close();
     }
+    this.outboundPeers.clear();
+  }
+
+  private async ensureOutboundAndOffer(targetPeerId: string, stream: MediaStream): Promise<void> {
+    this.closeOutbound(targetPeerId);
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
-    this.peers.set(peerId, pc);
-    this.onViewerCountChange?.(this.peers.size);
+    const entry: PeerConnectionEntry = {
+      pc,
+      pendingCandidates: [],
+      remoteDescriptionSet: false,
+    };
+    this.outboundPeers.set(targetPeerId, entry);
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
         this.signaling.send({
           type: 'ice-candidate',
-          targetPeerId: peerId,
+          targetPeerId,
+          streamPeerId: this.localPeerId,
           candidate: event.candidate.toJSON() as IceCandidatePayload,
         });
       }
@@ -113,20 +149,41 @@ export class BroadcasterPeerManager {
 
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        this.handlePeerLeft(peerId);
+        if (this.outboundPeers.get(targetPeerId)?.pc === pc) {
+          this.closeOutbound(targetPeerId);
+        }
       }
     };
 
-    if (this.stream) {
-      for (const track of this.stream.getTracks()) {
-        pc.addTrack(track, this.stream);
-      }
+    for (const track of stream.getTracks()) {
+      pc.addTrack(track, stream);
     }
 
-    await this.createAndSendOffer(peerId, pc);
+    await this.createAndSendOffer(targetPeerId, entry);
   }
 
-  private async createAndSendOffer(peerId: string, pc: RTCPeerConnection): Promise<void> {
+  private async syncTracksAndRenegotiate(
+    targetPeerId: string,
+    entry: PeerConnectionEntry,
+    stream: MediaStream,
+  ): Promise<void> {
+    const { pc } = entry;
+    for (const sender of pc.getSenders()) {
+      pc.removeTrack(sender);
+    }
+    for (const track of stream.getTracks()) {
+      pc.addTrack(track, stream);
+    }
+    entry.remoteDescriptionSet = false;
+    entry.pendingCandidates = [];
+    await this.createAndSendOffer(targetPeerId, entry);
+  }
+
+  private async createAndSendOffer(
+    targetPeerId: string,
+    entry: PeerConnectionEntry,
+  ): Promise<void> {
+    const { pc } = entry;
     const offer = await pc.createOffer();
     const tunedOffer: RTCSessionDescriptionInit = offer.sdp
       ? { type: offer.type, sdp: preferStereoOpus(offer.sdp) }
@@ -135,7 +192,8 @@ export class BroadcasterPeerManager {
     if (pc.localDescription) {
       this.signaling.send({
         type: 'offer',
-        targetPeerId: peerId,
+        targetPeerId,
+        streamPeerId: this.localPeerId,
         sdp: {
           type: 'offer',
           sdp: pc.localDescription.sdp,
@@ -144,109 +202,167 @@ export class BroadcasterPeerManager {
     }
   }
 
-  async handleAnswer(peerId: string, sdp: SessionDescriptionPayload): Promise<void> {
-    const pc = this.peers.get(peerId);
-    if (!pc) return;
-    await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-  }
+  private getOrCreateInboundEntry(fromPeerId: string, streamPeerId: string): PeerConnectionEntry {
+    const existing = this.inboundPeers.get(streamPeerId);
+    if (existing) return existing;
 
-  async handleIceCandidate(peerId: string, candidate: IceCandidatePayload): Promise<void> {
-    const pc = this.peers.get(peerId);
-    if (!pc) return;
-    await pc.addIceCandidate(new RTCIceCandidate(candidate));
-  }
-
-  handlePeerLeft(peerId: string): void {
-    const pc = this.peers.get(peerId);
-    if (!pc) return;
-    pc.close();
-    this.peers.delete(peerId);
-    this.onViewerCountChange?.(this.peers.size);
-  }
-
-  closeAll(): void {
-    for (const pc of this.peers.values()) {
-      pc.close();
-    }
-    this.peers.clear();
-    this.onViewerCountChange?.(0);
-  }
-}
-
-export class ViewerPeerManager {
-  private pc: RTCPeerConnection | null = null;
-  private remoteStream = new MediaStream();
-
-  constructor(
-    private signaling: SignalingClient,
-    private broadcasterId: string,
-    private onRemoteStream: (stream: MediaStream) => void,
-    private onStateChange: (state: RTCPeerConnectionState) => void,
-  ) {
-    this.initConnection();
-  }
-
-  private initConnection(): void {
     const pc = new RTCPeerConnection(RTC_CONFIG);
-    this.pc = pc;
+    const fallbackStream = new MediaStream();
+    const entry: PeerConnectionEntry = {
+      pc,
+      pendingCandidates: [],
+      remoteDescriptionSet: false,
+      fallbackStream,
+    };
+    this.inboundPeers.set(streamPeerId, entry);
 
     pc.ontrack = (event) => {
       if (event.streams[0]) {
-        this.onRemoteStream(event.streams[0]);
+        this.callbacks.onRemoteStream(streamPeerId, event.streams[0]);
         return;
       }
-      this.remoteStream.addTrack(event.track);
-      this.onRemoteStream(this.remoteStream);
+      fallbackStream.addTrack(event.track);
+      this.callbacks.onRemoteStream(streamPeerId, fallbackStream);
     };
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
         this.signaling.send({
           type: 'ice-candidate',
-          targetPeerId: this.broadcasterId,
+          targetPeerId: fromPeerId,
+          streamPeerId,
           candidate: event.candidate.toJSON() as IceCandidatePayload,
         });
       }
     };
 
     pc.onconnectionstatechange = () => {
-      this.onStateChange(pc.connectionState);
+      this.callbacks.onInboundStateChange?.(streamPeerId, pc.connectionState);
     };
+
+    return entry;
   }
 
-  async handleOffer(sdp: SessionDescriptionPayload): Promise<void> {
-    if (!this.pc) return;
-    await this.pc.setRemoteDescription(new RTCSessionDescription(sdp));
-    const answer = await this.pc.createAnswer();
+  async handleOffer(
+    fromPeerId: string,
+    streamPeerId: string,
+    sdp: SessionDescriptionPayload,
+  ): Promise<void> {
+    if (streamPeerId !== fromPeerId || fromPeerId === this.localPeerId) return;
+
+    // Register entry synchronously before any await so early ICE candidates are queued, not dropped.
+    const entry = this.getOrCreateInboundEntry(fromPeerId, streamPeerId);
+    const { pc } = entry;
+
+    await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+    entry.remoteDescriptionSet = true;
+    await this.drainPendingCandidates(entry);
+
+    const answer = await pc.createAnswer();
     const tunedAnswer: RTCSessionDescriptionInit = answer.sdp
       ? { type: answer.type, sdp: preferStereoOpus(answer.sdp) }
       : answer;
-    await this.pc.setLocalDescription(tunedAnswer);
-    if (this.pc.localDescription) {
+    await pc.setLocalDescription(tunedAnswer);
+
+    if (pc.localDescription) {
       this.signaling.send({
         type: 'answer',
-        targetPeerId: this.broadcasterId,
+        targetPeerId: fromPeerId,
+        streamPeerId,
         sdp: {
           type: 'answer',
-          sdp: this.pc.localDescription.sdp,
+          sdp: pc.localDescription.sdp,
         },
       });
     }
   }
 
-  async handleIceCandidate(candidate: IceCandidatePayload): Promise<void> {
-    if (!this.pc) return;
-    await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
+  async handleAnswer(
+    fromPeerId: string,
+    streamPeerId: string,
+    sdp: SessionDescriptionPayload,
+  ): Promise<void> {
+    if (streamPeerId !== this.localPeerId) return;
+    const entry = this.outboundPeers.get(fromPeerId);
+    if (!entry) return;
+
+    await entry.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+    entry.remoteDescriptionSet = true;
+    await this.drainPendingCandidates(entry);
   }
 
-  close(): void {
-    if (this.pc) {
-      this.pc.close();
-      this.pc = null;
+  async handleIceCandidate(
+    fromPeerId: string,
+    streamPeerId: string,
+    candidate: IceCandidatePayload,
+  ): Promise<void> {
+    let entry: PeerConnectionEntry | undefined;
+    if (streamPeerId === this.localPeerId) {
+      entry = this.outboundPeers.get(fromPeerId);
+    } else if (streamPeerId === fromPeerId) {
+      entry = this.inboundPeers.get(streamPeerId);
     }
-    for (const track of this.remoteStream.getTracks()) {
-      this.remoteStream.removeTrack(track);
+
+    if (!entry) return;
+
+    if (!entry.remoteDescriptionSet) {
+      entry.pendingCandidates.push(candidate);
+      return;
     }
-    this.remoteStream = new MediaStream();
+
+    await entry.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+  }
+
+  private async drainPendingCandidates(entry: PeerConnectionEntry): Promise<void> {
+    if (entry.pendingCandidates.length === 0) return;
+    const queued = entry.pendingCandidates.splice(0);
+    for (const candidate of queued) {
+      await entry.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+    }
+  }
+
+  handlePeerStreamStopped(peerId: string): void {
+    const entry = this.inboundPeers.get(peerId);
+    if (entry) {
+      entry.pc.close();
+      if (entry.fallbackStream) {
+        for (const track of entry.fallbackStream.getTracks()) {
+          entry.fallbackStream.removeTrack(track);
+        }
+      }
+      this.inboundPeers.delete(peerId);
+    }
+    this.callbacks.onRemoteStreamRemoved(peerId);
+  }
+
+  handlePeerLeft(peerId: string): void {
+    this.remotePeerIds.delete(peerId);
+    this.closeOutbound(peerId);
+    this.handlePeerStreamStopped(peerId);
+  }
+
+  private closeOutbound(targetPeerId: string): void {
+    const entry = this.outboundPeers.get(targetPeerId);
+    if (!entry) return;
+    entry.pc.close();
+    this.outboundPeers.delete(targetPeerId);
+  }
+
+  closeAll(): void {
+    this.localStream = null;
+    this.remotePeerIds.clear();
+    for (const entry of this.outboundPeers.values()) {
+      entry.pc.close();
+    }
+    this.outboundPeers.clear();
+    for (const entry of this.inboundPeers.values()) {
+      entry.pc.close();
+      if (entry.fallbackStream) {
+        for (const track of entry.fallbackStream.getTracks()) {
+          entry.fallbackStream.removeTrack(track);
+        }
+      }
+    }
+    this.inboundPeers.clear();
   }
 }

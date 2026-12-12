@@ -1,5 +1,8 @@
+import { sanitizeDisplayName } from '@p2p/shared';
+
 export const SIGNALING_URLS_KEY = 'salinha.history.signalingUrls';
 export const ROOM_CODES_KEY = 'salinha.history.roomCodes';
+export const DISPLAY_NAME_KEY = 'salinha.profile.displayName';
 export const MAX_SIGNALING_HISTORY = 5;
 export const MAX_ROOM_HISTORY = 8;
 
@@ -44,5 +47,28 @@ export function clearHistory(storage: StorageLike | null, key: string): void {
     storage.removeItem(key);
   } catch {
     // Ignore storage errors
+  }
+}
+
+export function loadDisplayName(storage: StorageLike | null): string {
+  if (!storage) return '';
+  try {
+    return sanitizeDisplayName(storage.getItem(DISPLAY_NAME_KEY) ?? '');
+  } catch {
+    return '';
+  }
+}
+
+export function saveDisplayName(storage: StorageLike | null, name: string): void {
+  if (!storage) return;
+  try {
+    const sanitized = sanitizeDisplayName(name);
+    if (sanitized) {
+      storage.setItem(DISPLAY_NAME_KEY, sanitized);
+    } else {
+      storage.removeItem(DISPLAY_NAME_KEY);
+    }
+  } catch {
+    // Ignore storage quota or private mode errors
   }
 }

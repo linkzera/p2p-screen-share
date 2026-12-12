@@ -16,6 +16,9 @@ export interface ElectronAPI {
   onAudioPcmChunk: (listener: (chunk: Uint8Array) => void) => () => void;
   onAudioError: (listener: (message: string) => void) => () => void;
   checkForUpdates: () => Promise<UpdateStatus>;
+  getUpdateStatus: () => Promise<UpdateStatus>;
+  getAppVersion: () => Promise<string>;
+  openReleasesPage: () => Promise<void>;
   installUpdate: () => Promise<void>;
   onUpdateStatus: (listener: (status: UpdateStatus) => void) => () => void;
 }
@@ -45,6 +48,9 @@ const electronAPI: ElectronAPI = {
     };
   },
   checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  getUpdateStatus: () => ipcRenderer.invoke('updater:get-status'),
+  getAppVersion: () => ipcRenderer.invoke('app:version'),
+  openReleasesPage: () => ipcRenderer.invoke('updater:open-releases'),
   installUpdate: () => ipcRenderer.invoke('updater:install'),
   onUpdateStatus: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, status: UpdateStatus) => {

@@ -1,9 +1,11 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
-  MAX_VIEWERS,
+  MAX_PARTICIPANTS,
   ROOM_CODE_LENGTH,
   parseClientMessage,
+  sanitizeDisplayName,
+  type PeerInfo,
   type ServerMessage,
 } from '@p2p/shared';
 
@@ -11,13 +13,14 @@ interface Peer {
   id: string;
   ws: WebSocket;
   roomCode: string | null;
-  role: 'broadcaster' | 'viewer' | null;
+  displayName: string;
+  isStreaming: boolean;
 }
 
 interface Room {
   code: string;
-  broadcasterId: string;
-  viewers: Set<string>;
+  participants: Set<string>;
+  nextParticipantNumber: number;
 }
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -42,6 +45,20 @@ function send(ws: WebSocket, msg: ServerMessage): void {
   }
 }
 
+function toPeerInfo(peer: Peer): PeerInfo {
+  return {
+    peerId: peer.id,
+    displayName: peer.displayName,
+    isStreaming: peer.isStreaming,
+  };
+}
+
+function resolveDisplayName(rawName: string | undefined, room: Room): string {
+  const sanitized = sanitizeDisplayName(rawName);
+  const participantNumber = room.nextParticipantNumber++;
+  return sanitized || `Participante ${participantNumber}`;
+}
+
 export interface SignalingServerHandle {
   wss: WebSocketServer;
   port: number;
@@ -50,7 +67,8 @@ export interface SignalingServerHandle {
 
 /**
  * Creates and starts the WebSocket signaling server.
- * Handles room creation/joining and relays WebRTC offers, answers, and ICE candidates.
+ * Handles symmetric multi-participant rooms, stream state announcements,
+ * and relays WebRTC offers, answers, and ICE candidates keyed by streamPeerId.
  */
 export async function createSignalingServer(
   port = 8787,
@@ -60,36 +78,32 @@ export async function createSignalingServer(
   const peers = new Map<string, Peer>();
   const rooms = new Map<string, Room>();
 
+  function broadcastToRoom(room: Room, excludePeerId: string, msg: ServerMessage): void {
+    for (const participantId of room.participants) {
+      if (participantId === excludePeerId) continue;
+      const participant = peers.get(participantId);
+      if (participant) {
+        send(participant.ws, msg);
+      }
+    }
+  }
+
   function leaveCurrentRoom(peer: Peer): void {
     if (!peer.roomCode) return;
     const room = rooms.get(peer.roomCode);
     const oldRoomCode = peer.roomCode;
-    const oldRole = peer.role;
     peer.roomCode = null;
-    peer.role = null;
+    peer.isStreaming = false;
 
     if (!room) return;
 
-    if (oldRole === 'broadcaster' && room.broadcasterId === peer.id) {
-      for (const viewerId of room.viewers) {
-        const viewer = peers.get(viewerId);
-        if (viewer) {
-          viewer.roomCode = null;
-          viewer.role = null;
-          send(viewer.ws, { type: 'broadcaster-left' });
-        }
-      }
+    room.participants.delete(peer.id);
+    if (room.participants.size === 0) {
       rooms.delete(oldRoomCode);
       return;
     }
 
-    if (oldRole === 'viewer') {
-      room.viewers.delete(peer.id);
-      const broadcaster = peers.get(room.broadcasterId);
-      if (broadcaster) {
-        send(broadcaster.ws, { type: 'peer-left', peerId: peer.id });
-      }
-    }
+    broadcastToRoom(room, peer.id, { type: 'peer-left', peerId: peer.id });
   }
 
   wss.on('connection', (ws) => {
@@ -97,7 +111,8 @@ export async function createSignalingServer(
       id: randomUUID(),
       ws,
       roomCode: null,
-      role: null,
+      displayName: '',
+      isStreaming: false,
     };
     peers.set(peer.id, peer);
 
@@ -113,14 +128,21 @@ export async function createSignalingServer(
         case 'create-room': {
           leaveCurrentRoom(peer);
           const roomCode = generateRoomCode(rooms);
-          rooms.set(roomCode, {
+          const room: Room = {
             code: roomCode,
-            broadcasterId: peer.id,
-            viewers: new Set(),
-          });
+            participants: new Set([peer.id]),
+            nextParticipantNumber: 1,
+          };
+          rooms.set(roomCode, room);
           peer.roomCode = roomCode;
-          peer.role = 'broadcaster';
-          send(ws, { type: 'room-created', roomCode, peerId: peer.id });
+          peer.isStreaming = false;
+          peer.displayName = resolveDisplayName(msg.displayName, room);
+          send(ws, {
+            type: 'room-created',
+            roomCode,
+            peerId: peer.id,
+            displayName: peer.displayName,
+          });
           break;
         }
 
@@ -130,30 +152,65 @@ export async function createSignalingServer(
             send(ws, { type: 'error', code: 'ROOM_NOT_FOUND', message: 'Sala não encontrada.' });
             return;
           }
-          if (room.viewers.size >= MAX_VIEWERS) {
+          if (peer.roomCode === room.code) {
+            send(ws, {
+              type: 'error',
+              code: 'ALREADY_IN_ROOM',
+              message: 'Você já está nesta sala.',
+            });
+            return;
+          }
+          if (room.participants.size >= MAX_PARTICIPANTS) {
             send(ws, {
               type: 'error',
               code: 'ROOM_FULL',
-              message: `Sala cheia (máximo ${MAX_VIEWERS} espectadores).`,
+              message: `Sala cheia (máximo ${MAX_PARTICIPANTS} participantes).`,
             });
             return;
           }
           leaveCurrentRoom(peer);
-          room.viewers.add(peer.id);
+
+          const existingPeers: PeerInfo[] = [];
+          for (const participantId of room.participants) {
+            const participant = peers.get(participantId);
+            if (participant) {
+              existingPeers.push(toPeerInfo(participant));
+            }
+          }
+
+          room.participants.add(peer.id);
           peer.roomCode = room.code;
-          peer.role = 'viewer';
+          peer.isStreaming = false;
+          peer.displayName = resolveDisplayName(msg.displayName, room);
 
           send(ws, {
             type: 'room-joined',
             roomCode: room.code,
             peerId: peer.id,
-            broadcasterId: room.broadcasterId,
+            displayName: peer.displayName,
+            peers: existingPeers,
           });
 
-          const broadcaster = peers.get(room.broadcasterId);
-          if (broadcaster) {
-            send(broadcaster.ws, { type: 'peer-joined', peerId: peer.id });
+          broadcastToRoom(room, peer.id, {
+            type: 'peer-joined',
+            peer: toPeerInfo(peer),
+          });
+          break;
+        }
+
+        case 'stream-state': {
+          if (!peer.roomCode) {
+            send(ws, { type: 'error', code: 'NOT_IN_ROOM', message: 'Entre em uma sala primeiro.' });
+            return;
           }
+          const room = rooms.get(peer.roomCode);
+          if (!room) return;
+          peer.isStreaming = msg.isStreaming;
+          broadcastToRoom(room, peer.id, {
+            type: 'peer-stream-state',
+            peerId: peer.id,
+            isStreaming: peer.isStreaming,
+          });
           break;
         }
 
@@ -165,7 +222,7 @@ export async function createSignalingServer(
             return;
           }
           const target = peers.get(msg.targetPeerId);
-          if (!target || target.roomCode !== peer.roomCode) {
+          if (!target || target.roomCode !== peer.roomCode || target.id === peer.id) {
             send(ws, {
               type: 'error',
               code: 'TARGET_NOT_FOUND',
@@ -173,14 +230,42 @@ export async function createSignalingServer(
             });
             return;
           }
+
+          const validStreamPeer =
+            msg.type === 'offer'
+              ? msg.streamPeerId === peer.id
+              : msg.type === 'answer'
+                ? msg.streamPeerId === target.id
+                : msg.streamPeerId === peer.id || msg.streamPeerId === target.id;
+
+          if (!validStreamPeer) {
+            send(ws, {
+              type: 'error',
+              code: 'INVALID_STREAM_PEER',
+              message: 'Identificador de transmissão inválido.',
+            });
+            return;
+          }
+
           if (msg.type === 'offer') {
-            send(target.ws, { type: 'offer', fromPeerId: peer.id, sdp: msg.sdp });
+            send(target.ws, {
+              type: 'offer',
+              fromPeerId: peer.id,
+              streamPeerId: msg.streamPeerId,
+              sdp: msg.sdp,
+            });
           } else if (msg.type === 'answer') {
-            send(target.ws, { type: 'answer', fromPeerId: peer.id, sdp: msg.sdp });
+            send(target.ws, {
+              type: 'answer',
+              fromPeerId: peer.id,
+              streamPeerId: msg.streamPeerId,
+              sdp: msg.sdp,
+            });
           } else {
             send(target.ws, {
               type: 'ice-candidate',
               fromPeerId: peer.id,
+              streamPeerId: msg.streamPeerId,
               candidate: msg.candidate,
             });
           }

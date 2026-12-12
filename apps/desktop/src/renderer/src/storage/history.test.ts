@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   addToHistory,
   clearHistory,
+  loadDisplayName,
   loadHistory,
+  saveDisplayName,
   saveHistory,
   type StorageLike,
 } from './history';
@@ -50,5 +52,16 @@ describe('history storage', () => {
 
     storage.setItem('k', JSON.stringify([123, 'VALID', null]));
     expect(loadHistory(storage, 'k')).toEqual(['VALID']);
+  });
+
+  it('loads, saves, sanitizes, and clears display name', () => {
+    const storage = createMemoryStorage();
+    expect(loadDisplayName(storage)).toBe('');
+
+    saveDisplayName(storage, '  Alice  ');
+    expect(loadDisplayName(storage)).toBe('Alice');
+
+    saveDisplayName(storage, '   ');
+    expect(loadDisplayName(storage)).toBe('');
   });
 });

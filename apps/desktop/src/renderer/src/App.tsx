@@ -1,9 +1,24 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { normalizeRoomCode, isValidRoomCode } from '@p2p/shared';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  MAX_DISPLAY_NAME_LENGTH,
+  isValidRoomCode,
+  normalizeRoomCode,
+  sanitizeDisplayName,
+  type PeerInfo,
+} from '@p2p/shared';
 import { captureMediaStream, type CaptureSelection } from './audio/mediaCapture';
 import type { PcmAudioStreamHandle } from './audio/pcmAudioStream';
+import {
+  getPeerAudioSetting,
+  removePeerAudioSetting,
+  setPeerVolume,
+  togglePeerMute,
+  type PeerAudioSettingsMap,
+} from './audio/peerAudioSettings';
 import { SourcePickerModal } from './components/SourcePickerModal';
-import { BroadcasterPeerManager, ViewerPeerManager } from './webrtc/peerManager';
+import { StreamTile } from './components/StreamTile';
+import { UpdateBanner } from './components/UpdateBanner';
+import { RoomPeerManager } from './webrtc/peerManager';
 import { SignalingClient } from './webrtc/signalingClient';
 import type { UpdateStatus } from '../../main/updater';
 import {
@@ -13,11 +28,13 @@ import {
   SIGNALING_URLS_KEY,
   addToHistory,
   clearHistory,
+  loadDisplayName,
   loadHistory,
+  saveDisplayName,
   saveHistory,
 } from './storage/history';
 
-type AppRole = 'lobby' | 'broadcaster' | 'viewer';
+type PickerIntent = 'create-and-stream' | 'in-room-stream';
 
 function formatAudioLabel(selection: CaptureSelection): string {
   if (selection.audioMode === 'none') return 'Sem áudio';
@@ -26,7 +43,13 @@ function formatAudioLabel(selection: CaptureSelection): string {
 }
 
 export function App() {
-  const [role, setRole] = useState<AppRole>('lobby');
+  const [inRoom, setInRoom] = useState(false);
+  const [isLocalStreaming, setIsLocalStreaming] = useState(false);
+  const [localPeerId, setLocalPeerId] = useState('');
+  const [localDisplayName, setLocalDisplayName] = useState('');
+  const [displayNameInput, setDisplayNameInput] = useState(() =>
+    loadDisplayName(window.localStorage),
+  );
   const [signalingHistory, setSignalingHistory] = useState<string[]>(() =>
     loadHistory(window.localStorage, SIGNALING_URLS_KEY),
   );
@@ -39,65 +62,31 @@ export function App() {
   });
   const [roomCodeInput, setRoomCodeInput] = useState('');
   const [activeRoomCode, setActiveRoomCode] = useState('');
-  const [viewerCount, setViewerCount] = useState(0);
   const [connectionState, setConnectionState] = useState<string>('Desconectado');
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [viewerVolume, setViewerVolume] = useState(1);
-  const [viewerMuted, setViewerMuted] = useState(false);
   const [activeAudioLabel, setActiveAudioLabel] = useState<string>('');
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const [peers, setPeers] = useState<PeerInfo[]>([]);
+  const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
+  const [remoteConnectionStates, setRemoteConnectionStates] = useState<Record<string, string>>({});
+  const [peerAudioSettings, setPeerAudioSettings] = useState<PeerAudioSettingsMap>({});
+  const [focusedStreamId, setFocusedStreamId] = useState<string | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>({ state: 'idle' });
+  const [appVersion, setAppVersion] = useState<string>('');
+  const [installingUpdate, setInstallingUpdate] = useState<boolean>(false);
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const roleRef = useRef<AppRole>(role);
-  roleRef.current = role;
-  const viewerVolumeRef = useRef<number>(viewerVolume);
-  viewerVolumeRef.current = viewerVolume;
-  const viewerMutedRef = useRef<boolean>(viewerMuted);
-  viewerMutedRef.current = viewerMuted;
-  const signalingRef = useRef<SignalingClient | null>(null);
-  const broadcasterRef = useRef<BroadcasterPeerManager | null>(null);
-  const viewerRef = useRef<ViewerPeerManager | null>(null);
-  const localStreamRef = useRef<MediaStream | null>(null);
-  const remoteStreamRef = useRef<MediaStream | null>(null);
+  const inRoomRef = useRef(inRoom);
+  inRoomRef.current = inRoom;
+  const isLocalStreamingRef = useRef(isLocalStreaming);
+  isLocalStreamingRef.current = isLocalStreaming;
+  const localStreamRef = useRef<MediaStream | null>(localStream);
+  localStreamRef.current = localStream;
   const audioHandleRef = useRef<PcmAudioStreamHandle | null>(null);
-
-  const attachVideoStream = useCallback(
-    (stream: MediaStream | null, targetRole: AppRole) => {
-      const videoEl = videoRef.current;
-      if (!videoEl) return;
-
-      if (videoEl.srcObject !== stream) {
-        videoEl.srcObject = stream;
-      }
-
-      if (targetRole === 'viewer') {
-        videoEl.volume = viewerVolumeRef.current;
-        videoEl.muted = viewerMutedRef.current;
-      } else if (targetRole === 'broadcaster') {
-        videoEl.muted = true;
-      }
-
-      if (stream) {
-        void videoEl.play().catch(() => {});
-      }
-    },
-    [],
-  );
-
-  const handleVideoRef = useCallback(
-    (el: HTMLVideoElement | null) => {
-      videoRef.current = el;
-      if (!el) return;
-      if (roleRef.current === 'broadcaster' && localStreamRef.current) {
-        attachVideoStream(localStreamRef.current, 'broadcaster');
-      } else if (roleRef.current === 'viewer' && remoteStreamRef.current) {
-        attachVideoStream(remoteStreamRef.current, 'viewer');
-      }
-    },
-    [attachVideoStream],
-  );
+  const signalingRef = useRef<SignalingClient | null>(null);
+  const peerManagerRef = useRef<RoomPeerManager | null>(null);
+  const pickerIntentRef = useRef<PickerIntent>('create-and-stream');
 
   const stopLocalMedia = useCallback(async () => {
     if (audioHandleRef.current) {
@@ -110,24 +99,26 @@ export function App() {
       }
       localStreamRef.current = null;
     }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
+    setLocalStream(null);
+    setActiveAudioLabel('');
   }, []);
 
   const cleanupSession = useCallback(async () => {
-    broadcasterRef.current?.closeAll();
-    broadcasterRef.current = null;
-    viewerRef.current?.close();
-    viewerRef.current = null;
+    peerManagerRef.current?.closeAll();
+    peerManagerRef.current = null;
     signalingRef.current?.disconnect();
     signalingRef.current = null;
-    remoteStreamRef.current = null;
     await stopLocalMedia();
-    setRole('lobby');
+    setInRoom(false);
+    setIsLocalStreaming(false);
+    setLocalPeerId('');
+    setLocalDisplayName('');
     setActiveRoomCode('');
-    setActiveAudioLabel('');
-    setViewerCount(0);
+    setPeers([]);
+    setRemoteStreams({});
+    setRemoteConnectionStates({});
+    setPeerAudioSettings({});
+    setFocusedStreamId(null);
     setConnectionState('Desconectado');
   }, [stopLocalMedia]);
 
@@ -135,6 +126,8 @@ export function App() {
     const unsubscribe = window.electronAPI.onUpdateStatus((status) => {
       setUpdateStatus(status);
     });
+    void window.electronAPI.getUpdateStatus().then(setUpdateStatus).catch(() => {});
+    void window.electronAPI.getAppVersion().then(setAppVersion).catch(() => {});
     return () => {
       unsubscribe();
       void cleanupSession();
@@ -142,33 +135,14 @@ export function App() {
   }, [cleanupSession]);
 
   useEffect(() => {
-    if (videoRef.current && role === 'viewer') {
-      videoRef.current.volume = viewerVolume;
-      videoRef.current.muted = viewerMuted;
-    }
-  }, [viewerVolume, viewerMuted, role]);
-
-  useEffect(() => {
-    if (role === 'broadcaster' && localStreamRef.current) {
-      attachVideoStream(localStreamRef.current, 'broadcaster');
-    } else if (role === 'viewer' && remoteStreamRef.current) {
-      attachVideoStream(remoteStreamRef.current, 'viewer');
-    }
-  }, [role, attachVideoStream]);
-
-  const startCaptureWithSelection = async (selection: CaptureSelection): Promise<MediaStream> => {
-    await stopLocalMedia();
-
-    const { stream, audioHandle } = await captureMediaStream(selection, {
-      onAudioError: (msg) => setError(`Áudio: ${msg}`),
-    });
-
-    audioHandleRef.current = audioHandle;
-    localStreamRef.current = stream;
-    setActiveAudioLabel(formatAudioLabel(selection));
-    attachVideoStream(stream, 'broadcaster');
-    return stream;
-  };
+    if (updateStatus.state !== 'not-available' || !updateStatus.manual) return;
+    const timer = setTimeout(() => {
+      setUpdateStatus((prev) =>
+        prev.state === 'not-available' && prev.manual ? { state: 'idle' } : prev,
+      );
+    }, 5000);
+    return () => clearTimeout(timer);
+  }, [updateStatus]);
 
   const recordSignalingUrl = useCallback((url: string) => {
     setSignalingHistory((prev) => {
@@ -186,50 +160,138 @@ export function App() {
     });
   }, []);
 
-  const handleConfirmSource = async (selection: CaptureSelection) => {
-    setPickerOpen(false);
-    setError(null);
+  const startCaptureWithSelection = async (selection: CaptureSelection): Promise<MediaStream> => {
+    await stopLocalMedia();
 
-    try {
-      if (role === 'broadcaster' && broadcasterRef.current) {
-        const stream = await startCaptureWithSelection(selection);
-        broadcasterRef.current.setStream(stream);
-        return;
-      }
+    const { stream, audioHandle } = await captureMediaStream(selection, {
+      onAudioError: (msg) => setError(`Áudio: ${msg}`),
+    });
 
+    audioHandleRef.current = audioHandle;
+    localStreamRef.current = stream;
+    setLocalStream(stream);
+    setActiveAudioLabel(formatAudioLabel(selection));
+    return stream;
+  };
+
+  const createRoomPeerManager = useCallback(
+    (client: SignalingClient, peerId: string): RoomPeerManager => {
+      return new RoomPeerManager(client, peerId, {
+        onRemoteStream: (remotePeerId, stream) => {
+          setRemoteStreams((prev) => ({ ...prev, [remotePeerId]: stream }));
+        },
+        onRemoteStreamRemoved: (remotePeerId) => {
+          setRemoteStreams((prev) => {
+            if (!(remotePeerId in prev)) return prev;
+            const { [remotePeerId]: _, ...rest } = prev;
+            return rest;
+          });
+          setRemoteConnectionStates((prev) => {
+            if (!(remotePeerId in prev)) return prev;
+            const { [remotePeerId]: _, ...rest } = prev;
+            return rest;
+          });
+          setFocusedStreamId((prev) => (prev === remotePeerId ? null : prev));
+        },
+        onInboundStateChange: (remotePeerId, state) => {
+          setRemoteConnectionStates((prev) => ({ ...prev, [remotePeerId]: state }));
+        },
+      });
+    },
+    [],
+  );
+
+  const connectAndSetupRoom = useCallback(
+    async (
+      onConnected: (client: SignalingClient) => void,
+      initialStream: MediaStream | null,
+    ): Promise<void> => {
       const trimmedUrl = signalingUrl.trim();
       const client = new SignalingClient();
       await client.connect(trimmedUrl);
       recordSignalingUrl(trimmedUrl);
       signalingRef.current = client;
 
-      const manager = new BroadcasterPeerManager(client, setViewerCount);
-      broadcasterRef.current = manager;
-
-      const stream = await startCaptureWithSelection(selection);
-      manager.setStream(stream);
+      const sanitizedName = sanitizeDisplayName(displayNameInput);
+      saveDisplayName(window.localStorage, sanitizedName);
 
       client.onMessage((msg) => {
         switch (msg.type) {
-          case 'room-created':
+          case 'room-created': {
+            const manager = createRoomPeerManager(client, msg.peerId);
+            peerManagerRef.current = manager;
+            setLocalPeerId(msg.peerId);
+            setLocalDisplayName(msg.displayName);
             setActiveRoomCode(msg.roomCode);
-            setRole('broadcaster');
-            setConnectionState('Transmitindo (P2P)');
+            setPeers([]);
+            setInRoom(true);
+            setConnectionState('Na sala (P2P)');
+
+            if (initialStream) {
+              manager.setLocalStream(initialStream);
+              setIsLocalStreaming(true);
+              client.send({ type: 'stream-state', isStreaming: true });
+            } else {
+              setIsLocalStreaming(false);
+            }
             break;
-          case 'peer-joined':
-            void manager.handlePeerJoined(msg.peerId);
+          }
+          case 'room-joined': {
+            const manager = createRoomPeerManager(client, msg.peerId);
+            peerManagerRef.current = manager;
+            manager.setInitialPeers(msg.peers.map((p) => p.peerId));
+            setLocalPeerId(msg.peerId);
+            setLocalDisplayName(msg.displayName);
+            setActiveRoomCode(msg.roomCode);
+            setPeers(msg.peers);
+            setInRoom(true);
+            setIsLocalStreaming(false);
+            setConnectionState('Na sala (P2P)');
+            break;
+          }
+          case 'peer-joined': {
+            setPeers((prev) => {
+              const filtered = prev.filter((p) => p.peerId !== msg.peer.peerId);
+              return [...filtered, msg.peer];
+            });
+            peerManagerRef.current?.handlePeerJoined(msg.peer.peerId);
+            break;
+          }
+          case 'peer-left': {
+            setPeers((prev) => prev.filter((p) => p.peerId !== msg.peerId));
+            setPeerAudioSettings((prev) => removePeerAudioSetting(prev, msg.peerId));
+            peerManagerRef.current?.handlePeerLeft(msg.peerId);
+            break;
+          }
+          case 'peer-stream-state': {
+            setPeers((prev) =>
+              prev.map((p) =>
+                p.peerId === msg.peerId ? { ...p, isStreaming: msg.isStreaming } : p,
+              ),
+            );
+            if (!msg.isStreaming) {
+              peerManagerRef.current?.handlePeerStreamStopped(msg.peerId);
+            }
+            break;
+          }
+          case 'offer':
+            void peerManagerRef.current?.handleOffer(msg.fromPeerId, msg.streamPeerId, msg.sdp);
             break;
           case 'answer':
-            void manager.handleAnswer(msg.fromPeerId, msg.sdp);
+            void peerManagerRef.current?.handleAnswer(msg.fromPeerId, msg.streamPeerId, msg.sdp);
             break;
           case 'ice-candidate':
-            void manager.handleIceCandidate(msg.fromPeerId, msg.candidate);
-            break;
-          case 'peer-left':
-            manager.handlePeerLeft(msg.peerId);
+            void peerManagerRef.current?.handleIceCandidate(
+              msg.fromPeerId,
+              msg.streamPeerId,
+              msg.candidate,
+            );
             break;
           case 'error':
             setError(msg.message);
+            if (!inRoomRef.current) {
+              void cleanupSession();
+            }
             break;
         }
       });
@@ -238,10 +300,71 @@ export function App() {
         setConnectionState('Sinalização desconectada');
       });
 
-      client.send({ type: 'create-room' });
+      onConnected(client);
+    },
+    [
+      cleanupSession,
+      createRoomPeerManager,
+      displayNameInput,
+      recordSignalingUrl,
+      signalingUrl,
+    ],
+  );
+
+  const handleConfirmSource = async (selection: CaptureSelection) => {
+    setPickerOpen(false);
+    setError(null);
+
+    if (inRoomRef.current && pickerIntentRef.current === 'in-room-stream') {
+      try {
+        const stream = await startCaptureWithSelection(selection);
+        peerManagerRef.current?.setLocalStream(stream);
+        if (!isLocalStreamingRef.current) {
+          setIsLocalStreaming(true);
+          signalingRef.current?.send({ type: 'stream-state', isStreaming: true });
+        }
+      } catch (err) {
+        await stopLocalMedia();
+        if (isLocalStreamingRef.current) {
+          peerManagerRef.current?.clearLocalStream();
+          setIsLocalStreaming(false);
+          try {
+            signalingRef.current?.send({ type: 'stream-state', isStreaming: false });
+          } catch {
+            // Ignore signaling errors if already disconnected
+          }
+        }
+        setError(err instanceof Error ? err.message : 'Erro ao iniciar transmissão.');
+      }
+      return;
+    }
+
+    try {
+      const stream = await startCaptureWithSelection(selection);
+      const sanitizedName = sanitizeDisplayName(displayNameInput);
+      await connectAndSetupRoom((client) => {
+        client.send(
+          sanitizedName ? { type: 'create-room', displayName: sanitizedName } : { type: 'create-room' },
+        );
+      }, stream);
     } catch (err) {
       await cleanupSession();
-      setError(err instanceof Error ? err.message : 'Erro ao iniciar transmissão.');
+      setError(err instanceof Error ? err.message : 'Erro ao criar sala.');
+    }
+  };
+
+  const handleCreateEmptyRoom = async () => {
+    setError(null);
+    try {
+      const sanitizedName = sanitizeDisplayName(displayNameInput);
+      await connectAndSetupRoom((client) => {
+        client.send(
+          sanitizedName ? { type: 'create-room', displayName: sanitizedName } : { type: 'create-room' },
+        );
+      }, null);
+    } catch (err) {
+      await cleanupSession();
+      setError(err instanceof Error ? err.message : 'Erro ao criar sala.');
     }
   };
 
@@ -254,58 +377,40 @@ export function App() {
     }
 
     try {
-      const trimmedUrl = signalingUrl.trim();
-      const client = new SignalingClient();
-      await client.connect(trimmedUrl);
-      recordSignalingUrl(trimmedUrl);
+      const sanitizedName = sanitizeDisplayName(displayNameInput);
       recordRoomCode(code);
-      signalingRef.current = client;
-
-      client.onMessage((msg) => {
-        switch (msg.type) {
-          case 'room-joined': {
-            setActiveRoomCode(msg.roomCode);
-            setRole('viewer');
-            setConnectionState('Conectando ao transmissor...');
-            const viewer = new ViewerPeerManager(
-              client,
-              msg.broadcasterId,
-              (remoteStream) => {
-                remoteStreamRef.current = remoteStream;
-                attachVideoStream(remoteStream, 'viewer');
-              },
-              (state) => {
-                setConnectionState(`WebRTC: ${state}`);
-              },
-            );
-            viewerRef.current = viewer;
-            break;
-          }
-          case 'offer':
-            void viewerRef.current?.handleOffer(msg.sdp);
-            break;
-          case 'ice-candidate':
-            void viewerRef.current?.handleIceCandidate(msg.candidate);
-            break;
-          case 'broadcaster-left':
-            void cleanupSession();
-            setError('O transmissor encerrou a sala.');
-            break;
-          case 'error':
-            setError(msg.message);
-            break;
-        }
-      });
-
-      client.onClose(() => {
-        setConnectionState('Sinalização desconectada');
-      });
-
-      client.send({ type: 'join-room', roomCode: code });
+      await connectAndSetupRoom((client) => {
+        client.send(
+          sanitizedName
+            ? { type: 'join-room', roomCode: code, displayName: sanitizedName }
+            : { type: 'join-room', roomCode: code },
+        );
+      }, null);
     } catch (err) {
       await cleanupSession();
       setError(err instanceof Error ? err.message : 'Erro ao entrar na sala.');
     }
+  };
+
+  const handleStopLocalStream = async () => {
+    peerManagerRef.current?.clearLocalStream();
+    await stopLocalMedia();
+    setIsLocalStreaming(false);
+    setFocusedStreamId((prev) => (prev === 'local' ? null : prev));
+    try {
+      signalingRef.current?.send({ type: 'stream-state', isStreaming: false });
+    } catch {
+      // Ignore if signaling is closed
+    }
+  };
+
+  const handleLeaveRoom = async () => {
+    try {
+      signalingRef.current?.send({ type: 'leave-room' });
+    } catch {
+      // Ignore if signaling is already closed
+    }
+    await cleanupSession();
   };
 
   const handleCopyCode = async () => {
@@ -315,36 +420,108 @@ export function App() {
     setTimeout(() => setCopied(false), 1500);
   };
 
+  const activeTiles = useMemo(() => {
+    const tiles: Array<{
+      id: string;
+      label: string;
+      stream: MediaStream | null;
+      isLocal: boolean;
+      audioBadge?: string;
+      statusText?: string;
+    }> = [];
+
+    if (isLocalStreaming && localStream) {
+      tiles.push({
+        id: 'local',
+        label: `${localDisplayName || 'Você'} (Você)`,
+        stream: localStream,
+        isLocal: true,
+        audioBadge: activeAudioLabel || undefined,
+      });
+    }
+
+    for (const peer of peers) {
+      const stream = remoteStreams[peer.peerId] ?? null;
+      if (!peer.isStreaming && !stream) continue;
+      const rtcState = remoteConnectionStates[peer.peerId];
+      tiles.push({
+        id: peer.peerId,
+        label: peer.displayName,
+        stream,
+        isLocal: false,
+        statusText: rtcState && rtcState !== 'connected' ? rtcState : undefined,
+      });
+    }
+
+    return tiles;
+  }, [
+    activeAudioLabel,
+    isLocalStreaming,
+    localDisplayName,
+    localStream,
+    peers,
+    remoteConnectionStates,
+    remoteStreams,
+  ]);
+
+  const hasFocus =
+    focusedStreamId !== null && activeTiles.some((tile) => tile.id === focusedStreamId);
+  const gridCountClass =
+    activeTiles.length <= 1
+      ? 'count-1'
+      : activeTiles.length <= 4
+        ? 'count-2'
+        : 'count-3';
+
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
           <span className="brand-dot" />
           <span>Salinha P2P</span>
+          {appVersion && <span className="version-badge">v{appVersion}</span>}
         </div>
-        <div className={`status-pill ${role !== 'lobby' ? 'connected' : ''}`}>
-          {connectionState}
+        <div className="topbar-right">
+          {updateStatus.state !== 'downloaded' && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={updateStatus.state === 'checking' || updateStatus.state === 'downloading'}
+              onClick={() => {
+                void window.electronAPI
+                  .checkForUpdates()
+                  .then(setUpdateStatus)
+                  .catch(() => {});
+              }}
+            >
+              {updateStatus.state === 'checking' ? 'Verificando...' : 'Verificar atualização'}
+            </button>
+          )}
+          <div className={`status-pill ${inRoom ? 'connected' : ''}`}>
+            {inRoom && isLocalStreaming ? 'Transmitindo (P2P)' : connectionState}
+          </div>
         </div>
       </header>
 
-      {(updateStatus.state === 'downloading' || updateStatus.state === 'downloaded') && (
-        <div className="update-banner">
-          {updateStatus.state === 'downloading' ? (
-            <span>Baixando atualização... {updateStatus.percent}%</span>
-          ) : (
-            <>
-              <span>Nova versão {updateStatus.version} pronta para instalar.</span>
-              <button
-                className="btn btn-primary"
-                style={{ padding: '6px 12px', fontSize: 13 }}
-                onClick={() => void window.electronAPI.installUpdate()}
-              >
-                Reiniciar e Atualizar
-              </button>
-            </>
-          )}
-        </div>
-      )}
+      <UpdateBanner
+        status={updateStatus}
+        currentVersion={appVersion}
+        installing={installingUpdate}
+        onInstall={() => {
+          setInstallingUpdate(true);
+          void window.electronAPI.installUpdate();
+        }}
+        onRetry={() => {
+          void window.electronAPI
+            .checkForUpdates()
+            .then(setUpdateStatus)
+            .catch(() => {});
+        }}
+        onOpenReleases={() => {
+          void window.electronAPI.openReleasesPage();
+        }}
+        onDismiss={() => setUpdateStatus({ state: 'idle' })}
+      />
 
       {error && (
         <div style={{ padding: '12px 20px 0' }}>
@@ -352,73 +529,93 @@ export function App() {
         </div>
       )}
 
-      {role === 'lobby' ? (
+      {!inRoom ? (
         <main className="lobby-container">
           <div className="lobby-card">
             <div>
-              <h1>Transmissão de Tela P2P</h1>
+              <h1>Salinha P2P — Multi-Transmissão</h1>
               <p className="lobby-subtitle">
-                Compartilhe uma janela com áudio isolado ou o monitor inteiro com conexão
-                direta WebRTC entre participantes.
+                Qualquer participante na sala pode transmitir sua tela com áudio isolado e assistir
+                aos demais com controle de volume individual.
               </p>
             </div>
 
-            <div className="field-group">
-              <label className="field-label" htmlFor="signaling-url">
-                Servidor de Sinalização
-              </label>
-              <input
-                id="signaling-url"
-                className="input"
-                value={signalingUrl}
-                onChange={(e) => setSignalingUrl(e.target.value)}
-                placeholder="ws://localhost:8787"
-              />
-              {signalingHistory.length > 0 && (
-                <div className="history-row">
-                  {signalingHistory.map((url) => (
+            <div className="lobby-fields">
+              <div className="field-group">
+                <label className="field-label" htmlFor="display-name">
+                  Seu Nome (opcional)
+                </label>
+                <input
+                  id="display-name"
+                  className="input"
+                  value={displayNameInput}
+                  onChange={(e) => setDisplayNameInput(e.target.value)}
+                  placeholder="Ex: Link"
+                  maxLength={MAX_DISPLAY_NAME_LENGTH}
+                />
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="signaling-url">
+                  Servidor de Sinalização
+                </label>
+                <input
+                  id="signaling-url"
+                  className="input"
+                  value={signalingUrl}
+                  onChange={(e) => setSignalingUrl(e.target.value)}
+                  placeholder="ws://localhost:8787"
+                />
+                {signalingHistory.length > 0 && (
+                  <div className="history-row">
+                    {signalingHistory.map((url) => (
+                      <button
+                        key={url}
+                        type="button"
+                        className="history-chip"
+                        title={url}
+                        onClick={() => setSignalingUrl(url)}
+                      >
+                        {url}
+                      </button>
+                    ))}
                     <button
-                      key={url}
                       type="button"
-                      className="history-chip"
-                      title={url}
-                      onClick={() => setSignalingUrl(url)}
+                      className="history-clear"
+                      onClick={() => {
+                        clearHistory(window.localStorage, SIGNALING_URLS_KEY);
+                        setSignalingHistory([]);
+                      }}
                     >
-                      {url}
+                      Limpar
                     </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="history-clear"
-                    onClick={() => {
-                      clearHistory(window.localStorage, SIGNALING_URLS_KEY);
-                      setSignalingHistory([]);
-                    }}
-                  >
-                    Limpar
-                  </button>
-                </div>
-              )}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="actions-grid">
               <div className="action-box">
-                <h2>Transmitir Tela</h2>
-                <p>Escolha monitor ou janela + áudio isolado por app e gere um código de sala.</p>
+                <h2>Criar Sala</h2>
+                <p>Crie uma sala nova e comece transmitindo agora ou entre apenas para assistir.</p>
                 <button
                   className="btn btn-primary"
                   onClick={() => {
                     setError(null);
+                    pickerIntentRef.current = 'create-and-stream';
                     setPickerOpen(true);
                   }}
                 >
-                  Criar Sala
+                  Criar e Transmitir
+                </button>
+                <button className="btn btn-secondary" onClick={() => void handleCreateEmptyRoom()}>
+                  Criar Sala Vazia
                 </button>
               </div>
 
               <div className="action-box">
-                <h2>Assistir Sala</h2>
-                <p>Digite o código de 6 caracteres compartilhado pelo transmissor.</p>
+                <h2>Entrar na Sala</h2>
+                <p>Digite o código de 6 caracteres. Você também poderá transmitir lá dentro.</p>
                 <input
                   className="input"
                   value={roomCodeInput}
@@ -466,62 +663,116 @@ export function App() {
               <button className="btn btn-secondary" onClick={() => void handleCopyCode()}>
                 {copied ? 'Copiado!' : 'Copiar Código'}
               </button>
-              {role === 'broadcaster' && (
-                <>
-                  <span className="status-pill">{viewerCount} espectador(es)</span>
-                  {activeAudioLabel && <span className="status-pill">{activeAudioLabel}</span>}
-                </>
+              <span className="status-pill">{peers.length + 1} na sala</span>
+              <span className="status-pill">{activeTiles.length} transmitindo</span>
+              {isLocalStreaming && activeAudioLabel && (
+                <span className="status-pill">{activeAudioLabel}</span>
               )}
             </div>
 
             <div className="stage-controls">
-              {role === 'broadcaster' && (
-                <button className="btn btn-secondary" onClick={() => setPickerOpen(true)}>
-                  Trocar Tela / Áudio
+              {!isLocalStreaming ? (
+                <button
+                  className="btn btn-primary"
+                  onClick={() => {
+                    setError(null);
+                    pickerIntentRef.current = 'in-room-stream';
+                    setPickerOpen(true);
+                  }}
+                >
+                  Transmitir Tela
                 </button>
+              ) : (
+                <>
+                  <button
+                    className="btn btn-secondary"
+                    onClick={() => {
+                      setError(null);
+                      pickerIntentRef.current = 'in-room-stream';
+                      setPickerOpen(true);
+                    }}
+                  >
+                    Trocar Tela / Áudio
+                  </button>
+                  <button className="btn btn-secondary" onClick={() => void handleStopLocalStream()}>
+                    Parar Transmissão
+                  </button>
+                </>
               )}
-              <button className="btn btn-danger" onClick={() => void cleanupSession()}>
-                {role === 'broadcaster' ? 'Encerrar Transmissão' : 'Sair da Sala'}
+              <button className="btn btn-danger" onClick={() => void handleLeaveRoom()}>
+                Sair da Sala
               </button>
             </div>
           </div>
 
-          <div className="video-wrapper">
-            <video
-              ref={handleVideoRef}
-              autoPlay
-              playsInline
-              muted={role === 'broadcaster' || viewerMuted}
-            />
+          <div className="participants-bar">
+            <span className="field-label">Participantes:</span>
+            <span
+              key={localPeerId || 'local-chip'}
+              className={`participant-chip ${isLocalStreaming ? 'streaming' : ''}`}
+            >
+              <span className={isLocalStreaming ? 'live-dot' : 'idle-dot'} />
+              {localDisplayName || 'Você'} (Você)
+            </span>
+            {peers.map((peer) => (
+              <span
+                key={peer.peerId}
+                className={`participant-chip ${peer.isStreaming ? 'streaming' : ''}`}
+              >
+                <span className={peer.isStreaming ? 'live-dot' : 'idle-dot'} />
+                {peer.displayName}
+              </span>
+            ))}
           </div>
 
-          {role === 'viewer' && (
-            <div className="viewer-audio-bar">
+          {activeTiles.length === 0 ? (
+            <div className="empty-stage">
+              <p>Ninguém está transmitindo no momento.</p>
               <button
-                className="btn btn-secondary"
-                onClick={() => setViewerMuted((m) => !m)}
+                className="btn btn-primary"
+                onClick={() => {
+                  setError(null);
+                  pickerIntentRef.current = 'in-room-stream';
+                  setPickerOpen(true);
+                }}
               >
-                {viewerMuted ? 'Ativar Áudio' : 'Silenciar'}
+                Transmitir Tela
               </button>
-              <label className="field-label" htmlFor="volume-slider">
-                Volume
-              </label>
-              <input
-                id="volume-slider"
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={viewerVolume}
-                onChange={(e) => setViewerVolume(Number(e.target.value))}
-              />
-              <button
-                className="btn btn-secondary"
-                style={{ marginLeft: 'auto' }}
-                onClick={() => void videoRef.current?.requestFullscreen()}
-              >
-                Tela Cheia
-              </button>
+            </div>
+          ) : (
+            <div className={`streams-grid ${gridCountClass} ${hasFocus ? 'has-focus' : ''}`}>
+              {activeTiles.map((tile) => {
+                const audioSetting = getPeerAudioSetting(peerAudioSettings, tile.id);
+                return (
+                  <StreamTile
+                    key={tile.id}
+                    id={tile.id}
+                    label={tile.label}
+                    stream={tile.stream}
+                    isLocal={tile.isLocal}
+                    isFocused={focusedStreamId === tile.id}
+                    canFocus={activeTiles.length > 1}
+                    volume={audioSetting.volume}
+                    muted={audioSetting.muted}
+                    audioBadge={tile.audioBadge}
+                    statusText={tile.statusText}
+                    onVolumeChange={
+                      tile.isLocal
+                        ? undefined
+                        : (volume) =>
+                            setPeerAudioSettings((prev) => setPeerVolume(prev, tile.id, volume))
+                    }
+                    onToggleMute={
+                      tile.isLocal
+                        ? undefined
+                        : () => setPeerAudioSettings((prev) => togglePeerMute(prev, tile.id))
+                    }
+                    onToggleFocus={() =>
+                      setFocusedStreamId((prev) => (prev === tile.id ? null : tile.id))
+                    }
+                  />
+                );
+              })}
             </div>
           )}
         </main>

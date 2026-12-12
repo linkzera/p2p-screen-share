@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
-import { MAX_VIEWERS, parseServerMessage, type ServerMessage } from '@p2p/shared';
+import { MAX_PARTICIPANTS, parseServerMessage, type ServerMessage } from '@p2p/shared';
 import { createSignalingServer, type SignalingServerHandle } from './server.js';
 
 function connectClient(port: number): Promise<WebSocket> {
@@ -39,74 +39,232 @@ describe('signaling server', () => {
     handles.length = 0;
   });
 
-  it('creates a room, lets a viewer join, and relays offer/answer/ICE', async () => {
+  it('creates a room, lets multiple participants join with existing peer list, and broadcasts peer-joined', async () => {
     const srv = await createSignalingServer(0, '127.0.0.1');
     handles.push(srv);
 
-    const host = await connectClient(srv.port);
-    sockets.push(host);
-
-    const hostCreatedPromise = nextMessage(host);
-    host.send(JSON.stringify({ type: 'create-room' }));
-    const created = await hostCreatedPromise;
-    expect(created.type).toBe('room-created');
+    const p1 = await connectClient(srv.port);
+    sockets.push(p1);
+    const createdPromise = nextMessage(p1);
+    p1.send(JSON.stringify({ type: 'create-room', displayName: 'Alice' }));
+    const created = await createdPromise;
+    expect(created).toEqual({
+      type: 'room-created',
+      roomCode: expect.any(String),
+      peerId: expect.any(String),
+      displayName: 'Alice',
+    });
     if (created.type !== 'room-created') return;
 
-    const viewer = await connectClient(srv.port);
-    sockets.push(viewer);
+    const p2 = await connectClient(srv.port);
+    sockets.push(p2);
+    const p1Joined2Promise = nextMessage(p1);
+    const p2JoinedPromise = nextMessage(p2);
+    p2.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode, displayName: 'Bob' }));
 
-    const hostPeerJoinedPromise = nextMessage(host);
-    const viewerJoinedPromise = nextMessage(viewer);
-    viewer.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
-
-    const viewerJoined = await viewerJoinedPromise;
-    const hostPeerJoined = await hostPeerJoinedPromise;
-
-    expect(viewerJoined).toEqual({
+    const p2Joined = await p2JoinedPromise;
+    const p1Joined2 = await p1Joined2Promise;
+    expect(p2Joined).toEqual({
       type: 'room-joined',
       roomCode: created.roomCode,
       peerId: expect.any(String),
-      broadcasterId: created.peerId,
+      displayName: 'Bob',
+      peers: [{ peerId: created.peerId, displayName: 'Alice', isStreaming: false }],
     });
-    if (viewerJoined.type !== 'room-joined') return;
-
-    expect(hostPeerJoined).toEqual({
+    if (p2Joined.type !== 'room-joined') return;
+    expect(p1Joined2).toEqual({
       type: 'peer-joined',
-      peerId: viewerJoined.peerId,
+      peer: { peerId: p2Joined.peerId, displayName: 'Bob', isStreaming: false },
     });
 
-    const viewerOfferPromise = nextMessage(viewer);
-    host.send(
-      JSON.stringify({
-        type: 'offer',
-        targetPeerId: viewerJoined.peerId,
-        sdp: { type: 'offer', sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' },
-      }),
-    );
-    const relayedOffer = await viewerOfferPromise;
-    expect(relayedOffer).toEqual({
-      type: 'offer',
-      fromPeerId: created.peerId,
-      sdp: { type: 'offer', sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' },
-    });
+    const p3 = await connectClient(srv.port);
+    sockets.push(p3);
+    const p1Joined3Promise = nextMessage(p1);
+    const p2Joined3Promise = nextMessage(p2);
+    const p3JoinedPromise = nextMessage(p3);
+    p3.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
 
-    const hostAnswerPromise = nextMessage(host);
-    viewer.send(
-      JSON.stringify({
-        type: 'answer',
-        targetPeerId: created.peerId,
-        sdp: { type: 'answer', sdp: 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n' },
-      }),
-    );
-    const relayedAnswer = await hostAnswerPromise;
-    expect(relayedAnswer).toEqual({
-      type: 'answer',
-      fromPeerId: viewerJoined.peerId,
-      sdp: { type: 'answer', sdp: 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n' },
+    const [p3Joined, p1Joined3, p2Joined3] = await Promise.all([
+      p3JoinedPromise,
+      p1Joined3Promise,
+      p2Joined3Promise,
+    ]);
+    expect(p3Joined).toEqual({
+      type: 'room-joined',
+      roomCode: created.roomCode,
+      peerId: expect.any(String),
+      displayName: 'Participante 3',
+      peers: [
+        { peerId: created.peerId, displayName: 'Alice', isStreaming: false },
+        { peerId: p2Joined.peerId, displayName: 'Bob', isStreaming: false },
+      ],
+    });
+    if (p3Joined.type !== 'room-joined') return;
+    expect(p1Joined3).toEqual({
+      type: 'peer-joined',
+      peer: { peerId: p3Joined.peerId, displayName: 'Participante 3', isStreaming: false },
+    });
+    expect(p2Joined3).toEqual({
+      type: 'peer-joined',
+      peer: { peerId: p3Joined.peerId, displayName: 'Participante 3', isStreaming: false },
     });
   });
 
-  it('enforces MAX_VIEWERS and notifies viewers when broadcaster leaves', async () => {
+  it('broadcasts stream-state from any participant and relays bidirectional offers/answers/ICE by streamPeerId', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1');
+    handles.push(srv);
+
+    const p1 = await connectClient(srv.port);
+    sockets.push(p1);
+    const createdPromise = nextMessage(p1);
+    p1.send(JSON.stringify({ type: 'create-room', displayName: 'Alice' }));
+    const created = await createdPromise;
+    if (created.type !== 'room-created') throw new Error('Expected room-created');
+
+    const p2 = await connectClient(srv.port);
+    sockets.push(p2);
+    const p1SawP2Promise = nextMessage(p1);
+    const p2JoinedPromise = nextMessage(p2);
+    p2.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode, displayName: 'Bob' }));
+    const [p2Joined] = await Promise.all([p2JoinedPromise, p1SawP2Promise]);
+    if (p2Joined.type !== 'room-joined') throw new Error('Expected room-joined');
+
+    // Joiner (p2) starts streaming too
+    const p1StreamStatePromise = nextMessage(p1);
+    p2.send(JSON.stringify({ type: 'stream-state', isStreaming: true }));
+    expect(await p1StreamStatePromise).toEqual({
+      type: 'peer-stream-state',
+      peerId: p2Joined.peerId,
+      isStreaming: true,
+    });
+
+    // Late joiner (p3) sees p2.isStreaming === true immediately
+    const p3 = await connectClient(srv.port);
+    sockets.push(p3);
+    const p1SawP3Promise = nextMessage(p1);
+    const p2SawP3Promise = nextMessage(p2);
+    const p3JoinedPromise = nextMessage(p3);
+    p3.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode, displayName: 'Carol' }));
+    const [p3Joined] = await Promise.all([p3JoinedPromise, p1SawP3Promise, p2SawP3Promise]);
+    expect(p3Joined).toMatchObject({
+      type: 'room-joined',
+      peers: [
+        { peerId: created.peerId, isStreaming: false },
+        { peerId: p2Joined.peerId, isStreaming: true },
+      ],
+    });
+
+    // Simultaneous bidirectional offers with distinct streamPeerId
+    const p1OfferToP2 = nextMessage(p2);
+    const p2OfferToP1 = nextMessage(p1);
+    p1.send(
+      JSON.stringify({
+        type: 'offer',
+        targetPeerId: p2Joined.peerId,
+        streamPeerId: created.peerId,
+        sdp: { type: 'offer', sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' },
+      }),
+    );
+    p2.send(
+      JSON.stringify({
+        type: 'offer',
+        targetPeerId: created.peerId,
+        streamPeerId: p2Joined.peerId,
+        sdp: { type: 'offer', sdp: 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n' },
+      }),
+    );
+
+    expect(await p1OfferToP2).toEqual({
+      type: 'offer',
+      fromPeerId: created.peerId,
+      streamPeerId: created.peerId,
+      sdp: { type: 'offer', sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' },
+    });
+    expect(await p2OfferToP1).toEqual({
+      type: 'offer',
+      fromPeerId: p2Joined.peerId,
+      streamPeerId: p2Joined.peerId,
+      sdp: { type: 'offer', sdp: 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n' },
+    });
+
+    // Answer & ICE candidate for p2's stream
+    const p2AnswerFromP1 = nextMessage(p2);
+    p1.send(
+      JSON.stringify({
+        type: 'answer',
+        targetPeerId: p2Joined.peerId,
+        streamPeerId: p2Joined.peerId,
+        sdp: { type: 'answer', sdp: 'v=0\r\no=- 3 3 IN IP4 127.0.0.1\r\n' },
+      }),
+    );
+    expect(await p2AnswerFromP1).toEqual({
+      type: 'answer',
+      fromPeerId: created.peerId,
+      streamPeerId: p2Joined.peerId,
+      sdp: { type: 'answer', sdp: 'v=0\r\no=- 3 3 IN IP4 127.0.0.1\r\n' },
+    });
+
+    const p1IceFromP2 = nextMessage(p1);
+    p2.send(
+      JSON.stringify({
+        type: 'ice-candidate',
+        targetPeerId: created.peerId,
+        streamPeerId: p2Joined.peerId,
+        candidate: { candidate: 'candidate:1 1 UDP 123', sdpMid: '0', sdpMLineIndex: 0 },
+      }),
+    );
+    expect(await p1IceFromP2).toEqual({
+      type: 'ice-candidate',
+      fromPeerId: p2Joined.peerId,
+      streamPeerId: p2Joined.peerId,
+      candidate: { candidate: 'candidate:1 1 UDP 123', sdpMid: '0', sdpMLineIndex: 0 },
+    });
+  });
+
+  it('rejects spoofed streamPeerId and stream-state outside a room', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1');
+    handles.push(srv);
+
+    const p1 = await connectClient(srv.port);
+    sockets.push(p1);
+    const notInRoomErrPromise = nextMessage(p1);
+    p1.send(JSON.stringify({ type: 'stream-state', isStreaming: true }));
+    expect(await notInRoomErrPromise).toEqual({
+      type: 'error',
+      code: 'NOT_IN_ROOM',
+      message: expect.any(String),
+    });
+
+    const createdPromise = nextMessage(p1);
+    p1.send(JSON.stringify({ type: 'create-room' }));
+    const created = await createdPromise;
+    if (created.type !== 'room-created') throw new Error('Expected room-created');
+
+    const p2 = await connectClient(srv.port);
+    sockets.push(p2);
+    const p1SawP2 = nextMessage(p1);
+    const p2JoinedPromise = nextMessage(p2);
+    p2.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
+    const [p2Joined] = await Promise.all([p2JoinedPromise, p1SawP2]);
+    if (p2Joined.type !== 'room-joined') throw new Error('Expected room-joined');
+
+    const spoofOfferErr = nextMessage(p1);
+    p1.send(
+      JSON.stringify({
+        type: 'offer',
+        targetPeerId: p2Joined.peerId,
+        streamPeerId: p2Joined.peerId,
+        sdp: { type: 'offer', sdp: 'v=0...' },
+      }),
+    );
+    expect(await spoofOfferErr).toEqual({
+      type: 'error',
+      code: 'INVALID_STREAM_PEER',
+      message: expect.any(String),
+    });
+  });
+
+  it('enforces MAX_PARTICIPANTS and keeps room alive when creator leaves until last participant leaves', async () => {
     const srv = await createSignalingServer(0, '127.0.0.1');
     handles.push(srv);
 
@@ -117,31 +275,60 @@ describe('signaling server', () => {
     const created = await createdPromise;
     if (created.type !== 'room-created') throw new Error('Expected room-created');
 
-    const viewers: WebSocket[] = [];
-    for (let i = 0; i < MAX_VIEWERS; i++) {
-      const v = await connectClient(srv.port);
-      sockets.push(v);
-      viewers.push(v);
-      const joinedPromise = nextMessage(v);
-      v.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
+    const joiners: WebSocket[] = [];
+    for (let i = 1; i < MAX_PARTICIPANTS; i++) {
+      const p = await connectClient(srv.port);
+      sockets.push(p);
+      joiners.push(p);
+      const joinedPromise = nextMessage(p);
+      p.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
       const joined = await joinedPromise;
       expect(joined.type).toBe('room-joined');
     }
 
+    // 8th participant should get ROOM_FULL
     const extra = await connectClient(srv.port);
     sockets.push(extra);
     const errPromise = nextMessage(extra);
     extra.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
-    const errMsg = await errPromise;
-    expect(errMsg).toEqual({
+    expect(await errPromise).toEqual({
       type: 'error',
       code: 'ROOM_FULL',
       message: expect.any(String),
     });
 
-    const broadcasterLeftPromise = nextMessage(viewers[0]!);
+    // Creator leaves: remaining participants receive peer-left, room stays alive
+    const peerLeftPromise = nextMessage(joiners[0]!);
     host.close();
-    const leftMsg = await broadcasterLeftPromise;
-    expect(leftMsg).toEqual({ type: 'broadcaster-left' });
+    expect(await peerLeftPromise).toEqual({
+      type: 'peer-left',
+      peerId: created.peerId,
+    });
+
+    // Now a new participant can join the freed slot
+    const newJoiner = await connectClient(srv.port);
+    sockets.push(newJoiner);
+    const newJoinedPromise = nextMessage(newJoiner);
+    newJoiner.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
+    expect((await newJoinedPromise).type).toBe('room-joined');
+
+    // Close all remaining participants -> room is deleted
+    for (const j of joiners) {
+      j.close();
+    }
+    newJoiner.close();
+
+    // Small wait for close handlers to run
+    await new Promise((r) => setTimeout(r, 30));
+
+    const probe = await connectClient(srv.port);
+    sockets.push(probe);
+    const notFoundPromise = nextMessage(probe);
+    probe.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
+    expect(await notFoundPromise).toEqual({
+      type: 'error',
+      code: 'ROOM_NOT_FOUND',
+      message: expect.any(String),
+    });
   });
 });

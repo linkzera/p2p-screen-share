@@ -1,43 +1,90 @@
-import { app, ipcMain, type BrowserWindow } from 'electron';
+import { app, ipcMain, shell, type BrowserWindow } from 'electron';
 import { autoUpdater } from 'electron-updater';
+
+export const RELEASES_URL = 'https://github.com/linkzera/salinha-p2p-releases/releases/latest';
+export const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 
 export type UpdateStatus =
   | { state: 'idle' }
-  | { state: 'checking' }
+  | { state: 'checking'; manual?: boolean }
   | { state: 'available'; version: string }
-  | { state: 'not-available' }
-  | { state: 'downloading'; percent: number }
+  | { state: 'not-available'; manual?: boolean }
+  | {
+      state: 'downloading';
+      version?: string;
+      percent: number;
+      transferredBytes?: number;
+      totalBytes?: number;
+      bytesPerSecond?: number;
+    }
   | { state: 'downloaded'; version: string }
-  | { state: 'error'; message: string };
+  | { state: 'error'; message: string; version?: string; manual?: boolean };
+
+let initialized = false;
 
 export function setupAutoUpdater(getWindow: () => BrowserWindow | null): void {
-  const sendStatus = (status: UpdateStatus): void => {
+  if (initialized) return;
+  initialized = true;
+
+  let currentStatus: UpdateStatus = { state: 'idle' };
+  let latestAvailableVersion: string | undefined;
+  let lastCheckManual = false;
+  let initialTimer: ReturnType<typeof setTimeout> | null = null;
+  let periodicTimer: ReturnType<typeof setInterval> | null = null;
+
+  const setStatus = (status: UpdateStatus): void => {
+    currentStatus = status;
     const win = getWindow();
     if (win && !win.isDestroyed()) {
+      if (status.state === 'downloading') {
+        win.setProgressBar(Math.max(0, Math.min(1, status.percent / 100)));
+      } else {
+        win.setProgressBar(-1);
+      }
       win.webContents.send('updater:status', status);
     }
   };
 
+  ipcMain.handle('app:version', () => app.getVersion());
+
+  ipcMain.handle('updater:get-status', (): UpdateStatus => currentStatus);
+
+  ipcMain.handle('updater:open-releases', async () => {
+    await shell.openExternal(RELEASES_URL);
+  });
+
   ipcMain.handle('updater:check', async (): Promise<UpdateStatus> => {
+    lastCheckManual = true;
     if (!app.isPackaged) {
-      return { state: 'not-available' };
+      setStatus({ state: 'not-available', manual: true });
+      lastCheckManual = false;
+      return currentStatus;
+    }
+    if (currentStatus.state === 'downloading' || currentStatus.state === 'downloaded') {
+      lastCheckManual = false;
+      return currentStatus;
     }
     try {
-      const result = await autoUpdater.checkForUpdates();
-      if (result?.updateInfo?.version) {
-        return { state: 'available', version: result.updateInfo.version };
-      }
-      return { state: 'not-available' };
+      await autoUpdater.checkForUpdates();
+      return currentStatus;
     } catch (err) {
-      return {
+      setStatus({
         state: 'error',
         message: err instanceof Error ? err.message : 'Erro ao verificar atualizações.',
-      };
+        version: latestAvailableVersion,
+        manual: true,
+      });
+      lastCheckManual = false;
+      return currentStatus;
     }
   });
 
   ipcMain.handle('updater:install', () => {
     if (app.isPackaged) {
+      const win = getWindow();
+      if (win && !win.isDestroyed()) {
+        win.setProgressBar(-1);
+      }
       autoUpdater.quitAndInstall();
     }
   });
@@ -50,35 +97,73 @@ export function setupAutoUpdater(getWindow: () => BrowserWindow | null): void {
   autoUpdater.autoInstallOnAppQuit = true;
 
   autoUpdater.on('checking-for-update', () => {
-    sendStatus({ state: 'checking' });
+    setStatus({ state: 'checking', manual: lastCheckManual });
   });
 
   autoUpdater.on('update-available', (info) => {
-    sendStatus({ state: 'available', version: info.version });
+    latestAvailableVersion = info.version;
+    setStatus({ state: 'available', version: info.version });
   });
 
   autoUpdater.on('update-not-available', () => {
-    sendStatus({ state: 'not-available' });
+    latestAvailableVersion = undefined;
+    setStatus({ state: 'not-available', manual: lastCheckManual });
+    lastCheckManual = false;
   });
 
   autoUpdater.on('download-progress', (progress) => {
-    sendStatus({ state: 'downloading', percent: Math.round(progress.percent) });
+    const percent = Math.max(0, Math.min(100, Math.round(progress.percent)));
+    setStatus({
+      state: 'downloading',
+      version: latestAvailableVersion,
+      percent,
+      transferredBytes: progress.transferred,
+      totalBytes: progress.total,
+      bytesPerSecond: progress.bytesPerSecond,
+    });
   });
 
   autoUpdater.on('update-downloaded', (info) => {
-    sendStatus({ state: 'downloaded', version: info.version });
+    latestAvailableVersion = info.version;
+    lastCheckManual = false;
+    setStatus({ state: 'downloaded', version: info.version });
   });
 
   autoUpdater.on('error', (err) => {
-    sendStatus({
+    setStatus({
       state: 'error',
       message: err instanceof Error ? err.message : 'Erro no auto-updater.',
+      version: latestAvailableVersion,
+      manual: lastCheckManual,
     });
+    lastCheckManual = false;
   });
 
-  setTimeout(() => {
+  const runBackgroundCheck = (): void => {
+    if (
+      currentStatus.state === 'checking' ||
+      currentStatus.state === 'downloading' ||
+      currentStatus.state === 'downloaded'
+    ) {
+      return;
+    }
+    lastCheckManual = false;
     void autoUpdater.checkForUpdates().catch(() => {
       // Handled by 'error' listener
     });
-  }, 3000);
+  };
+
+  initialTimer = setTimeout(runBackgroundCheck, 3000);
+  periodicTimer = setInterval(runBackgroundCheck, UPDATE_CHECK_INTERVAL_MS);
+
+  app.on('before-quit', () => {
+    if (initialTimer) {
+      clearTimeout(initialTimer);
+      initialTimer = null;
+    }
+    if (periodicTimer) {
+      clearInterval(periodicTimer);
+      periodicTimer = null;
+    }
+  });
 }
