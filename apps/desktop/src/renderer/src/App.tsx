@@ -20,6 +20,13 @@ import { StreamTile } from './components/StreamTile';
 import { UpdateBanner } from './components/UpdateBanner';
 import { RoomPeerManager } from './webrtc/peerManager';
 import { SignalingClient } from './webrtc/signalingClient';
+import {
+  hideStream,
+  isStreamHidden,
+  partitionStreamsByVisibility,
+  showStream,
+  syncRemoteStreamTracks,
+} from './webrtc/streamVisibility';
 import type { UpdateStatus } from '../../main/updater';
 import {
   MAX_ROOM_HISTORY,
@@ -72,6 +79,7 @@ export function App() {
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [remoteConnectionStates, setRemoteConnectionStates] = useState<Record<string, string>>({});
   const [peerAudioSettings, setPeerAudioSettings] = useState<PeerAudioSettingsMap>({});
+  const [hiddenStreamIds, setHiddenStreamIds] = useState<string[]>([]);
   const [focusedStreamId, setFocusedStreamId] = useState<string | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>({ state: 'idle' });
   const [appVersion, setAppVersion] = useState<string>('');
@@ -118,6 +126,7 @@ export function App() {
     setRemoteStreams({});
     setRemoteConnectionStates({});
     setPeerAudioSettings({});
+    setHiddenStreamIds([]);
     setFocusedStreamId(null);
     setConnectionState('Desconectado');
   }, [stopLocalMedia]);
@@ -143,6 +152,10 @@ export function App() {
     }, 5000);
     return () => clearTimeout(timer);
   }, [updateStatus]);
+
+  useEffect(() => {
+    syncRemoteStreamTracks(remoteStreams, hiddenStreamIds);
+  }, [remoteStreams, hiddenStreamIds]);
 
   const recordSignalingUrl = useCallback((url: string) => {
     setSignalingHistory((prev) => {
@@ -260,6 +273,7 @@ export function App() {
           case 'peer-left': {
             setPeers((prev) => prev.filter((p) => p.peerId !== msg.peerId));
             setPeerAudioSettings((prev) => removePeerAudioSetting(prev, msg.peerId));
+            setHiddenStreamIds((prev) => showStream(prev, msg.peerId));
             peerManagerRef.current?.handlePeerLeft(msg.peerId);
             break;
           }
@@ -396,6 +410,7 @@ export function App() {
     peerManagerRef.current?.clearLocalStream();
     await stopLocalMedia();
     setIsLocalStreaming(false);
+    setHiddenStreamIds((prev) => showStream(prev, 'local'));
     setFocusedStreamId((prev) => (prev === 'local' ? null : prev));
     try {
       signalingRef.current?.send({ type: 'stream-state', isStreaming: false });
@@ -419,6 +434,19 @@ export function App() {
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
+
+  const handleHideStream = useCallback((streamId: string) => {
+    setHiddenStreamIds((prev) => hideStream(prev, streamId));
+    setFocusedStreamId((prev) => (prev === streamId ? null : prev));
+  }, []);
+
+  const handleShowStream = useCallback((streamId: string) => {
+    setHiddenStreamIds((prev) => showStream(prev, streamId));
+  }, []);
+
+  const handleShowAllStreams = useCallback(() => {
+    setHiddenStreamIds([]);
+  }, []);
 
   const activeTiles = useMemo(() => {
     const tiles: Array<{
@@ -464,12 +492,17 @@ export function App() {
     remoteStreams,
   ]);
 
+  const { visible: visibleTiles, hidden: hiddenTiles } = useMemo(
+    () => partitionStreamsByVisibility(activeTiles, hiddenStreamIds),
+    [activeTiles, hiddenStreamIds],
+  );
+
   const hasFocus =
-    focusedStreamId !== null && activeTiles.some((tile) => tile.id === focusedStreamId);
+    focusedStreamId !== null && visibleTiles.some((tile) => tile.id === focusedStreamId);
   const gridCountClass =
-    activeTiles.length <= 1
+    visibleTiles.length <= 1
       ? 'count-1'
-      : activeTiles.length <= 4
+      : visibleTiles.length <= 4
         ? 'count-2'
         : 'count-3';
 
@@ -665,6 +698,11 @@ export function App() {
               </button>
               <span className="status-pill">{peers.length + 1} na sala</span>
               <span className="status-pill">{activeTiles.length} transmitindo</span>
+              {hiddenTiles.length > 0 && (
+                <span className="status-pill">
+                  {hiddenTiles.length} {hiddenTiles.length === 1 ? 'oculta' : 'ocultas'}
+                </span>
+              )}
               {isLocalStreaming && activeAudioLabel && (
                 <span className="status-pill">{activeAudioLabel}</span>
               )}
@@ -707,22 +745,62 @@ export function App() {
 
           <div className="participants-bar">
             <span className="field-label">Participantes:</span>
-            <span
-              key={localPeerId || 'local-chip'}
-              className={`participant-chip ${isLocalStreaming ? 'streaming' : ''}`}
-            >
-              <span className={isLocalStreaming ? 'live-dot' : 'idle-dot'} />
-              {localDisplayName || 'Você'} (Você)
-            </span>
-            {peers.map((peer) => (
-              <span
-                key={peer.peerId}
-                className={`participant-chip ${peer.isStreaming ? 'streaming' : ''}`}
+            {(() => {
+              const localHidden = isLocalStreaming && isStreamHidden(hiddenStreamIds, 'local');
+              return (
+                <span
+                  key={localPeerId || 'local-chip'}
+                  className={`participant-chip ${isLocalStreaming ? 'streaming' : ''} ${localHidden ? 'hidden-stream' : ''}`}
+                >
+                  <span className={isLocalStreaming ? 'live-dot' : 'idle-dot'} />
+                  <span>{localDisplayName || 'Você'} (Você)</span>
+                  {isLocalStreaming && (
+                    <button
+                      type="button"
+                      className={`participant-toggle ${localHidden ? 'is-hidden' : ''}`}
+                      onClick={() =>
+                        localHidden ? handleShowStream('local') : handleHideStream('local')
+                      }
+                    >
+                      {localHidden ? 'Ver tela' : 'Ocultar'}
+                    </button>
+                  )}
+                </span>
+              );
+            })()}
+            {peers.map((peer) => {
+              const peerHasStream = peer.isStreaming || Boolean(remoteStreams[peer.peerId]);
+              const peerHidden = peerHasStream && isStreamHidden(hiddenStreamIds, peer.peerId);
+              return (
+                <span
+                  key={peer.peerId}
+                  className={`participant-chip ${peer.isStreaming ? 'streaming' : ''} ${peerHidden ? 'hidden-stream' : ''}`}
+                >
+                  <span className={peer.isStreaming ? 'live-dot' : 'idle-dot'} />
+                  <span>{peer.displayName}</span>
+                  {peerHasStream && (
+                    <button
+                      type="button"
+                      className={`participant-toggle ${peerHidden ? 'is-hidden' : ''}`}
+                      onClick={() =>
+                        peerHidden ? handleShowStream(peer.peerId) : handleHideStream(peer.peerId)
+                      }
+                    >
+                      {peerHidden ? 'Ver tela' : 'Ocultar'}
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+            {hiddenTiles.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleShowAllStreams}
               >
-                <span className={peer.isStreaming ? 'live-dot' : 'idle-dot'} />
-                {peer.displayName}
-              </span>
-            ))}
+                Mostrar todas
+              </button>
+            )}
           </div>
 
           {activeTiles.length === 0 ? (
@@ -739,9 +817,39 @@ export function App() {
                 Transmitir Tela
               </button>
             </div>
+          ) : visibleTiles.length === 0 ? (
+            <div className="empty-stage">
+              <p>
+                {hiddenTiles.length === 1
+                  ? 'A transmissão ativa está oculta para você.'
+                  : `Todas as ${hiddenTiles.length} transmissões ativas estão ocultas para você.`}
+              </p>
+              <div className="empty-stage-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleShowAllStreams}
+                >
+                  Mostrar todas as transmissões
+                </button>
+                {!isLocalStreaming && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => {
+                      setError(null);
+                      pickerIntentRef.current = 'in-room-stream';
+                      setPickerOpen(true);
+                    }}
+                  >
+                    Transmitir Tela
+                  </button>
+                )}
+              </div>
+            </div>
           ) : (
             <div className={`streams-grid ${gridCountClass} ${hasFocus ? 'has-focus' : ''}`}>
-              {activeTiles.map((tile) => {
+              {visibleTiles.map((tile) => {
                 const audioSetting = getPeerAudioSetting(peerAudioSettings, tile.id);
                 return (
                   <StreamTile
@@ -751,7 +859,7 @@ export function App() {
                     stream={tile.stream}
                     isLocal={tile.isLocal}
                     isFocused={focusedStreamId === tile.id}
-                    canFocus={activeTiles.length > 1}
+                    canFocus={visibleTiles.length > 1}
                     volume={audioSetting.volume}
                     muted={audioSetting.muted}
                     audioBadge={tile.audioBadge}
@@ -770,6 +878,7 @@ export function App() {
                     onToggleFocus={() =>
                       setFocusedStreamId((prev) => (prev === tile.id ? null : tile.id))
                     }
+                    onHide={() => handleHideStream(tile.id)}
                   />
                 );
               })}

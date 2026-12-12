@@ -14,6 +14,7 @@ interface StreamTileProps {
   onVolumeChange?: (volume: number) => void;
   onToggleMute?: () => void;
   onToggleFocus?: () => void;
+  onHide?: () => void;
 }
 
 export function StreamTile({
@@ -30,6 +31,7 @@ export function StreamTile({
   onVolumeChange,
   onToggleMute,
   onToggleFocus,
+  onHide,
 }: StreamTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -86,6 +88,16 @@ export function StreamTile({
           >
             Tela Cheia
           </button>
+          {onHide && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              title={isLocal ? 'Ocultar sua prévia local' : 'Não ver esta transmissão'}
+              onClick={onHide}
+            >
+              Ocultar
+            </button>
+          )}
         </div>
       </div>
 

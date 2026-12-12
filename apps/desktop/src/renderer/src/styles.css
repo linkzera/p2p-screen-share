@@ -485,6 +485,42 @@ select {
   background: rgba(35, 165, 90, 0.14);
 }
 
+.participant-chip.hidden-stream {
+  border-style: dashed;
+  border-color: var(--border);
+  background: var(--bg-tertiary);
+  color: var(--text-muted);
+}
+
+.participant-toggle {
+  margin-left: 2px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.participant-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.participant-toggle.is-hidden {
+  border-color: rgba(88, 101, 242, 0.6);
+  background: rgba(88, 101, 242, 0.18);
+  color: #cdd2ff;
+}
+
+.participant-toggle.is-hidden:hover {
+  background: rgba(88, 101, 242, 0.3);
+  color: #fff;
+}
+
 .live-dot,
 .idle-dot {
   width: 8px;
@@ -515,6 +551,14 @@ select {
   color: var(--text-secondary);
   padding: 24px;
   text-align: center;
+}
+
+.empty-stage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
 }
 
 .streams-grid {
