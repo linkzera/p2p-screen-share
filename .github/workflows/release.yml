@@ -61,13 +61,10 @@ jobs:
             files: |
               apps/desktop/release/*.exe
               apps/desktop/release/latest.yml
-          - os: macos-latest
-            platform: macos
-            script: dist:mac
-            files: |
-              apps/desktop/release/*.dmg
-              apps/desktop/release/*.zip
-              apps/desktop/release/latest-mac.yml
+          # macOS fora da release por ora: o runner macOS custa ~10x o Linux
+          # nos minutos do Actions. Para reativar, restaurar a entrada
+          # {os: macos-latest, platform: macos, script: dist:mac, files: dmg/zip/latest-mac.yml}
+          # (a config de build mac em apps/desktop/package.json permanece).
 
     runs-on: ${{ matrix.os }}
 
