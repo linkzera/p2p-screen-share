@@ -133,8 +133,8 @@ app.whenReady().then(() => {
     await audioAdapter.stopCapture();
   });
 
-  mainWindow = createWindow();
   setupAutoUpdater(() => mainWindow);
+  mainWindow = createWindow();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

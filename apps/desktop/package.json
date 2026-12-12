@@ -31,6 +31,7 @@
       "package.json"
     ],
     "linux": {
+      "artifactName": "Salinha-P2P-${version}.${ext}",
       "target": [
         "AppImage"
       ],
@@ -51,7 +52,14 @@
         }
       ]
     },
+    "nsis": {
+      "artifactName": "Salinha-P2P-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Salinha-P2P-Portable-${version}.${ext}"
+    },
     "mac": {
+      "artifactName": "Salinha-P2P-${version}-${arch}.${ext}",
       "target": [
         "dmg",
         "zip"
