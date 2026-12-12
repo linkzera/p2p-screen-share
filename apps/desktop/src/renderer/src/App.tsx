@@ -11,10 +11,13 @@ import {
 import { captureMediaStream, type CaptureSelection, type QualityPreset } from './audio/mediaCapture';
 import type { PcmAudioStreamHandle } from './audio/pcmAudioStream';
 import {
-  getPeerAudioSetting,
+  loadSavedPeerAudioSettings,
   removePeerAudioSetting,
+  resolvePeerAudioSetting,
+  saveSavedPeerAudioSettings,
   setPeerVolume,
   togglePeerMute,
+  upsertSavedPeerAudioSetting,
   type PeerAudioSettingsMap,
 } from './audio/peerAudioSettings';
 import { SourcePickerModal } from './components/SourcePickerModal';
@@ -85,6 +88,9 @@ export function App() {
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [remoteConnectionStates, setRemoteConnectionStates] = useState<Record<string, string>>({});
   const [peerAudioSettings, setPeerAudioSettings] = useState<PeerAudioSettingsMap>({});
+  const [savedPeerAudioSettings, setSavedPeerAudioSettings] = useState<PeerAudioSettingsMap>(() =>
+    loadSavedPeerAudioSettings(window.localStorage),
+  );
   const [hiddenStreamIds, setHiddenStreamIds] = useState<string[]>([]);
   const [focusedStreamId, setFocusedStreamId] = useState<string | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>({ state: 'idle' });
@@ -107,6 +113,12 @@ export function App() {
   const peerManagerRef = useRef<RoomPeerManager | null>(null);
   const pickerIntentRef = useRef<PickerIntent>('create-and-stream');
   const activeQualityRef = useRef<QualityPreset>('720p30');
+  const peersRef = useRef(peers);
+  peersRef.current = peers;
+  const peerAudioSettingsRef = useRef(peerAudioSettings);
+  peerAudioSettingsRef.current = peerAudioSettings;
+  const savedPeerAudioSettingsRef = useRef(savedPeerAudioSettings);
+  savedPeerAudioSettingsRef.current = savedPeerAudioSettings;
 
   const stopLocalMedia = useCallback(async () => {
     if (audioHandleRef.current) {
@@ -533,11 +545,45 @@ export function App() {
   }, []);
 
   const handleTileVolumeChange = useCallback((peerId: string, volume: number) => {
-    setPeerAudioSettings((prev) => setPeerVolume(prev, peerId, volume));
+    const peer = peersRef.current.find((p) => p.peerId === peerId);
+    const current = resolvePeerAudioSetting(
+      peerAudioSettingsRef.current,
+      savedPeerAudioSettingsRef.current,
+      peerId,
+      peer?.displayName,
+    );
+    const nextSetting = setPeerVolume({ [peerId]: current }, peerId, volume)[peerId]!;
+    setPeerAudioSettings((prev) => ({ ...prev, [peerId]: nextSetting }));
+    if (peer?.displayName) {
+      const nextSaved = upsertSavedPeerAudioSetting(
+        savedPeerAudioSettingsRef.current,
+        peer.displayName,
+        nextSetting,
+      );
+      setSavedPeerAudioSettings(nextSaved);
+      saveSavedPeerAudioSettings(window.localStorage, nextSaved);
+    }
   }, []);
 
   const handleTileToggleMute = useCallback((peerId: string) => {
-    setPeerAudioSettings((prev) => togglePeerMute(prev, peerId));
+    const peer = peersRef.current.find((p) => p.peerId === peerId);
+    const current = resolvePeerAudioSetting(
+      peerAudioSettingsRef.current,
+      savedPeerAudioSettingsRef.current,
+      peerId,
+      peer?.displayName,
+    );
+    const nextSetting = togglePeerMute({ [peerId]: current }, peerId)[peerId]!;
+    setPeerAudioSettings((prev) => ({ ...prev, [peerId]: nextSetting }));
+    if (peer?.displayName) {
+      const nextSaved = upsertSavedPeerAudioSetting(
+        savedPeerAudioSettingsRef.current,
+        peer.displayName,
+        nextSetting,
+      );
+      setSavedPeerAudioSettings(nextSaved);
+      saveSavedPeerAudioSettings(window.localStorage, nextSaved);
+    }
   }, []);
 
   const handleTileToggleFocus = useCallback((tileId: string) => {
@@ -965,7 +1011,12 @@ export function App() {
           ) : (
             <div className={`streams-grid ${gridCountClass} ${hasFocus ? 'has-focus' : ''}`}>
               {visibleTiles.map((tile) => {
-                const audioSetting = getPeerAudioSetting(peerAudioSettings, tile.id);
+                const audioSetting = resolvePeerAudioSetting(
+                  peerAudioSettings,
+                  savedPeerAudioSettings,
+                  tile.id,
+                  tile.isLocal ? undefined : tile.label,
+                );
                 return (
                   <StreamTile
                     key={tile.id}
