@@ -546,6 +546,85 @@ describe('RoomPeerManager', () => {
     await manager.handleAnswer('peer-a', 'local-1', { type: 'answer', sdp: 'v=0\r\n' });
     expect(onError).toHaveBeenCalledWith('peer-a', expect.stringContaining('invalid answer'));
   });
+  it('reports receiver pause changes via callback', () => {
+    const onReceiverPausedChange = vi.fn();
+    const manager = new RoomPeerManager({ send: () => {} }, 'local-1', {
+      onRemoteStream: vi.fn(),
+      onRemoteStreamRemoved: vi.fn(),
+      onReceiverPausedChange,
+    });
+    manager.handleReceiverState('peer-x', 'local-1', false);
+    expect(onReceiverPausedChange).toHaveBeenCalledWith('peer-x', false);
+    manager.handleReceiverState('peer-x', 'local-1', true);
+    expect(onReceiverPausedChange).toHaveBeenLastCalledWith('peer-x', true);
+  });
+
+  it('exposes effective outbound encoding scaled by peer count', async () => {
+    const manager = new RoomPeerManager({ send: () => {} }, 'local-1', {
+      onRemoteStream: vi.fn(),
+      onRemoteStreamRemoved: vi.fn(),
+    });
+    manager.setInitialPeers(['peer-a', 'peer-b']);
+    const videoTrack = { id: 'v1', kind: 'video' as const, stop: vi.fn() };
+    manager.setLocalStream(new MockMediaStream([videoTrack]) as unknown as MediaStream, '1080p60');
+    await flushMicrotasks();
+
+    const effective = manager.getEffectiveOutboundEncoding();
+    // 2 peers: 4_000_000 * 0.8 per computeOutboundVideoEncoding
+    expect(effective.maxBitrate).toBe(3_200_000);
+  });
+
+  it('collects inbound video stats with deltas between polls', async () => {
+    const manager = new RoomPeerManager({ send: () => {} }, 'local-1', {
+      onRemoteStream: vi.fn(),
+      onRemoteStreamRemoved: vi.fn(),
+    });
+
+    await manager.handleOffer('peer-a', 'peer-a', { type: 'offer', sdp: 'v=0\r\n' });
+    const inboundPc = MockRTCPeerConnection.instances[0]!;
+    const entry = (bytes: number, frames: number, lost: number, received: number) =>
+      new Map([
+        [
+          'in-1',
+          {
+            type: 'inbound-rtp',
+            kind: 'video',
+            bytesReceived: bytes,
+            framesDecoded: frames,
+            packetsLost: lost,
+            packetsReceived: received,
+            frameWidth: 1920,
+            frameHeight: 1080,
+            jitter: 0.012,
+            framesPerSecond: 30,
+          },
+        ],
+      ]);
+    const getStats = vi
+      .fn()
+      .mockResolvedValueOnce(entry(0, 0, 0, 0))
+      .mockResolvedValueOnce(entry(750_000, 90, 10, 990));
+    (inboundPc as unknown as { getStats: unknown }).getStats = getStats;
+
+    const nowSpy = vi.spyOn(Date, 'now');
+    nowSpy.mockReturnValueOnce(1000).mockReturnValueOnce(4000);
+    try {
+      const first = await manager.collectInboundVideoStats();
+      expect(first['peer-a']).toMatchObject({ kbps: 0, fps: 30, width: 1920, height: 1080 });
+      const second = await manager.collectInboundVideoStats();
+      // 750_000 bytes in 3s = 2_000_000 bit/s; 90 frames/3s = 30fps; 10/1000 lost = 1%
+      expect(second['peer-a']).toEqual({
+        kbps: 2000,
+        fps: 30,
+        width: 1920,
+        height: 1080,
+        lossPct: 1,
+        jitterMs: 12,
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });
 
 describe('parseIceServers', () => {

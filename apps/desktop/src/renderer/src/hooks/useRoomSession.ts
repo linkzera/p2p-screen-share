@@ -13,6 +13,7 @@ import {
 } from '../audio/mediaCapture';
 import type { PcmAudioStreamHandle } from '../audio/pcmAudioStream';
 import {
+  clampVolume,
   loadSavedPeerAudioSettings,
   removePeerAudioSetting,
   resolvePeerAudioSetting,
@@ -24,7 +25,7 @@ import {
 } from '../audio/peerAudioSettings';
 import { logRenderer } from '../log';
 import { saveDisplayName } from '../storage/history';
-import { RoomPeerManager } from '../webrtc/peerManager';
+import { RoomPeerManager, type InboundVideoStats } from '../webrtc/peerManager';
 import { SignalingClient } from '../webrtc/signalingClient';
 import { assertValidSignalingUrl } from '../webrtc/signalingUrl';
 import { hideStream, showStream, syncRemoteStreamTracks } from '../webrtc/streamVisibility';
@@ -41,6 +42,14 @@ export interface ConnectRoomParams {
   password?: string;
   initialStream: MediaStream | null;
   onConnected: (client: SignalingClient) => void;
+  /** Open the source picker once the server accepts the join (see App). */
+  autoStream?: boolean;
+  onJoined?: () => void;
+}
+
+export interface ReconnectInfo {
+  attempt: number;
+  delayMs: number;
 }
 
 export interface UseRoomSessionOptions {
@@ -69,6 +78,12 @@ export function useRoomSession(options: UseRoomSessionOptions) {
   );
   const [hiddenStreamIds, setHiddenStreamIds] = useState<string[]>([]);
   const [focusedStreamId, setFocusedStreamId] = useState<string | null>(null);
+  const [outboundConnectionStates, setOutboundConnectionStates] = useState<Record<string, string>>(
+    {},
+  );
+  const [remotePausedBy, setRemotePausedBy] = useState<Record<string, boolean>>({});
+  const [inboundStats, setInboundStats] = useState<Record<string, InboundVideoStats>>({});
+  const [reconnectInfo, setReconnectInfo] = useState<ReconnectInfo | null>(null);
 
   const inRoomRef = useRef(inRoom);
   inRoomRef.current = inRoom;
@@ -94,11 +109,17 @@ export function useRoomSession(options: UseRoomSessionOptions) {
   const signalingRef = useRef<SignalingClient | null>(null);
   const peerManagerRef = useRef<RoomPeerManager | null>(null);
   const activeQualityRef = useRef<QualityPreset>('720p30');
+  const [activeQuality, setActiveQualityState] = useState<QualityPreset>('720p30');
   const passwordRef = useRef<string | undefined>(undefined);
   const connectingRef = useRef(false);
 
   const setActiveQuality = useCallback((quality: QualityPreset) => {
     activeQualityRef.current = quality;
+    setActiveQualityState(quality);
+  }, []);
+
+  const getEffectiveOutboundEncoding = useCallback(() => {
+    return peerManagerRef.current?.getEffectiveOutboundEncoding();
   }, []);
 
   const stopLocalMedia = useCallback(async () => {
@@ -143,6 +164,10 @@ export function useRoomSession(options: UseRoomSessionOptions) {
     setRemoteStreams({});
     setRemoteConnectionStates({});
     setPeerAudioSettings({});
+    setOutboundConnectionStates({});
+    setRemotePausedBy({});
+    setInboundStats({});
+    setReconnectInfo(null);
     hiddenStreamIdsRef.current = [];
     setHiddenStreamIds([]);
     setFocusedStreamId(null);
@@ -160,6 +185,40 @@ export function useRoomSession(options: UseRoomSessionOptions) {
   useEffect(() => {
     syncRemoteStreamTracks(remoteStreams, hiddenStreamIds);
   }, [remoteStreams, hiddenStreamIds]);
+
+  // Inbound video stats polling (local getStats snapshots, no network cost).
+  useEffect(() => {
+    if (!inRoom) return;
+    const timer = setInterval(() => {
+      const manager = peerManagerRef.current;
+      if (!manager) return;
+      void manager
+        .collectInboundVideoStats()
+        .then((stats) => {
+          setInboundStats((prev) => {
+            let changed = false;
+            for (const [peerId, next] of Object.entries(stats)) {
+              const cur = prev[peerId];
+              if (
+                !cur ||
+                cur.kbps !== next.kbps ||
+                cur.fps !== next.fps ||
+                cur.width !== next.width ||
+                cur.height !== next.height ||
+                cur.lossPct !== next.lossPct ||
+                cur.jitterMs !== next.jitterMs
+              ) {
+                changed = true;
+                break;
+              }
+            }
+            return changed ? { ...prev, ...stats } : prev;
+          });
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [inRoom]);
 
   const sendReceiverStates = useCallback(
     (hiddenIds: readonly string[], peerList: readonly PeerInfo[] = peersRef.current) => {
@@ -183,6 +242,7 @@ export function useRoomSession(options: UseRoomSessionOptions) {
 
   const handleStopLocalStream = useCallback(async () => {
     peerManagerRef.current?.clearLocalStream();
+    setOutboundConnectionStates({});
     await stopLocalMedia();
     setIsLocalStreaming(false);
     setHiddenStreamIds((prev) => showStream(prev, 'local'));
@@ -221,7 +281,9 @@ export function useRoomSession(options: UseRoomSessionOptions) {
     (client: SignalingClient, peerId: string): RoomPeerManager => {
       return new RoomPeerManager(client, peerId, {
         onRemoteStream: (remotePeerId, stream) => {
-          setRemoteStreams((prev) => ({ ...prev, [remotePeerId]: stream }));
+          setRemoteStreams((prev) =>
+            prev[remotePeerId] === stream ? prev : { ...prev, [remotePeerId]: stream },
+          );
         },
         onRemoteStreamRemoved: (remotePeerId) => {
           setRemoteStreams((prev) => {
@@ -238,7 +300,25 @@ export function useRoomSession(options: UseRoomSessionOptions) {
         },
         onInboundStateChange: (remotePeerId, state) => {
           logRenderer('info', 'webrtc', `conexão ${remotePeerId}: ${state}`);
-          setRemoteConnectionStates((prev) => ({ ...prev, [remotePeerId]: state }));
+          setRemoteConnectionStates((prev) =>
+            prev[remotePeerId] === state ? prev : { ...prev, [remotePeerId]: state },
+          );
+        },
+        onOutboundStateChange: (peerId, state) => {
+          if (state === 'closed') return;
+          setOutboundConnectionStates((prev) =>
+            prev[peerId] === state ? prev : { ...prev, [peerId]: state },
+          );
+        },
+        onReceiverPausedChange: (peerId, receiving) => {
+          setRemotePausedBy((prev) => {
+            if (receiving) {
+              if (!(peerId in prev)) return prev;
+              const { [peerId]: _, ...rest } = prev;
+              return rest;
+            }
+            return prev[peerId] ? prev : { ...prev, [peerId]: true };
+          });
         },
         onError: (peerId, message) => {
           logRenderer('error', 'webrtc', message);
@@ -310,6 +390,8 @@ export function useRoomSession(options: UseRoomSessionOptions) {
           }
         };
 
+        let autoStreamFired = false;
+
         client.onMessage((msg) => {
           switch (msg.type) {
             case 'room-created': {
@@ -348,6 +430,10 @@ export function useRoomSession(options: UseRoomSessionOptions) {
               setPeers(msg.peers);
               setRemoteStreams({});
               setRemoteConnectionStates({});
+              setOutboundConnectionStates({});
+              setRemotePausedBy({});
+              setInboundStats({});
+              setReconnectInfo(null);
               const peerIdSet = new Set(msg.peers.map((p) => p.peerId));
               const nextHidden = hiddenStreamIdsRef.current.filter(
                 (id) => id === 'local' || peerIdSet.has(id),
@@ -360,6 +446,10 @@ export function useRoomSession(options: UseRoomSessionOptions) {
               setError(null);
               setConnectionState('Na sala (P2P)');
               sendReceiverStates(nextHidden, msg.peers);
+              if (params.autoStream && !autoStreamFired) {
+                autoStreamFired = true;
+                params.onJoined?.();
+              }
 
               const activeLocalStream = localStreamRef.current;
               const hasLiveLocalStream =
@@ -386,6 +476,21 @@ export function useRoomSession(options: UseRoomSessionOptions) {
             case 'peer-left': {
               setPeers((prev) => prev.filter((p) => p.peerId !== msg.peerId));
               setPeerAudioSettings((prev) => removePeerAudioSetting(prev, msg.peerId));
+              setOutboundConnectionStates((prev) => {
+                if (!(msg.peerId in prev)) return prev;
+                const { [msg.peerId]: _, ...rest } = prev;
+                return rest;
+              });
+              setRemotePausedBy((prev) => {
+                if (!(msg.peerId in prev)) return prev;
+                const { [msg.peerId]: _, ...rest } = prev;
+                return rest;
+              });
+              setInboundStats((prev) => {
+                if (!(msg.peerId in prev)) return prev;
+                const { [msg.peerId]: _, ...rest } = prev;
+                return rest;
+              });
               setHiddenStreamIds((prev) => {
                 const next = showStream(prev, msg.peerId);
                 hiddenStreamIdsRef.current = next;
@@ -395,11 +500,17 @@ export function useRoomSession(options: UseRoomSessionOptions) {
               break;
             }
             case 'peer-stream-state': {
-              setPeers((prev) =>
-                prev.map((p) =>
-                  p.peerId === msg.peerId ? { ...p, isStreaming: msg.isStreaming } : p,
-                ),
-              );
+              setPeers((prev) => {
+                let changed = false;
+                const next = prev.map((p) => {
+                  if (p.peerId === msg.peerId && p.isStreaming !== msg.isStreaming) {
+                    changed = true;
+                    return { ...p, isStreaming: msg.isStreaming };
+                  }
+                  return p;
+                });
+                return changed ? next : prev;
+              });
               if (!msg.isStreaming) {
                 peerManagerRef.current?.handlePeerStreamStopped(msg.peerId);
               }
@@ -445,8 +556,9 @@ export function useRoomSession(options: UseRoomSessionOptions) {
           setConnectionState('Sinalização desconectada');
         });
 
-        client.onReconnecting((attempt) => {
+        client.onReconnecting((attempt, delayMs) => {
           isReconnectingRef.current = true;
+          setReconnectInfo({ attempt, delayMs });
           setIsSignalingConnected(false);
           setConnectionState(
             attempt > 1
@@ -472,6 +584,7 @@ export function useRoomSession(options: UseRoomSessionOptions) {
             }
             return;
           }
+          setReconnectInfo(null);
           setIsSignalingConnected(true);
         });
 
@@ -527,6 +640,9 @@ export function useRoomSession(options: UseRoomSessionOptions) {
       peerId,
       peer?.displayName,
     );
+    const clamped = clampVolume(volume);
+    const nextMuted = clamped > 0 ? false : current.muted;
+    if (current.volume === clamped && current.muted === nextMuted) return;
     const nextSetting = setPeerVolume({ [peerId]: current }, peerId, volume)[peerId]!;
     setPeerAudioSettings((prev) => ({ ...prev, [peerId]: nextSetting }));
     if (peer?.displayName) {
@@ -582,6 +698,12 @@ export function useRoomSession(options: UseRoomSessionOptions) {
     remoteConnectionStates,
     peerAudioSettings,
     savedPeerAudioSettings,
+    outboundConnectionStates,
+    remotePausedBy,
+    inboundStats,
+    reconnectInfo,
+    activeQuality,
+    getEffectiveOutboundEncoding,
     hiddenStreamIds,
     focusedStreamId,
     setFocusedStreamId,

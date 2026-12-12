@@ -36,6 +36,28 @@ describe('capture preferences', () => {
     expect(loadCapturePreferences(null)).toEqual(DEFAULT_CAPTURE_PREFERENCES);
   });
 
+  it('round-trips the last capture selection and rejects malformed stored data', () => {
+    const storage = fakeStorage();
+    const last = {
+      sourceId: 'screen:0:0',
+      kind: 'screen' as const,
+      name: 'Tela principal',
+      audioMode: 'app' as const,
+      quality: '1080p30' as const,
+      appIndex: 42,
+      appName: 'Firefox',
+      binary: 'firefox',
+      pid: '1234',
+    };
+    saveCapturePreferences(storage, { quality: '720p30', audioMode: 'system', lastCapture: last });
+    expect(loadCapturePreferences(storage).lastCapture).toEqual(last);
+
+    const corrupt = fakeStorage({ 'salinha.prefs.lastCapture': '{"sourceId":123}' });
+    expect(loadCapturePreferences(corrupt).lastCapture).toBeUndefined();
+    const notJson = fakeStorage({ 'salinha.prefs.lastCapture': '{oops' });
+    expect(loadCapturePreferences(notJson).lastCapture).toBeUndefined();
+  });
+
   it('refuses to persist invalid values', () => {
     const storage = fakeStorage();
     saveCapturePreferences(storage, {

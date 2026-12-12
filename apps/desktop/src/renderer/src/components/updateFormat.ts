@@ -27,10 +27,21 @@ export function formatTransferProgress(
   const transferred = status.transferredBytes ?? 0;
   if (!Number.isFinite(total) || total <= 0) return '';
 
-  const sizePart = `${formatBytes(Math.max(0, transferred))} / ${formatBytes(total)}`;
+  const clampedTransferred = Math.min(Math.max(0, transferred), total);
+  const sizePart = `${formatBytes(clampedTransferred)} / ${formatBytes(total)}`;
   const speed = status.bytesPerSecond ?? 0;
   if (Number.isFinite(speed) && speed > 0) {
-    return `${sizePart} · ${formatBytes(speed)}/s`;
+    const speedPart = ` · ${formatBytes(speed)}/s`;
+    const remaining = total - clampedTransferred;
+    if (remaining > 0 && Number.isFinite(remaining)) {
+      const etaSeconds = Math.ceil(remaining / speed);
+      const etaPart =
+        etaSeconds > 60
+          ? ` · faltam ~${Math.ceil(etaSeconds / 60)} min`
+          : ` · faltam ~${etaSeconds}s`;
+      return `${sizePart}${speedPart}${etaPart}`;
+    }
+    return `${sizePart}${speedPart}`;
   }
   return sizePart;
 }
@@ -42,6 +53,8 @@ export function shouldShowUpdateBanner(status: UpdateStatus): boolean {
     case 'downloaded':
       return true;
     case 'checking':
+      // The topbar button already shows "Verificando..." — no duplicate banner.
+      return false;
     case 'not-available':
       return Boolean(status.manual);
     case 'error':

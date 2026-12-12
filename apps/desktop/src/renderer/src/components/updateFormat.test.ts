@@ -32,7 +32,7 @@ describe('updateFormat', () => {
         totalBytes: 43.8 * 1024 * 1024,
         bytesPerSecond: 2.1 * 1024 * 1024,
       }),
-    ).toBe('18.4 MB / 43.8 MB · 2.1 MB/s');
+    ).toBe('18.4 MB / 43.8 MB · 2.1 MB/s · faltam ~13s');
 
     expect(
       formatTransferProgress({
@@ -49,12 +49,32 @@ describe('updateFormat', () => {
         percent: 10,
       }),
     ).toBe('');
+
+    // ETA in minutes for slow downloads; transferred clamped to total.
+    expect(
+      formatTransferProgress({
+        state: 'downloading',
+        percent: 50,
+        transferredBytes: 50,
+        totalBytes: 100,
+        bytesPerSecond: 0.4,
+      }),
+    ).toBe('50 B / 100 B · 0 B/s · faltam ~3 min');
+    expect(
+      formatTransferProgress({
+        state: 'downloading',
+        percent: 100,
+        transferredBytes: 9999,
+        totalBytes: 4096,
+        bytesPerSecond: 1024,
+      }),
+    ).toBe('4 KB / 4 KB · 1 KB/s');
   });
 
   it('determines banner visibility for automatic and manual states', () => {
     expect(shouldShowUpdateBanner({ state: 'idle' })).toBe(false);
     expect(shouldShowUpdateBanner({ state: 'checking' })).toBe(false);
-    expect(shouldShowUpdateBanner({ state: 'checking', manual: true })).toBe(true);
+    expect(shouldShowUpdateBanner({ state: 'checking', manual: true })).toBe(false);
     expect(shouldShowUpdateBanner({ state: 'not-available' })).toBe(false);
     expect(shouldShowUpdateBanner({ state: 'not-available', manual: true })).toBe(true);
     expect(shouldShowUpdateBanner({ state: 'available', version: '0.2.0' })).toBe(true);

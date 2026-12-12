@@ -221,10 +221,21 @@ export function preferStereoOpus(sdp: string): string {
   return updated.join(lineEnding);
 }
 
+export interface InboundVideoStats {
+  kbps: number;
+  fps: number;
+  width: number;
+  height: number;
+  lossPct: number;
+  jitterMs: number;
+}
+
 export interface RoomPeerManagerCallbacks {
   onRemoteStream: (peerId: string, stream: MediaStream) => void;
   onRemoteStreamRemoved: (peerId: string) => void;
   onInboundStateChange?: (peerId: string, state: RTCPeerConnectionState) => void;
+  onOutboundStateChange?: (peerId: string, state: RTCPeerConnectionState) => void;
+  onReceiverPausedChange?: (peerId: string, receiving: boolean) => void;
   /** Non-fatal WebRTC failures worth surfacing/logging (peerId null = local). */
   onError?: (peerId: string | null, message: string) => void;
   /** A local track ended on its own (e.g. shared window closed). */
@@ -252,6 +263,10 @@ export class RoomPeerManager {
   private outboundRestartAttempts = new Map<string, number>();
   private pausedOutboundPeers = new Set<string>();
   private watchedLocalTracks = new Set<MediaStreamTrack>();
+  private inboundStatsCache = new Map<
+    string,
+    { bytes: number; frames: number; lost: number; packetTotal: number; at: number }
+  >();
 
   constructor(
     private signaling: Pick<SignalingClient, 'send'>,
@@ -370,6 +385,7 @@ export class RoomPeerManager {
       };
 
       pc.onconnectionstatechange = () => {
+        this.callbacks.onOutboundStateChange?.(targetPeerId, pc.connectionState);
         if (pc.connectionState === 'connected') {
           this.outboundRestartAttempts.delete(targetPeerId);
           return;
@@ -524,6 +540,65 @@ export class RoomPeerManager {
       this.pausedOutboundPeers.add(fromPeerId);
     }
     this.applyPausedOutboundState(fromPeerId);
+    this.callbacks.onReceiverPausedChange?.(fromPeerId, receiving);
+  }
+
+  /** Encoding currently applied to outbound video (scaled by peer count). */
+  getEffectiveOutboundEncoding(): OutboundVideoEncoding {
+    return computeOutboundVideoEncoding(this.localQuality, this.outboundPeers.size);
+  }
+
+  /** Snapshot of inbound video stats per streaming peer; {} when unavailable. */
+  async collectInboundVideoStats(): Promise<Record<string, InboundVideoStats>> {
+    const out: Record<string, InboundVideoStats> = {};
+    const now = Date.now();
+    for (const [peerId, entry] of this.inboundPeers) {
+      try {
+        if (typeof entry.pc.getStats !== 'function') continue;
+        const report = await entry.pc.getStats();
+        let inbound: Record<string, unknown> | undefined;
+        report.forEach((stat) => {
+          const record = stat as unknown as Record<string, unknown>;
+          if (
+            record.type === 'inbound-rtp' &&
+            (record.kind === 'video' || record.mediaType === 'video')
+          ) {
+            inbound = record;
+          }
+        });
+        if (!inbound) continue;
+        const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+        const bytes = num(inbound.bytesReceived);
+        const frames = num(inbound.framesDecoded) || num(inbound.framesReceived);
+        const lost = num(inbound.packetsLost);
+        const packetTotal = num(inbound.packetsReceived) + lost;
+        const prev = this.inboundStatsCache.get(peerId);
+        let kbps = 0;
+        let fps = Math.round(num(inbound.framesPerSecond));
+        let lossPct = 0;
+        if (prev && now > prev.at) {
+          const dtSec = (now - prev.at) / 1000;
+          kbps = Math.max(0, Math.round(((bytes - prev.bytes) * 8) / dtSec / 1000));
+          fps = Math.max(0, Math.round((frames - prev.frames) / dtSec));
+          const lostDelta = lost - prev.lost;
+          const totalDelta = packetTotal - prev.packetTotal;
+          lossPct =
+            totalDelta > 0 ? Math.round((Math.max(0, lostDelta) / totalDelta) * 1000) / 10 : 0;
+        }
+        this.inboundStatsCache.set(peerId, { bytes, frames, lost, packetTotal, at: now });
+        out[peerId] = {
+          kbps,
+          fps,
+          width: num(inbound.frameWidth),
+          height: num(inbound.frameHeight),
+          lossPct,
+          jitterMs: Math.round(num(inbound.jitter) * 1000),
+        };
+      } catch {
+        // Stats are best-effort telemetry; one bad PC must not break the poll.
+      }
+    }
+    return out;
   }
 
   private async syncTracksAndRenegotiate(
@@ -815,6 +890,7 @@ export class RoomPeerManager {
 
   handlePeerLeft(peerId: string): void {
     this.remotePeerIds.delete(peerId);
+    this.inboundStatsCache.delete(peerId);
     this.pausedOutboundPeers.delete(peerId);
     this.outboundRestartAttempts.delete(peerId);
     this.closeOutbound(peerId);
@@ -835,6 +911,7 @@ export class RoomPeerManager {
     this.detachLocalStream();
     this.remotePeerIds.clear();
     this.outboundRestartAttempts.clear();
+    this.inboundStatsCache.clear();
     this.pausedOutboundPeers.clear();
     for (const entry of this.outboundPeers.values()) {
       entry.pc.close();
