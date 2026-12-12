@@ -12,8 +12,14 @@ describe('protocol', () => {
   it('normalizes and validates room codes', () => {
     expect(normalizeRoomCode(' ab12cd ')).toBe('AB12CD');
     expect(isValidRoomCode('AB12CD')).toBe(true);
-    expect(isValidRoomCode('AB12C')).toBe(false);
-    expect(isValidRoomCode('AB12-D')).toBe(false);
+    expect(isValidRoomCode('SALINHA')).toBe(true);
+    expect(isValidRoomCode('SALA-DOS-AMIGOS')).toBe(true);
+    expect(isValidRoomCode('BOND_26')).toBe(true);
+    expect(isValidRoomCode('AB')).toBe(false);
+    expect(isValidRoomCode('A'.repeat(21))).toBe(false);
+    expect(isValidRoomCode('AB 12')).toBe(false);
+    expect(isValidRoomCode('-SALINHA')).toBe(false);
+    expect(isValidRoomCode('AB12!D')).toBe(false);
   });
 
   it('sanitizes display names and truncates to MAX_DISPLAY_NAME_LENGTH', () => {
@@ -95,7 +101,7 @@ describe('protocol', () => {
   it('rejects malformed or invalid client messages', () => {
     expect(parseClientMessage('{invalid')).toBeNull();
     expect(parseClientMessage(JSON.stringify({ type: 'unknown' }))).toBeNull();
-    expect(parseClientMessage(JSON.stringify({ type: 'join-room', roomCode: 'BAD' }))).toBeNull();
+    expect(parseClientMessage(JSON.stringify({ type: 'join-room', roomCode: 'AB' }))).toBeNull();
     expect(
       parseClientMessage(JSON.stringify({ type: 'create-room', displayName: 123 })),
     ).toBeNull();

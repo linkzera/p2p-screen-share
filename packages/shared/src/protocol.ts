@@ -1,5 +1,7 @@
 export const MAX_PARTICIPANTS = 7;
 export const ROOM_CODE_LENGTH = 6;
+export const MIN_ROOM_CODE_LENGTH = 3;
+export const MAX_ROOM_CODE_LENGTH = 20;
 export const MAX_DISPLAY_NAME_LENGTH = 32;
 
 export interface PeerInfo {
@@ -116,7 +118,7 @@ export function normalizeRoomCode(code: string): string {
 }
 
 export function isValidRoomCode(code: string): boolean {
-  return /^[A-Z0-9]{6}$/.test(code);
+  return /^[A-Z0-9][A-Z0-9_-]{2,19}$/.test(code);
 }
 
 /**

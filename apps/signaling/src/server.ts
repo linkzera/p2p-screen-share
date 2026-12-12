@@ -178,28 +178,35 @@ export async function createSignalingServer(
         }
 
         case 'join-room': {
-          const room = rooms.get(msg.roomCode);
-          if (!room) {
-            send(ws, { type: 'error', code: 'ROOM_NOT_FOUND', message: 'Sala não encontrada.' });
-            return;
-          }
-          if (peer.roomCode === room.code) {
-            send(ws, {
-              type: 'error',
-              code: 'ALREADY_IN_ROOM',
-              message: 'Você já está nesta sala.',
-            });
-            return;
-          }
-          if (room.participants.size >= MAX_PARTICIPANTS) {
-            send(ws, {
-              type: 'error',
-              code: 'ROOM_FULL',
-              message: `Sala cheia (máximo ${MAX_PARTICIPANTS} participantes).`,
-            });
-            return;
+          let room = rooms.get(msg.roomCode);
+          if (room) {
+            if (peer.roomCode === room.code) {
+              send(ws, {
+                type: 'error',
+                code: 'ALREADY_IN_ROOM',
+                message: 'Você já está nesta sala.',
+              });
+              return;
+            }
+            if (room.participants.size >= MAX_PARTICIPANTS) {
+              send(ws, {
+                type: 'error',
+                code: 'ROOM_FULL',
+                message: `Sala cheia (máximo ${MAX_PARTICIPANTS} participantes).`,
+              });
+              return;
+            }
           }
           leaveCurrentRoom(peer);
+
+          if (!room) {
+            room = {
+              code: msg.roomCode,
+              participants: new Set(),
+              nextParticipantNumber: 1,
+            };
+            rooms.set(room.code, room);
+          }
 
           const existingPeers: PeerInfo[] = [];
           for (const participantId of room.participants) {

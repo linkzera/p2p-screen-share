@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   MAX_DISPLAY_NAME_LENGTH,
+  MAX_ROOM_CODE_LENGTH,
+  MIN_ROOM_CODE_LENGTH,
   isValidRoomCode,
   normalizeRoomCode,
   sanitizeDisplayName,
@@ -67,7 +69,10 @@ export function App() {
     const saved = loadHistory(window.localStorage, SIGNALING_URLS_KEY);
     return saved[0] || import.meta.env.VITE_SIGNALING_URL || 'ws://localhost:8787';
   });
-  const [roomCodeInput, setRoomCodeInput] = useState('');
+  const [roomCodeInput, setRoomCodeInput] = useState(() => {
+    const saved = loadHistory(window.localStorage, ROOM_CODES_KEY);
+    return saved[0] || '';
+  });
   const [activeRoomCode, setActiveRoomCode] = useState('');
   const [connectionState, setConnectionState] = useState<string>('Desconectado');
   const [isSignalingConnected, setIsSignalingConnected] = useState(false);
@@ -463,7 +468,9 @@ export function App() {
     setError(null);
     const code = normalizeRoomCode(roomCodeInput);
     if (!isValidRoomCode(code)) {
-      setError('Código de sala inválido. Use 6 letras/números (ex.: A1B2C3).');
+      setError(
+        `Código de sala inválido. Use de ${MIN_ROOM_CODE_LENGTH} a ${MAX_ROOM_CODE_LENGTH} letras, números ou hífen (ex.: SALINHA).`,
+      );
       return;
     }
 
@@ -739,13 +746,18 @@ export function App() {
 
               <div className="action-box">
                 <h2>Entrar na Sala</h2>
-                <p>Digite o código de 6 caracteres. Você também poderá transmitir lá dentro.</p>
+                <p>Use um código fixo (ex.: SALINHA) — se a sala ainda não existir, ela é criada automaticamente.</p>
                 <input
                   className="input"
                   value={roomCodeInput}
                   onChange={(e) => setRoomCodeInput(e.target.value.toUpperCase())}
-                  placeholder="Ex: K7M9P2"
-                  maxLength={6}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      void handleJoinRoom();
+                    }
+                  }}
+                  placeholder="Ex: SALINHA"
+                  maxLength={MAX_ROOM_CODE_LENGTH}
                 />
                 {roomHistory.length > 0 && (
                   <div className="history-row">

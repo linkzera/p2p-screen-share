@@ -312,7 +312,7 @@ describe('signaling server', () => {
     newJoiner.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
     expect((await newJoinedPromise).type).toBe('room-joined');
 
-    // Close all remaining participants -> room is deleted
+    // Close all remaining participants -> room is deleted, and rejoining recreates it cleanly
     for (const j of joiners) {
       j.close();
     }
@@ -323,12 +323,67 @@ describe('signaling server', () => {
 
     const probe = await connectClient(srv.port);
     sockets.push(probe);
-    const notFoundPromise = nextMessage(probe);
+    const recreatedPromise = nextMessage(probe);
     probe.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
-    expect(await notFoundPromise).toEqual({
-      type: 'error',
-      code: 'ROOM_NOT_FOUND',
-      message: expect.any(String),
+    expect(await recreatedPromise).toEqual({
+      type: 'room-joined',
+      roomCode: created.roomCode,
+      peerId: expect.any(String),
+      displayName: 'Participante 1',
+      peers: [],
+    });
+  });
+
+  it('auto-creates a room on join-room with a custom permanent code and lets friends join the same room', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1');
+    handles.push(srv);
+
+    const p1 = await connectClient(srv.port);
+    sockets.push(p1);
+    const p1JoinedPromise = nextMessage(p1);
+    p1.send(JSON.stringify({ type: 'join-room', roomCode: 'salinha-amigos', displayName: 'Link' }));
+    const p1Joined = await p1JoinedPromise;
+    expect(p1Joined).toEqual({
+      type: 'room-joined',
+      roomCode: 'SALINHA-AMIGOS',
+      peerId: expect.any(String),
+      displayName: 'Link',
+      peers: [],
+    });
+    if (p1Joined.type !== 'room-joined') return;
+
+    const p2 = await connectClient(srv.port);
+    sockets.push(p2);
+    const p1SawP2Promise = nextMessage(p1);
+    const p2JoinedPromise = nextMessage(p2);
+    p2.send(JSON.stringify({ type: 'join-room', roomCode: 'SALINHA-AMIGOS', displayName: 'Amigo' }));
+    const [p2Joined, p1SawP2] = await Promise.all([p2JoinedPromise, p1SawP2Promise]);
+    expect(p2Joined).toEqual({
+      type: 'room-joined',
+      roomCode: 'SALINHA-AMIGOS',
+      peerId: expect.any(String),
+      displayName: 'Amigo',
+      peers: [{ peerId: p1Joined.peerId, displayName: 'Link', isStreaming: false }],
+    });
+    expect(p1SawP2).toEqual({
+      type: 'peer-joined',
+      peer: { peerId: (p2Joined as { peerId: string }).peerId, displayName: 'Amigo', isStreaming: false },
+    });
+
+    p1.close();
+    p2.close();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const p3 = await connectClient(srv.port);
+    sockets.push(p3);
+    const p3RejoinedPromise = nextMessage(p3);
+    p3.send(JSON.stringify({ type: 'join-room', roomCode: 'salinha-amigos' }));
+    expect(await p3RejoinedPromise).toEqual({
+      type: 'room-joined',
+      roomCode: 'SALINHA-AMIGOS',
+      peerId: expect.any(String),
+      displayName: 'Participante 1',
+      peers: [],
     });
   });
 
