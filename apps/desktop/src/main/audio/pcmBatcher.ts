@@ -1,5 +1,5 @@
-export const DEFAULT_PCM_TARGET_BYTES = 15360; // 40 ms @ 48 kHz stereo float32 (1920 frames * 8 bytes)
-export const DEFAULT_PCM_FLUSH_MS = 40;
+export const DEFAULT_PCM_TARGET_BYTES = 30720; // 80 ms @ 48 kHz stereo float32 (3840 frames * 8 bytes)
+export const DEFAULT_PCM_FLUSH_MS = 80;
 export const DEFAULT_SILENCE_THRESHOLD = 1e-6;
 export const DEFAULT_MAX_SILENT_BATCHES = 5;
 
@@ -33,8 +33,11 @@ export class PcmChunkBatcher {
   private readonly maxSilentBatches: number;
   private readonly onBatch: (batch: Buffer) => void;
 
-  private pendingChunks: Buffer[] = [];
-  private pendingBytes = 0;
+  // Two alternating pools: emitted batches are zero-copy subarrays, and the
+  // other pool absorbs new audio while the previous batch is being sent.
+  private readonly pools: Buffer[];
+  private activePoolIndex = 0;
+  private writeOffset = 0;
   private flushTimer: NodeJS.Timeout | null = null;
   private consecutiveSilentBatches = 0;
   private disposed = false;
@@ -43,58 +46,61 @@ export class PcmChunkBatcher {
     this.targetBytes = options.targetBytes ?? DEFAULT_PCM_TARGET_BYTES;
     this.flushMs = options.flushMs ?? DEFAULT_PCM_FLUSH_MS;
     this.silenceThreshold = options.silenceThreshold ?? DEFAULT_SILENCE_THRESHOLD;
-    this.maxSilentBatches = options.maxSilentBatches ?? DEFAULT_MAX_SILENT_BATCHES;
+    const maxSilent = options.maxSilentBatches ?? DEFAULT_MAX_SILENT_BATCHES;
+    this.maxSilentBatches = maxSilent;
     this.onBatch = options.onBatch;
+    this.pools = [Buffer.allocUnsafe(this.targetBytes), Buffer.allocUnsafe(this.targetBytes)];
   }
 
   push(chunk: Buffer): void {
     if (this.disposed || chunk.length === 0) return;
 
-    this.pendingChunks.push(chunk);
-    this.pendingBytes += chunk.length;
-
-    while (this.pendingBytes >= this.targetBytes) {
-      this.flushAligned(this.targetBytes);
+    let srcOffset = 0;
+    while (srcOffset < chunk.length) {
+      const pool = this.pools[this.activePoolIndex]!;
+      const space = pool.length - this.writeOffset;
+      const toCopy = Math.min(space, chunk.length - srcOffset);
+      chunk.copy(pool, this.writeOffset, srcOffset, srcOffset + toCopy);
+      this.writeOffset += toCopy;
+      srcOffset += toCopy;
+      if (this.writeOffset >= this.targetBytes) {
+        this.flushAligned(this.targetBytes);
+      }
     }
 
-    if (this.pendingBytes >= 8 && !this.flushTimer) {
+    if (this.writeOffset >= 8 && !this.flushTimer) {
       this.flushTimer = setTimeout(() => {
         this.flushTimer = null;
         this.flushAllAligned();
       }, this.flushMs);
-    } else if (this.pendingBytes < 8 && this.flushTimer) {
+    } else if (this.writeOffset < 8 && this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
   }
 
   private flushAllAligned(): void {
-    const alignedBytes = this.pendingBytes - (this.pendingBytes % 8);
+    const alignedBytes = this.writeOffset - (this.writeOffset % 8);
     if (alignedBytes <= 0) return;
     this.flushAligned(alignedBytes);
   }
 
   private flushAligned(bytesToEmit: number): void {
     const usableBytes = bytesToEmit - (bytesToEmit % 8);
-    if (usableBytes <= 0 || this.pendingBytes < usableBytes) return;
+    if (usableBytes <= 0 || this.writeOffset < usableBytes) return;
 
-    const merged =
-      this.pendingChunks.length === 1
-        ? this.pendingChunks[0]!
-        : Buffer.concat(this.pendingChunks, this.pendingBytes);
-
-    const batch = Buffer.from(merged.subarray(0, usableBytes));
-    const remainderLen = merged.length - usableBytes;
-
+    const pool = this.pools[this.activePoolIndex]!;
+    const batch = pool.subarray(0, usableBytes);
+    const remainderLen = this.writeOffset - usableBytes;
+    const nextIndex = 1 - this.activePoolIndex;
+    const nextPool = this.pools[nextIndex]!;
     if (remainderLen > 0) {
-      this.pendingChunks = [Buffer.from(merged.subarray(usableBytes))];
-      this.pendingBytes = remainderLen;
-    } else {
-      this.pendingChunks = [];
-      this.pendingBytes = 0;
+      pool.copy(nextPool, 0, usableBytes, usableBytes + remainderLen);
     }
+    this.activePoolIndex = nextIndex;
+    this.writeOffset = remainderLen;
 
-    if (this.pendingBytes < 8 && this.flushTimer) {
+    if (this.writeOffset < 8 && this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
@@ -116,8 +122,8 @@ export class PcmChunkBatcher {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    this.pendingChunks = [];
-    this.pendingBytes = 0;
+    this.activePoolIndex = 0;
+    this.writeOffset = 0;
     this.consecutiveSilentBatches = 0;
   }
 

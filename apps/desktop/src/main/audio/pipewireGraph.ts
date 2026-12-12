@@ -105,7 +105,7 @@ export function parsePipeWireGraph(jsonText: string): PipeWireGraph {
           nodeId,
           direction,
           name: asNonEmptyString(props['port.name']),
-          channel: asNonEmptyString(props['audio.channel']),
+          channel: asNonEmptyString(props['audio.channel'])?.toUpperCase() ?? null,
         });
       }
     } else if (type === 'PipeWire:Interface:Link') {
@@ -138,12 +138,12 @@ function findStereoPorts(ports: PipeWirePort[]): {
   right: PipeWirePort | undefined;
 } {
   const left =
-    ports.find((p) => p.channel?.toUpperCase() === 'FL') ??
+    ports.find((p) => p.channel === 'FL') ??
     ports.find((p) => p.name?.toUpperCase().endsWith('_FL')) ??
     ports[0];
 
   const right =
-    ports.find((p) => p.channel?.toUpperCase() === 'FR') ??
+    ports.find((p) => p.channel === 'FR') ??
     ports.find((p) => p.name?.toUpperCase().endsWith('_FR')) ??
     ports.find((p) => p.id !== left?.id) ??
     left;
@@ -160,13 +160,25 @@ export function computeDesiredSystemLinks(
   captureNodeName: string,
   isExcludedNode: (node: PipeWireNode) => boolean,
 ): DesiredLinkPlan {
+  // Index ports by node once instead of filtering the whole list per stream.
+  const portsByNode = new Map<number, PipeWirePort[]>();
+  for (const port of graph.ports) {
+    const arr = portsByNode.get(port.nodeId);
+    if (arr) arr.push(port);
+    else portsByNode.set(port.nodeId, [port]);
+  }
+  const pairKey = (outputPortId: number, inputPortId: number): string | number =>
+    outputPortId < 2 ** 21 && inputPortId < 2 ** 21
+      ? outputPortId * 2 ** 32 + inputPortId
+      : `${outputPortId}:${inputPortId}`;
+
   const captureNode = graph.nodes.find((n) => n.nodeName === captureNodeName);
   if (!captureNode) {
     return { captureNodeFound: false, toCreate: [], toRemove: [] };
   }
 
-  const captureInputPorts = graph.ports.filter(
-    (p) => p.nodeId === captureNode.id && p.direction === 'input',
+  const captureInputPorts = (portsByNode.get(captureNode.id) ?? []).filter(
+    (p) => p.direction === 'input',
   );
   if (captureInputPorts.length === 0) {
     return { captureNodeFound: false, toCreate: [], toRemove: [] };
@@ -178,10 +190,10 @@ export function computeDesiredSystemLinks(
   }
 
   const desiredPairs: PortLinkPair[] = [];
-  const desiredKeySet = new Set<string>();
+  const desiredKeySet = new Set<string | number>();
 
   const addDesiredPair = (outputPortId: number, inputPortId: number) => {
-    const key = `${outputPortId}:${inputPortId}`;
+    const key = pairKey(outputPortId, inputPortId);
     if (!desiredKeySet.has(key)) {
       desiredKeySet.add(key);
       desiredPairs.push({ outputPortId, inputPortId });
@@ -193,12 +205,11 @@ export function computeDesiredSystemLinks(
     if (node.id === captureNode.id || node.nodeName === captureNodeName) continue;
     if (isExcludedNode(node)) continue;
 
-    const outputPorts = graph.ports.filter((p) => p.nodeId === node.id && p.direction === 'output');
+    const outputPorts = (portsByNode.get(node.id) ?? []).filter((p) => p.direction === 'output');
     if (outputPorts.length === 0) continue;
 
-    if (outputPorts.length === 1 || outputPorts.some((p) => p.channel?.toUpperCase() === 'MONO')) {
-      const monoPort =
-        outputPorts.find((p) => p.channel?.toUpperCase() === 'MONO') ?? outputPorts[0]!;
+    if (outputPorts.length === 1 || outputPorts.some((p) => p.channel === 'MONO')) {
+      const monoPort = outputPorts.find((p) => p.channel === 'MONO') ?? outputPorts[0]!;
       addDesiredPair(monoPort.id, inLeft.id);
       addDesiredPair(monoPort.id, inRight.id);
       continue;
@@ -215,14 +226,14 @@ export function computeDesiredSystemLinks(
 
   const existingToCapture = graph.links.filter((l) => l.inputNodeId === captureNode.id);
   const existingKeySet = new Set(
-    existingToCapture.map((l) => `${l.outputPortId}:${l.inputPortId}`),
+    existingToCapture.map((l) => pairKey(l.outputPortId, l.inputPortId)),
   );
 
   const toCreate = desiredPairs.filter(
-    (pair) => !existingKeySet.has(`${pair.outputPortId}:${pair.inputPortId}`),
+    (pair) => !existingKeySet.has(pairKey(pair.outputPortId, pair.inputPortId)),
   );
   const toRemove = existingToCapture
-    .filter((l) => !desiredKeySet.has(`${l.outputPortId}:${l.inputPortId}`))
+    .filter((l) => !desiredKeySet.has(pairKey(l.outputPortId, l.inputPortId)))
     .map((l) => l.id);
 
   return {

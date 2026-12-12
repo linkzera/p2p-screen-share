@@ -39,7 +39,16 @@ let pendingDisplayMedia: {
   captureSystemAudio: boolean;
   expiresAt: number;
 } | null = null;
+let videoSourcesCache: { expiresAt: number; data: VideoSourceItem[] } | null = null;
+let videoSourcesInFlight: Promise<VideoSourceItem[]> | null = null;
 let activePcmBatcher: PcmChunkBatcher | null = null;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error(label)), ms)),
+  ]);
+}
 
 function assertMainSender(event: IpcMainInvokeEvent): void {
   // Fail-closed: without a live main window there is no trusted sender.
@@ -114,11 +123,15 @@ app.whenReady().then(() => {
     pendingDisplayMedia = null;
 
     try {
-      const sources = await desktopCapturer.getSources({
-        types: ['screen', 'window'],
-        thumbnailSize: { width: 0, height: 0 },
-        fetchWindowIcons: false,
-      });
+      const sources = await withTimeout(
+        desktopCapturer.getSources({
+          types: ['screen', 'window'],
+          thumbnailSize: { width: 0, height: 0 },
+          fetchWindowIcons: false,
+        }),
+        10_000,
+        'desktopCapturer timeout',
+      );
       // Never silently fall back to another source: if the pre-selected source
       // disappeared (or the selection expired), cancel the capture instead.
       const selected = resolveDisplayMediaSource(sources, selection, {
@@ -149,30 +162,74 @@ app.whenReady().then(() => {
 
   ipcMain.handle('sources:list-video', async (event): Promise<VideoSourceItem[]> => {
     assertMainSender(event);
-    const sources = await desktopCapturer.getSources({
-      types: ['screen', 'window'],
-      thumbnailSize: { width: 240, height: 135 },
-      fetchWindowIcons: true,
-    });
+    if (videoSourcesCache && videoSourcesCache.expiresAt > Date.now()) {
+      return videoSourcesCache.data;
+    }
+    if (videoSourcesInFlight) return videoSourcesInFlight;
 
-    return sources.map((source) => {
-      let iconDataUrl: string | undefined;
+    const fetchPromise = (async (): Promise<VideoSourceItem[]> => {
+      // Window-icon fetching can hang on some Wayland/portal setups; fall back
+      // to sources without icons, then surface a timeout error to the picker
+      // instead of loading forever.
+      let sources: Awaited<ReturnType<typeof desktopCapturer.getSources>>;
       try {
-        const icon = source.appIcon;
-        if (icon && !icon.isEmpty()) {
-          iconDataUrl = icon.resize({ width: 32, height: 32 }).toDataURL();
-        }
+        sources = await withTimeout(
+          desktopCapturer.getSources({
+            types: ['screen', 'window'],
+            thumbnailSize: { width: 192, height: 108 },
+            fetchWindowIcons: true,
+          }),
+          6_000,
+          'desktopCapturer icons timeout',
+        );
       } catch {
-        iconDataUrl = undefined;
+        sources = await withTimeout(
+          desktopCapturer.getSources({
+            types: ['screen', 'window'],
+            thumbnailSize: { width: 192, height: 108 },
+            fetchWindowIcons: false,
+          }),
+          10_000,
+          'desktopCapturer timeout',
+        );
       }
-      return {
-        id: source.id,
-        name: source.name,
-        kind: source.id.startsWith('screen:') ? ('screen' as const) : ('window' as const),
-        thumbnailDataUrl: `data:image/jpeg;base64,${source.thumbnail.toJPEG(70).toString('base64')}`,
-        ...(iconDataUrl ? { iconDataUrl } : {}),
-      };
-    });
+
+      const result: VideoSourceItem[] = [];
+      for (let i = 0; i < sources.length; i++) {
+        const source = sources[i]!;
+        let iconDataUrl: string | undefined;
+        try {
+          const icon = source.appIcon;
+          if (icon && !icon.isEmpty()) {
+            iconDataUrl = icon.resize({ width: 32, height: 32 }).toDataURL();
+          }
+        } catch {
+          iconDataUrl = undefined;
+        }
+        result.push({
+          id: source.id,
+          name: source.name,
+          kind: source.id.startsWith('screen:') ? ('screen' as const) : ('window' as const),
+          thumbnailDataUrl: `data:image/jpeg;base64,${source.thumbnail.toJPEG(55).toString('base64')}`,
+          ...(iconDataUrl ? { iconDataUrl } : {}),
+        });
+        // Yield periodically so encode work does not block the main loop at once.
+        if (i % 8 === 7) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      }
+      videoSourcesCache = { expiresAt: Date.now() + 2_000, data: result };
+      return result;
+    })();
+
+    videoSourcesInFlight = fetchPromise;
+    try {
+      return await fetchPromise;
+    } finally {
+      if (videoSourcesInFlight === fetchPromise) {
+        videoSourcesInFlight = null;
+      }
+    }
   });
 
   ipcMain.handle('app:set-background-throttling', (event, enabled: unknown) => {

@@ -25,7 +25,9 @@ const APP_RECONNECT_DELAY_MS = 500;
 const LINK_INIT_POLL_MS = 50;
 const LINK_INIT_MAX_ATTEMPTS = 20;
 const LINK_DEBOUNCE_MS = 350;
-const LINK_SAFETY_POLL_MS = 15000;
+const LINK_SAFETY_POLL_MS = 60_000;
+export const LINK_INIT_MAX_DELAY_MS = 400;
+export const PROC_META_TTL_MS = 30_000;
 const LINK_FALLBACK_POLL_MS = 5000;
 export const BINARY_CACHE_TTL_MS = 60_000;
 export const CAPTURE_STALL_MS = 15_000;
@@ -216,7 +218,10 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
   private captureGeneration = 0;
   private binaryCache = new Map<string, { value: boolean; expiresAt: number }>();
   private watchdog: CaptureWatchdog | null = null;
-  private procMetaCache = new Map<number, { ancestors: Set<number>; cmdline: string | null }>();
+  private procMetaCache = new Map<
+    number,
+    { ancestors: Set<number>; cmdline: string | null; expiresAt: number }
+  >();
 
   private async hasBinary(cmd: string): Promise<boolean> {
     const cached = this.binaryCache.get(cmd);
@@ -231,6 +236,22 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
     }
     this.binaryCache.set(cmd, { value, expiresAt: Date.now() + BINARY_CACHE_TTL_MS });
     return value;
+  }
+
+  /** Cached /proc metadata per PID (30s TTL), shared by listSources and graph sync. */
+  private async getProcMeta(
+    pid: number,
+  ): Promise<{ ancestors: Set<number>; cmdline: string | null }> {
+    const cached = this.procMetaCache.get(pid);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { ancestors: cached.ancestors, cmdline: cached.cmdline };
+    }
+    const [ancestors, cmdline] = await Promise.all([
+      readLinuxAncestorPidsAsync(pid),
+      readLinuxCmdlineAsync(pid),
+    ]);
+    this.procMetaCache.set(pid, { ancestors, cmdline, expiresAt: Date.now() + PROC_META_TTL_MS });
+    return { ancestors, cmdline };
   }
 
   private async getDefaultSink(): Promise<string | null> {
@@ -270,20 +291,29 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
         maxBuffer: 4 * 1024 * 1024,
       });
       const parsedApps = parsePactlSinkInputs(stdout);
-      const excludedFlags = await Promise.all(
-        parsedApps.map(async (item) => {
-          const numericPid = item.pid && /^\d+$/.test(item.pid) ? Number(item.pid) : null;
-          return isEchoExcludedApp({
-            appName: item.appName,
-            binary: item.binary,
-            pid: item.pid,
-            selfPid: process.pid,
-            ancestorPids: numericPid ? await readLinuxAncestorPidsAsync(numericPid) : undefined,
-            cmdline: numericPid ? await readLinuxCmdlineAsync(numericPid) : null,
-          });
+      // Group by PID first: one /proc lookup per unique process, not per stream.
+      const uniquePids = new Set<number>();
+      for (const item of parsedApps) {
+        if (item.pid && /^\d+$/.test(item.pid)) uniquePids.add(Number(item.pid));
+      }
+      const metaByPid = new Map<number, { ancestors: Set<number>; cmdline: string | null }>();
+      await Promise.all(
+        Array.from(uniquePids, async (pid) => {
+          metaByPid.set(pid, await this.getProcMeta(pid));
         }),
       );
-      apps = parsedApps.filter((_, index) => !excludedFlags[index]);
+      apps = parsedApps.filter((item) => {
+        const numericPid = item.pid && /^\d+$/.test(item.pid) ? Number(item.pid) : null;
+        const meta = numericPid ? metaByPid.get(numericPid) : undefined;
+        return !isEchoExcludedApp({
+          appName: item.appName,
+          binary: item.binary,
+          pid: item.pid,
+          selfPid: process.pid,
+          ancestorPids: meta?.ancestors,
+          cmdline: meta?.cmdline ?? null,
+        });
+      });
     } catch {
       apps = [];
     }
@@ -352,9 +382,12 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
       stdio: ['ignore', 'pipe', 'ignore'],
     });
     this.linkMonitorProcess = monitor;
+    let monitorLeftover = '';
     monitor.stdout?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+      const text = monitorLeftover + chunk.toString('utf8');
+      const parts = text.split(/\r?\n/);
+      monitorLeftover = parts.pop() ?? '';
+      const lines = parts.filter((line) => line.trim().length > 0);
       const hasRelevantAudioEvent = lines.some((line) => {
         if (line.includes(captureNodeName)) return false;
         const lower = line.toLowerCase();
@@ -402,12 +435,18 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
           return;
         }
         if (attempts < LINK_INIT_MAX_ATTEMPTS) {
-          this.initPollTimer = setTimeout(pollUntilNodeReady, LINK_INIT_POLL_MS);
+          this.initPollTimer = setTimeout(
+            pollUntilNodeReady,
+            Math.min(LINK_INIT_POLL_MS * 2 ** Math.max(0, attempts - 1), LINK_INIT_MAX_DELAY_MS),
+          );
         }
       });
     };
 
-    this.initPollTimer = setTimeout(pollUntilNodeReady, LINK_INIT_POLL_MS);
+    this.initPollTimer = setTimeout(
+      pollUntilNodeReady,
+      Math.min(LINK_INIT_POLL_MS * 2 ** Math.max(0, attempts - 1), LINK_INIT_MAX_DELAY_MS),
+    );
   }
 
   private async syncCaptureLinks(captureNodeName: string, generation: number): Promise<boolean> {
@@ -422,11 +461,21 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
 
     try {
       const env = buildHostToolEnv();
-      const { stdout } = await execFileAsync('pw-dump', {
-        env,
-        timeout: 3000,
-        maxBuffer: 16 * 1024 * 1024,
-      });
+      let stdout: string;
+      try {
+        ({ stdout } = await execFileAsync('pw-dump', ['-i', '0'], {
+          env,
+          timeout: 3000,
+          maxBuffer: 16 * 1024 * 1024,
+        }));
+      } catch {
+        // Older pw-dump without -i: retry unflagged (compact dump is an optimization).
+        ({ stdout } = await execFileAsync('pw-dump', {
+          env,
+          timeout: 3000,
+          maxBuffer: 16 * 1024 * 1024,
+        }));
+      }
       if (generation !== this.captureGeneration) return false;
 
       const graph = parsePipeWireGraph(stdout);
@@ -438,25 +487,7 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
         }
       }
 
-      // Prune stale PIDs from cache so dead processes don't linger
-      for (const cachedPid of this.procMetaCache.keys()) {
-        if (!activePids.has(cachedPid)) {
-          this.procMetaCache.delete(cachedPid);
-        }
-      }
-
-      const missingPids = Array.from(activePids).filter((pid) => !this.procMetaCache.has(pid));
-      if (missingPids.length > 0) {
-        await Promise.all(
-          missingPids.map(async (pid) => {
-            const [ancestors, cmdline] = await Promise.all([
-              readLinuxAncestorPidsAsync(pid),
-              readLinuxCmdlineAsync(pid),
-            ]);
-            this.procMetaCache.set(pid, { ancestors, cmdline });
-          }),
-        );
-      }
+      await Promise.all(Array.from(activePids, (pid) => this.getProcMeta(pid)));
       if (generation !== this.captureGeneration) return false;
 
       const plan = computeDesiredSystemLinks(graph, captureNodeName, (node) => {

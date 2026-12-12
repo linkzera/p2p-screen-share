@@ -93,23 +93,20 @@ export async function captureMediaStream(
       captureSystemAudio: true,
     });
 
+    const { width, height, fps } = QUALITY_PRESETS[selection.quality];
+    // Constrain upfront so the first frames are not captured/scaled at native
+    // resolution (e.g. 4K60) before a post-hoc applyConstraints would settle.
     const stream = await mediaDevices.getDisplayMedia({
-      video: true,
+      video: {
+        width: { max: width },
+        height: { max: height },
+        frameRate: { max: fps },
+      },
       audio: true,
     });
 
-    const { width, height, fps } = QUALITY_PRESETS[selection.quality];
     const videoTrack = stream.getVideoTracks()[0];
     applyVideoContentHint(videoTrack, selection.quality);
-    if (videoTrack) {
-      await videoTrack
-        .applyConstraints({
-          width: { max: width },
-          height: { max: height },
-          frameRate: { max: fps },
-        })
-        .catch(() => {});
-    }
 
     const audioTracks = stream.getAudioTracks();
     if (audioTracks.length === 0) {

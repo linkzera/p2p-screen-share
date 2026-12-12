@@ -57,7 +57,10 @@ describe('captureMediaStream', () => {
       videoSourceId: 'screen:0:0',
       captureSystemAudio: true,
     });
-    expect(getDisplayMedia).toHaveBeenCalledWith({ video: true, audio: true });
+    expect(getDisplayMedia).toHaveBeenCalledWith({
+      video: { width: { max: 1920 }, height: { max: 1080 }, frameRate: { max: 60 } },
+      audio: true,
+    });
     expect(getUserMedia).not.toHaveBeenCalled();
     expect(startPcmAudio).not.toHaveBeenCalled();
     expect(audioTrack.applyConstraints).toHaveBeenCalledWith({

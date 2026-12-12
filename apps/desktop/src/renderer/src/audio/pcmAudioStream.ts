@@ -9,8 +9,8 @@ const PCM_PROCESSOR_CODE = `
 class PcmRingBufferProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    // 48kHz stereo * ~0.34s = 16384 frames (power of 2 for bitmask wrapping)
-    this.capacityFrames = 16384;
+    // 48kHz stereo * ~0.68s = 32768 frames (power of 2 for bitmask wrapping)
+    this.capacityFrames = 32768;
     this.mask = this.capacityFrames - 1;
     this.left = new Float32Array(this.capacityFrames);
     this.right = new Float32Array(this.capacityFrames);
@@ -45,24 +45,30 @@ class PcmRingBufferProcessor extends AudioWorkletProcessor {
     const outLeft = output[0];
     const outRight = output[1] || output[0];
     const framesNeeded = outLeft.length;
+    const available = Math.min(framesNeeded, this.availableFrames);
 
-    if (this.availableFrames === 0) {
-      outLeft.fill(0);
+    if (available > 0) {
+      // Copy contiguous segments (1-2 per quantum) instead of per-frame loops.
+      const firstChunk = Math.min(available, this.capacityFrames - this.readIndex);
+      outLeft.set(this.left.subarray(this.readIndex, this.readIndex + firstChunk), 0);
       if (outRight !== outLeft) {
-        outRight.fill(0);
+        outRight.set(this.right.subarray(this.readIndex, this.readIndex + firstChunk), 0);
       }
-      return true;
+      const rest = available - firstChunk;
+      if (rest > 0) {
+        outLeft.set(this.left.subarray(0, rest), firstChunk);
+        if (outRight !== outLeft) {
+          outRight.set(this.right.subarray(0, rest), firstChunk);
+        }
+      }
+      this.readIndex = (this.readIndex + available) & this.mask;
+      this.availableFrames -= available;
     }
 
-    for (let i = 0; i < framesNeeded; i++) {
-      if (this.availableFrames > 0) {
-        outLeft[i] = this.left[this.readIndex];
-        outRight[i] = this.right[this.readIndex];
-        this.readIndex = (this.readIndex + 1) & this.mask;
-        this.availableFrames--;
-      } else {
-        outLeft[i] = 0;
-        outRight[i] = 0;
+    if (available < framesNeeded) {
+      outLeft.fill(0, available);
+      if (outRight !== outLeft) {
+        outRight.fill(0, available);
       }
     }
 
@@ -115,11 +121,16 @@ export async function startPcmAudioStream(
   const unsubscribeChunk = window.electronAPI.onAudioPcmChunk((chunk) => {
     if (stopped || chunk.byteLength === 0) return;
 
-    // Fast path: 8-byte-aligned chunk with no pending remainder avoids double-copy.
+    // Fast path: 8-byte-aligned chunk with no pending remainder avoids a copy
+    // by viewing the IPC buffer in place and transferring it to the worklet.
     if (remainder.length === 0 && chunk.byteLength % 8 === 0) {
-      if (chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength) {
-        const floats = new Float32Array(chunk.buffer);
-        workletNode.port.postMessage(floats, [floats.buffer]);
+      if (chunk.byteOffset % 4 === 0) {
+        const floats = new Float32Array(
+          chunk.buffer as ArrayBuffer,
+          chunk.byteOffset,
+          chunk.byteLength / 4,
+        );
+        workletNode.port.postMessage(floats, [chunk.buffer as ArrayBuffer]);
       } else {
         const copiedBuffer = chunk.buffer.slice(
           chunk.byteOffset,

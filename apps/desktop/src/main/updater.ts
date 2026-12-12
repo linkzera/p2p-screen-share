@@ -29,6 +29,7 @@ export function setupAutoUpdater(getWindow: () => BrowserWindow | null): void {
 
   let currentStatus: UpdateStatus = { state: 'idle' };
   let latestAvailableVersion: string | undefined;
+  let lastProgressPercent = -1;
   let lastCheckManual = false;
   let initialTimer: ReturnType<typeof setTimeout> | null = null;
   let periodicTimer: ReturnType<typeof setInterval> | null = null;
@@ -115,6 +116,7 @@ export function setupAutoUpdater(getWindow: () => BrowserWindow | null): void {
   autoUpdater.autoInstallOnAppQuit = true;
 
   autoUpdater.on('checking-for-update', () => {
+    lastProgressPercent = -1;
     setStatus({ state: 'checking', manual: lastCheckManual });
   });
 
@@ -131,6 +133,9 @@ export function setupAutoUpdater(getWindow: () => BrowserWindow | null): void {
 
   autoUpdater.on('download-progress', (progress) => {
     const percent = Math.max(0, Math.min(100, Math.round(progress.percent)));
+    // The renderer displays whole percents; skip floods of identical updates.
+    if (percent === lastProgressPercent) return;
+    lastProgressPercent = percent;
     setStatus({
       state: 'downloading',
       version: latestAvailableVersion,
