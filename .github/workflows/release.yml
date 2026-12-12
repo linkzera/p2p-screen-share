@@ -39,6 +39,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -63,10 +65,15 @@ jobs:
           name: salinha-p2p-${{ matrix.platform }}
           path: ${{ matrix.files }}
 
+      - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: node scripts/generate-release-notes.mjs --tag "${{ github.ref_name }}" --out release-notes.md
+
       - name: Attach to Public Releases Repo
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           repository: linkzera/salinha-p2p-releases
           token: ${{ secrets.RELEASES_REPO_TOKEN }}
+          body_path: release-notes.md
           files: ${{ matrix.files }}
