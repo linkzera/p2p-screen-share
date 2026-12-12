@@ -94,6 +94,11 @@ export function useRoomSession(options: UseRoomSessionOptions) {
   const isReconnectingRef = useRef(false);
   const isLocalStreamingRef = useRef(isLocalStreaming);
   isLocalStreamingRef.current = isLocalStreaming;
+
+  const updateIsLocalStreaming = useCallback((streaming: boolean) => {
+    isLocalStreamingRef.current = streaming;
+    setIsLocalStreaming(streaming);
+  }, []);
   const localStreamRef = useRef<MediaStream | null>(localStream);
   localStreamRef.current = localStream;
   const peersRef = useRef(peers);
@@ -156,7 +161,7 @@ export function useRoomSession(options: UseRoomSessionOptions) {
     connectingRef.current = false;
     await stopLocalMedia();
     setInRoom(false);
-    setIsLocalStreaming(false);
+    updateIsLocalStreaming(false);
     setLocalPeerId('');
     setLocalDisplayName('');
     setActiveRoomCode('');
@@ -174,7 +179,7 @@ export function useRoomSession(options: UseRoomSessionOptions) {
     setIsSignalingConnected(false);
     isReconnectingRef.current = false;
     setConnectionState('Desconectado');
-  }, [stopLocalMedia]);
+  }, [stopLocalMedia, updateIsLocalStreaming]);
 
   useEffect(() => {
     void window.electronAPI
@@ -244,7 +249,7 @@ export function useRoomSession(options: UseRoomSessionOptions) {
     peerManagerRef.current?.clearLocalStream();
     setOutboundConnectionStates({});
     await stopLocalMedia();
-    setIsLocalStreaming(false);
+    updateIsLocalStreaming(false);
     setHiddenStreamIds((prev) => showStream(prev, 'local'));
     setFocusedStreamId((prev) => (prev === 'local' ? null : prev));
     try {
@@ -252,7 +257,7 @@ export function useRoomSession(options: UseRoomSessionOptions) {
     } catch {
       // Ignore if signaling is closed
     }
-  }, [stopLocalMedia]);
+  }, [stopLocalMedia, updateIsLocalStreaming]);
 
   const stopStreamingRef = useRef(handleStopLocalStream);
   stopStreamingRef.current = handleStopLocalStream;
@@ -410,10 +415,10 @@ export function useRoomSession(options: UseRoomSessionOptions) {
 
               if (params.initialStream) {
                 manager.setLocalStream(params.initialStream, activeQualityRef.current);
-                setIsLocalStreaming(true);
+                updateIsLocalStreaming(true);
                 safeSendStreamState(true);
               } else {
-                setIsLocalStreaming(false);
+                updateIsLocalStreaming(false);
               }
               break;
             }
@@ -458,10 +463,10 @@ export function useRoomSession(options: UseRoomSessionOptions) {
                 activeLocalStream.getTracks().some((t) => t.readyState === 'live');
               if (hasLiveLocalStream) {
                 manager.setLocalStream(activeLocalStream, activeQualityRef.current);
-                setIsLocalStreaming(true);
+                updateIsLocalStreaming(true);
                 safeSendStreamState(true);
               } else {
-                setIsLocalStreaming(false);
+                updateIsLocalStreaming(false);
               }
               break;
             }
@@ -593,7 +598,13 @@ export function useRoomSession(options: UseRoomSessionOptions) {
         connectingRef.current = false;
       }
     },
-    [cleanupSession, createRoomPeerManager, recordSignalingUrl, sendReceiverStates],
+    [
+      cleanupSession,
+      createRoomPeerManager,
+      recordSignalingUrl,
+      sendReceiverStates,
+      updateIsLocalStreaming,
+    ],
   );
 
   const handleLeaveRoom = useCallback(async () => {
@@ -710,6 +721,7 @@ export function useRoomSession(options: UseRoomSessionOptions) {
     signalingRef,
     peerManagerRef,
     isLocalStreamingRef,
+    setIsLocalStreaming: updateIsLocalStreaming,
     setActiveQuality,
     stopLocalMedia,
     cleanupSession,

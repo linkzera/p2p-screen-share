@@ -275,6 +275,7 @@ export function App() {
         rememberLastCapture();
         session.peerManagerRef.current?.setLocalStream(stream, selection.quality);
         if (!session.isLocalStreamingRef.current) {
+          session.setIsLocalStreaming(true);
           try {
             session.signalingRef.current?.send({ type: 'stream-state', isStreaming: true });
           } catch {
@@ -285,6 +286,7 @@ export function App() {
         await session.stopLocalMedia();
         if (session.isLocalStreamingRef.current) {
           session.peerManagerRef.current?.clearLocalStream();
+          session.setIsLocalStreaming(false);
           try {
             session.signalingRef.current?.send({ type: 'stream-state', isStreaming: false });
           } catch {
