@@ -1,6 +1,6 @@
 {
   "name": "@p2p/desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Aplicativo desktop P2P de transmissão de tela com áudio isolado",
   "author": "Salinha P2P",
   "private": true,
@@ -43,12 +43,21 @@
     },
     "mac": {
       "target": [
-        "dmg"
+        "dmg",
+        "zip"
       ]
-    }
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "linkzera",
+        "repo": "salinha-p2p-releases"
+      }
+    ]
   },
   "dependencies": {
     "@p2p/shared": "*",
+    "electron-updater": "^6.3.9",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

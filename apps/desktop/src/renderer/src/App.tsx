@@ -8,6 +8,17 @@ import {
 } from './components/SourcePickerModal';
 import { BroadcasterPeerManager, ViewerPeerManager } from './webrtc/peerManager';
 import { SignalingClient } from './webrtc/signalingClient';
+import type { UpdateStatus } from '../../main/updater';
+import {
+  MAX_ROOM_HISTORY,
+  MAX_SIGNALING_HISTORY,
+  ROOM_CODES_KEY,
+  SIGNALING_URLS_KEY,
+  addToHistory,
+  clearHistory,
+  loadHistory,
+  saveHistory,
+} from './storage/history';
 
 type AppRole = 'lobby' | 'broadcaster' | 'viewer';
 
@@ -32,9 +43,16 @@ function getVideoConstraints(sourceId: string, quality: QualityPreset): MediaTra
 
 export function App() {
   const [role, setRole] = useState<AppRole>('lobby');
-  const [signalingUrl, setSignalingUrl] = useState(
-    import.meta.env.VITE_SIGNALING_URL || 'ws://localhost:8787',
+  const [signalingHistory, setSignalingHistory] = useState<string[]>(() =>
+    loadHistory(window.localStorage, SIGNALING_URLS_KEY),
   );
+  const [roomHistory, setRoomHistory] = useState<string[]>(() =>
+    loadHistory(window.localStorage, ROOM_CODES_KEY),
+  );
+  const [signalingUrl, setSignalingUrl] = useState(() => {
+    const saved = loadHistory(window.localStorage, SIGNALING_URLS_KEY);
+    return saved[0] || import.meta.env.VITE_SIGNALING_URL || 'ws://localhost:8787';
+  });
   const [roomCodeInput, setRoomCodeInput] = useState('');
   const [activeRoomCode, setActiveRoomCode] = useState('');
   const [viewerCount, setViewerCount] = useState(0);
@@ -44,6 +62,7 @@ export function App() {
   const [copied, setCopied] = useState(false);
   const [viewerVolume, setViewerVolume] = useState(1);
   const [viewerMuted, setViewerMuted] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>({ state: 'idle' });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const signalingRef = useRef<SignalingClient | null>(null);
@@ -83,7 +102,11 @@ export function App() {
   }, [stopLocalMedia]);
 
   useEffect(() => {
+    const unsubscribe = window.electronAPI.onUpdateStatus((status) => {
+      setUpdateStatus(status);
+    });
     return () => {
+      unsubscribe();
       void cleanupSession();
     };
   }, [cleanupSession]);
@@ -127,6 +150,22 @@ export function App() {
     return combined;
   };
 
+  const recordSignalingUrl = useCallback((url: string) => {
+    setSignalingHistory((prev) => {
+      const next = addToHistory(prev, url, MAX_SIGNALING_HISTORY);
+      saveHistory(window.localStorage, SIGNALING_URLS_KEY, next);
+      return next;
+    });
+  }, []);
+
+  const recordRoomCode = useCallback((code: string) => {
+    setRoomHistory((prev) => {
+      const next = addToHistory(prev, code, MAX_ROOM_HISTORY);
+      saveHistory(window.localStorage, ROOM_CODES_KEY, next);
+      return next;
+    });
+  }, []);
+
   const handleConfirmSource = async (selection: CaptureSelection) => {
     setPickerOpen(false);
     setError(null);
@@ -138,8 +177,10 @@ export function App() {
         return;
       }
 
+      const trimmedUrl = signalingUrl.trim();
       const client = new SignalingClient();
-      await client.connect(signalingUrl.trim());
+      await client.connect(trimmedUrl);
+      recordSignalingUrl(trimmedUrl);
       signalingRef.current = client;
 
       const manager = new BroadcasterPeerManager(client, setViewerCount);
@@ -193,8 +234,11 @@ export function App() {
     }
 
     try {
+      const trimmedUrl = signalingUrl.trim();
       const client = new SignalingClient();
-      await client.connect(signalingUrl.trim());
+      await client.connect(trimmedUrl);
+      recordSignalingUrl(trimmedUrl);
+      recordRoomCode(code);
       signalingRef.current = client;
 
       client.onMessage((msg) => {
@@ -264,6 +308,25 @@ export function App() {
         </div>
       </header>
 
+      {(updateStatus.state === 'downloading' || updateStatus.state === 'downloaded') && (
+        <div className="update-banner">
+          {updateStatus.state === 'downloading' ? (
+            <span>Baixando atualização... {updateStatus.percent}%</span>
+          ) : (
+            <>
+              <span>Nova versão {updateStatus.version} pronta para instalar.</span>
+              <button
+                className="btn btn-primary"
+                style={{ padding: '6px 12px', fontSize: 13 }}
+                onClick={() => void window.electronAPI.installUpdate()}
+              >
+                Reiniciar e Atualizar
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {error && (
         <div style={{ padding: '12px 20px 0' }}>
           <div className="error-banner">{error}</div>
@@ -292,6 +355,31 @@ export function App() {
                 onChange={(e) => setSignalingUrl(e.target.value)}
                 placeholder="ws://localhost:8787"
               />
+              {signalingHistory.length > 0 && (
+                <div className="history-row">
+                  {signalingHistory.map((url) => (
+                    <button
+                      key={url}
+                      type="button"
+                      className="history-chip"
+                      title={url}
+                      onClick={() => setSignalingUrl(url)}
+                    >
+                      {url}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="history-clear"
+                    onClick={() => {
+                      clearHistory(window.localStorage, SIGNALING_URLS_KEY);
+                      setSignalingHistory([]);
+                    }}
+                  >
+                    Limpar
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="actions-grid">
@@ -319,6 +407,30 @@ export function App() {
                   placeholder="Ex: K7M9P2"
                   maxLength={6}
                 />
+                {roomHistory.length > 0 && (
+                  <div className="history-row">
+                    {roomHistory.map((code) => (
+                      <button
+                        key={code}
+                        type="button"
+                        className="history-chip mono"
+                        onClick={() => setRoomCodeInput(code)}
+                      >
+                        {code}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="history-clear"
+                      onClick={() => {
+                        clearHistory(window.localStorage, ROOM_CODES_KEY);
+                        setRoomHistory([]);
+                      }}
+                    >
+                      Limpar
+                    </button>
+                  </div>
+                )}
                 <button className="btn btn-secondary" onClick={() => void handleJoinRoom()}>
                   Entrar na Sala
                 </button>

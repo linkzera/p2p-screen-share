@@ -2,6 +2,7 @@ import { app, BrowserWindow, desktopCapturer, ipcMain, session } from 'electron'
 import path from 'node:path';
 import { createAudioCaptureAdapter } from './audio';
 import type { StartAudioCaptureOptions, VideoSourceItem } from './audio/types';
+import { setupAutoUpdater } from './updater';
 
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
@@ -96,10 +97,12 @@ app.whenReady().then(() => {
   });
 
   mainWindow = createWindow();
+  setupAutoUpdater(() => mainWindow);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       mainWindow = createWindow();
+  setupAutoUpdater(() => mainWindow);
     }
   });
 });

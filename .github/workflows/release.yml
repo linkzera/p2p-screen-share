@@ -18,15 +18,22 @@ jobs:
           - os: ubuntu-latest
             platform: linux
             script: dist:linux
-            files: apps/desktop/release/*.AppImage
+            files: |
+              apps/desktop/release/*.AppImage
+              apps/desktop/release/latest-linux.yml
           - os: windows-latest
             platform: windows
             script: dist:win
-            files: apps/desktop/release/*.exe
+            files: |
+              apps/desktop/release/*.exe
+              apps/desktop/release/latest.yml
           - os: macos-latest
             platform: macos
             script: dist:mac
-            files: apps/desktop/release/*.dmg
+            files: |
+              apps/desktop/release/*.dmg
+              apps/desktop/release/*.zip
+              apps/desktop/release/latest-mac.yml
 
     runs-on: ${{ matrix.os }}
 
@@ -43,7 +50,7 @@ jobs:
       - name: Build ${{ matrix.platform }} installer
         run: npm run ${{ matrix.script }}
         env:
-          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL || 'wss://salinha-p2p-signaling.onrender.com' }}
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
       - name: Upload build artifact
@@ -52,8 +59,10 @@ jobs:
           name: salinha-p2p-${{ matrix.platform }}
           path: ${{ matrix.files }}
 
-      - name: Attach to GitHub Release
+      - name: Attach to Public Releases Repo
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          repository: linkzera/salinha-p2p-releases
+          token: ${{ secrets.RELEASES_REPO_TOKEN }}
           files: ${{ matrix.files }}

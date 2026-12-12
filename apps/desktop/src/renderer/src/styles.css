@@ -224,6 +224,62 @@ select {
   font-size: 13px;
 }
 
+.update-banner {
+  padding: 10px 20px;
+  background: rgba(88, 101, 242, 0.18);
+  border-bottom: 1px solid rgba(88, 101, 242, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.history-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.history-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 4px 8px;
+  font-size: 11px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.history-chip:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.history-chip.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.06em;
+}
+
+.history-clear {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.history-clear:hover {
+  color: var(--text-primary);
+}
+
 /* Stage */
 .stage-container {
   flex: 1;

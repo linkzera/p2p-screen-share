@@ -4,6 +4,7 @@ import type {
   StartAudioCaptureOptions,
   VideoSourceItem,
 } from '../main/audio/types';
+import type { UpdateStatus } from '../main/updater';
 
 export interface ElectronAPI {
   listVideoSources: () => Promise<VideoSourceItem[]>;
@@ -12,6 +13,9 @@ export interface ElectronAPI {
   stopAudioCapture: () => Promise<void>;
   onAudioPcmChunk: (listener: (chunk: Uint8Array) => void) => () => void;
   onAudioError: (listener: (message: string) => void) => () => void;
+  checkForUpdates: () => Promise<UpdateStatus>;
+  installUpdate: () => Promise<void>;
+  onUpdateStatus: (listener: (status: UpdateStatus) => void) => () => void;
 }
 
 const electronAPI: ElectronAPI = {
@@ -35,6 +39,17 @@ const electronAPI: ElectronAPI = {
     ipcRenderer.on('audio:error', handler);
     return () => {
       ipcRenderer.removeListener('audio:error', handler);
+    };
+  },
+  checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  installUpdate: () => ipcRenderer.invoke('updater:install'),
+  onUpdateStatus: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, status: UpdateStatus) => {
+      listener(status);
+    };
+    ipcRenderer.on('updater:status', handler);
+    return () => {
+      ipcRenderer.removeListener('updater:status', handler);
     };
   },
 };
