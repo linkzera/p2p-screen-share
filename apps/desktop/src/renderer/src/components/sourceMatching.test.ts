@@ -24,4 +24,35 @@ describe('findMatchingAppIndex', () => {
     expect(findMatchingAppIndex('Hollow Knight (Wine)', sampleAudioInfo)).toBeUndefined();
     expect(findMatchingAppIndex('Firefox', null)).toBeUndefined();
   });
+
+  it('prefers exact HWND match over title matching on Windows', () => {
+    const winAudioInfo: AudioSourcesInfo = {
+      platform: 'win32',
+      captureMethod: 'pcm-ipc',
+      supportsSystemAudio: true,
+      supportsAppIsolation: true,
+      defaultSinkName: null,
+      apps: [
+        {
+          index: 4120,
+          appName: 'GameClient',
+          mediaName: 'Untitled',
+          pid: '4120',
+          binary: 'GameClient.exe',
+          hwnds: ['655480'],
+        },
+        {
+          index: 8200,
+          appName: 'Chrome',
+          mediaName: 'YouTube',
+          pid: '8200',
+          binary: 'chrome.exe',
+          hwnds: ['998877'],
+        },
+      ],
+    };
+
+    expect(findMatchingAppIndex('Custom Window Title', winAudioInfo, 'window:655480:0')).toBe(4120);
+    expect(findMatchingAppIndex('YouTube - Google Chrome', winAudioInfo, 'window:111:0')).toBe(8200);
+  });
 });

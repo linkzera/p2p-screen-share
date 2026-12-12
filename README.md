@@ -29,7 +29,8 @@ Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema 
 ## Notas sobre Áudio por Sistema Operacional
 
 - **Linux (PipeWire / PulseAudio)**: suporta **áudio do sistema inteiro** (`<default-sink>.monitor`) e **áudio isolado por aplicativo** (`parecord --monitor-stream <index>` listado via `pactl --format=json list sink-inputs`).
-- **Windows / macOS**: fallback multiplataforma; isolamento por aplicativo não é habilitado no adaptador atual.
+- **Windows (10 build 19041+ / 11)**: suporta **áudio isolado por janela/aplicativo** e **áudio do sistema** (excluindo o próprio app para evitar eco) via WASAPI Process Loopback (`win-audio-capture.exe`), com fallback automático para `display-media` em builds anteriores.
+- **macOS**: fallback multiplataforma (`none`); isolamento por aplicativo não é habilitado no adaptador atual.
 
 ## Scripts
 

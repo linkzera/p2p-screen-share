@@ -1,0 +1,266 @@
+import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { Readable, Writable } from 'node:stream';
+import { promisify } from 'node:util';
+import { app } from 'electron';
+import type {
+  AppAudioSource,
+  AudioCaptureAdapter,
+  AudioSourcesInfo,
+  StartAudioCaptureOptions,
+} from './types';
+
+const execFileAsync = promisify(execFile);
+
+export const MIN_PROCESS_LOOPBACK_BUILD = 19041;
+
+export function parseWindowsBuildNumber(release: string): number | null {
+  const match = /^\d+\.\d+\.(\d+)/.exec(release.trim());
+  if (!match) return null;
+  const build = Number(match[1]);
+  return Number.isInteger(build) && build >= 0 ? build : null;
+}
+
+export function supportsWindowsProcessLoopback(release: string): boolean {
+  const build = parseWindowsBuildNumber(release);
+  return build !== null && build >= MIN_PROCESS_LOOPBACK_BUILD;
+}
+
+export function extractHwndFromVideoSourceId(videoSourceId?: string): string | null {
+  if (!videoSourceId) return null;
+  const match = /^window:(\d+):/.exec(videoSourceId.trim());
+  return match ? match[1]! : null;
+}
+
+export function parseWindowsAudioApps(stdout: string): AppAudioSource[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return [];
+  }
+
+  if (!Array.isArray(parsed)) return [];
+
+  const apps: AppAudioSource[] = [];
+  for (const item of parsed) {
+    if (typeof item !== 'object' || item === null) continue;
+    const record = item as Record<string, unknown>;
+    const index = typeof record.index === 'number' && Number.isInteger(record.index) ? record.index : null;
+    const appName = typeof record.appName === 'string' && record.appName.trim().length > 0
+      ? record.appName.trim()
+      : null;
+
+    if (index === null || index <= 0 || !appName) continue;
+
+    const mediaName = typeof record.mediaName === 'string' ? record.mediaName.trim() : '';
+    const pid = typeof record.pid === 'string' && record.pid.trim().length > 0 ? record.pid.trim() : String(index);
+    const binary = typeof record.binary === 'string' && record.binary.trim().length > 0 ? record.binary.trim() : null;
+    const hwnds = Array.isArray(record.hwnds)
+      ? record.hwnds.filter((h): h is string => typeof h === 'string' && /^\d+$/.test(h))
+      : undefined;
+
+    apps.push({
+      index,
+      appName,
+      mediaName,
+      pid,
+      binary,
+      ...(hwnds && hwnds.length > 0 ? { hwnds } : {}),
+    });
+  }
+
+  return apps;
+}
+
+export function buildWindowsCaptureArgs(
+  options: StartAudioCaptureOptions,
+  selfPid: number,
+): string[] {
+  if (options.mode === 'system') {
+    return ['--capture-exclude-pid', String(selfPid)];
+  }
+
+  const pid = options.pid?.trim();
+  if (pid && /^\d+$/.test(pid) && Number(pid) > 0) {
+    return ['--capture-pid', pid];
+  }
+
+  if (
+    typeof options.appIndex === 'number' &&
+    Number.isInteger(options.appIndex) &&
+    options.appIndex > 0
+  ) {
+    return ['--capture-pid', String(options.appIndex)];
+  }
+
+  const hwnd = extractHwndFromVideoSourceId(options.videoSourceId);
+  if (hwnd) {
+    return ['--capture-hwnd', hwnd];
+  }
+
+  throw new Error('Nenhum aplicativo ou janela válido selecionado para captura de áudio no Windows.');
+}
+
+function resolveDefaultHelperPath(): string {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'bin', 'win-audio-capture.exe');
+  }
+  return path.resolve(__dirname, '../../../bin/win/win-audio-capture.exe');
+}
+
+export class WindowsWasapiAudioAdapter implements AudioCaptureAdapter {
+  private activeProcess: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
+  private captureGeneration = 0;
+
+  constructor(private readonly helperPathOverride?: string) {}
+
+  private getHelperPath(): string {
+    return this.helperPathOverride ?? resolveDefaultHelperPath();
+  }
+
+  private canUseProcessLoopback(): boolean {
+    return supportsWindowsProcessLoopback(os.release()) && existsSync(this.getHelperPath());
+  }
+
+  async listSources(): Promise<AudioSourcesInfo> {
+    if (!this.canUseProcessLoopback()) {
+      return {
+        platform: 'win32',
+        captureMethod: 'display-media',
+        supportsSystemAudio: true,
+        supportsAppIsolation: false,
+        defaultSinkName: null,
+        apps: [],
+      };
+    }
+
+    let apps: AppAudioSource[] = [];
+    try {
+      const { stdout } = await execFileAsync(
+        this.getHelperPath(),
+        ['--list', '--exclude-pid', String(process.pid)],
+        {
+          timeout: 4000,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+        },
+      );
+      apps = parseWindowsAudioApps(stdout);
+    } catch {
+      apps = [];
+    }
+
+    return {
+      platform: 'win32',
+      captureMethod: 'pcm-ipc',
+      supportsSystemAudio: true,
+      supportsAppIsolation: true,
+      defaultSinkName: null,
+      apps,
+    };
+  }
+
+  async startCapture(
+    options: StartAudioCaptureOptions,
+    onChunk: (pcmChunk: Buffer) => void,
+    onError: (err: Error) => void,
+  ): Promise<void> {
+    await this.stopCapture();
+    const generation = ++this.captureGeneration;
+
+    if (!this.canUseProcessLoopback()) {
+      throw new Error(
+        'Captura de áudio por janela requer Windows 10 (build 19041+) e win-audio-capture.exe.',
+      );
+    }
+
+    const helperPath = this.getHelperPath();
+    const args = buildWindowsCaptureArgs(options, process.pid);
+
+    const child = spawn(helperPath, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    this.activeProcess = child;
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (this.activeProcess === child && generation === this.captureGeneration) {
+        onChunk(chunk);
+      }
+    });
+
+    let stderrBuffer = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrBuffer += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      if (this.activeProcess === child && generation === this.captureGeneration) {
+        this.activeProcess = null;
+        onError(err);
+      }
+    });
+
+    child.on('exit', (code, signal) => {
+      if (this.activeProcess !== child || generation !== this.captureGeneration) {
+        return;
+      }
+      this.activeProcess = null;
+
+      if (signal === 'SIGTERM' || signal === 'SIGKILL') {
+        return;
+      }
+
+      if (code !== 0 && code !== null) {
+        const detail = stderrBuffer.trim();
+        onError(
+          new Error(
+            detail
+              ? `win-audio-capture encerrou (código ${code}): ${detail}`
+              : `win-audio-capture encerrou com código ${code}.`,
+          ),
+        );
+      } else if (options.mode === 'app') {
+        onError(new Error('O fluxo de áudio da janela/aplicativo selecionado foi encerrado.'));
+      }
+    });
+  }
+
+  async stopCapture(): Promise<void> {
+    this.captureGeneration++;
+
+    const proc = this.activeProcess;
+    this.activeProcess = null;
+    if (!proc) return;
+
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        try {
+          proc.kill();
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, 600);
+
+      proc.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+
+      try {
+        proc.stdin.end();
+      } catch {
+        try {
+          proc.kill();
+        } catch {
+          clearTimeout(timer);
+          resolve();
+        }
+      }
+    });
+  }
+}

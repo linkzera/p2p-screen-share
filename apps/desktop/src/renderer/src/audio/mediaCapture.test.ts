@@ -143,6 +143,7 @@ describe('captureMediaStream', () => {
           appName: 'vesktop',
           binary: 'vesktop',
           pid: '84783',
+          videoSourceId: 'screen:0:0',
         },
         undefined,
       );

@@ -47,6 +47,10 @@ jobs:
 
       - run: npm ci
 
+      - name: Setup MSVC for Windows audio helper
+        if: matrix.platform == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Build ${{ matrix.platform }} installer
         run: npm run ${{ matrix.script }}
         env:

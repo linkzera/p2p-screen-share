@@ -9,9 +9,10 @@
     "dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && tsc -p tsconfig.electron.json && electron .\"",
     "build:electron": "tsc -p tsconfig.electron.json",
     "build:renderer": "vite build",
+    "build:win-audio": "node scripts/build-win-audio.mjs",
     "build": "npm run build:electron && npm run build:renderer",
     "dist:linux": "npm run build && electron-builder --linux --publish never",
-    "dist:win": "npm run build && electron-builder --win --publish never",
+    "dist:win": "npm run build:win-audio && npm run build && electron-builder --win --publish never",
     "dist:mac": "npm run build && electron-builder --mac --publish never",
     "dist:dir": "npm run build && electron-builder --dir",
     "typecheck": "tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
@@ -39,6 +40,15 @@
       "target": [
         "nsis",
         "portable"
+      ],
+      "extraResources": [
+        {
+          "from": "bin/win",
+          "to": "bin",
+          "filter": [
+            "win-audio-capture.exe"
+          ]
+        }
       ]
     },
     "mac": {

@@ -86,7 +86,7 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
       setAudioMode(audioInfo?.supportsSystemAudio ? 'system' : 'none');
     } else {
       const matchedIndex = audioInfo?.supportsAppIsolation
-        ? findMatchingAppIndex(source.name, audioInfo)
+        ? findMatchingAppIndex(source.name, audioInfo, source.id)
         : undefined;
       if (matchedIndex !== undefined) {
         setAudioMode('app');
@@ -209,7 +209,9 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
           {audioMode === 'app' && (
             <div className="field-group">
               <label className="field-label" htmlFor="app-audio-select">
-                Aplicativo com áudio ativo (PipeWire)
+                {audioInfo?.platform === 'win32'
+                  ? 'Aplicativo ou janela (WASAPI)'
+                  : 'Aplicativo com áudio ativo (PipeWire)'}
               </label>
               <div style={{ display: 'flex', gap: 8 }}>
                 <select

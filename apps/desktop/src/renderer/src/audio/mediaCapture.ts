@@ -131,6 +131,7 @@ export async function captureMediaStream(
           appName: selection.appName,
           binary: selection.binary,
           pid: selection.pid,
+          videoSourceId: selection.videoSource.id,
         },
         onAudioError,
       );

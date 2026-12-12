@@ -13,6 +13,7 @@ export interface AppAudioSource {
   mediaName: string;
   pid: string | null;
   binary: string | null;
+  hwnds?: string[];
 }
 
 export interface AudioSourcesInfo {
@@ -37,6 +38,7 @@ export interface StartAudioCaptureOptions {
   appName?: string;
   binary?: string | null;
   pid?: string | null;
+  videoSourceId?: string;
 }
 
 export interface AudioCaptureAdapter {
