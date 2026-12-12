@@ -26,7 +26,9 @@ export function loadHistory(storage: StorageLike | null, key: string): string[] 
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+    return parsed.filter(
+      (item): item is string => typeof item === 'string' && item.trim().length > 0,
+    );
   } catch {
     return [];
   }
@@ -48,6 +50,28 @@ export function clearHistory(storage: StorageLike | null, key: string): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+export const LOCALHOST_SIGNALING_URL = 'ws://localhost:8787';
+
+/**
+ * Picks the initial signaling URL. A user-customized saved URL wins, but a
+ * stale saved default (previous build default / localhost) must not shadow a
+ * newly shipped default from `import.meta.env.VITE_SIGNALING_URL`.
+ */
+export function resolveInitialSignalingUrl(
+  saved: readonly string[],
+  envUrl: string | undefined | null,
+): string {
+  const env = envUrl?.trim() ? envUrl.trim() : null;
+  const custom = saved.find((url) => {
+    const trimmed = url.trim();
+    return trimmed.length > 0 && trimmed !== env && trimmed !== LOCALHOST_SIGNALING_URL;
+  });
+  if (custom) return custom.trim();
+  if (env) return env;
+  const firstSaved = saved.find((url) => url.trim().length > 0);
+  return firstSaved?.trim() ?? LOCALHOST_SIGNALING_URL;
 }
 
 export function loadDisplayName(storage: StorageLike | null): string {

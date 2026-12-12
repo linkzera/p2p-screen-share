@@ -45,9 +45,7 @@ describe('parsePactlSinkInputs', () => {
     expect(parsePactlSinkInputs('not-json')).toEqual([]);
     expect(parsePactlSinkInputs('{}')).toEqual([]);
     expect(
-      parsePactlSinkInputs(
-        JSON.stringify([{ index: -1 }, { index: 'bad' }, { index: 5 }]),
-      ),
+      parsePactlSinkInputs(JSON.stringify([{ index: -1 }, { index: 'bad' }, { index: 5 }])),
     ).toEqual([
       {
         index: 5,

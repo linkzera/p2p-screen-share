@@ -10,7 +10,41 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check version synchronization
+        run: npm run version:check
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test with coverage
+        run: npm run test:coverage
+
+      - name: Build
+        run: npm run build
+
   build:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -53,10 +87,26 @@ jobs:
         if: matrix.platform == 'windows'
         uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Require signaling URL for tagged releases
+        shell: bash
+        env:
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+        run: |
+          if [ -z "$VITE_SIGNALING_URL" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::Variável VITE_SIGNALING_URL não configurada; o release sairia apontando para ws://localhost:8787. Configure-a em Settings > Variables."
+              exit 1
+            fi
+            echo "::warning::VITE_SIGNALING_URL vazia; este build usará ws://localhost:8787 por padrão."
+          fi
+
       - name: Build ${{ matrix.platform }} installer
         run: npm run ${{ matrix.script }}
         env:
           VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+          # TURN opcional: defina a variável (ou secret) VITE_ICE_SERVERS no repo
+          # quando tiver um servidor TURN; sem ela o build usa só STUN público.
+          VITE_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
       - name: Upload build artifact
@@ -65,15 +115,30 @@ jobs:
           name: salinha-p2p-${{ matrix.platform }}
           path: ${{ matrix.files }}
 
+  attach-release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: salinha-p2p-*
+          merge-multiple: true
+          path: release-assets
+
       - name: Generate release notes
-        if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/generate-release-notes.mjs --tag "${{ github.ref_name }}" --out release-notes.md
 
       - name: Attach to Public Releases Repo
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           repository: linkzera/salinha-p2p-releases
           token: ${{ secrets.RELEASES_REPO_TOKEN }}
           body_path: release-notes.md
-          files: ${{ matrix.files }}
+          files: release-assets/*

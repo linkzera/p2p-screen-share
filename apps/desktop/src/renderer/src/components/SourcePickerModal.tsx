@@ -5,6 +5,7 @@ import type {
   VideoSourceItem,
 } from '../../../main/audio/types';
 import type { CaptureSelection, QualityPreset } from '../audio/mediaCapture';
+import { loadCapturePreferences, saveCapturePreferences } from '../storage/preferences';
 import { findMatchingAppIndex } from './sourceMatching';
 
 export type { CaptureSelection, QualityPreset };
@@ -20,13 +21,21 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
   const [videoSources, setVideoSources] = useState<VideoSourceItem[]>([]);
   const [audioInfo, setAudioInfo] = useState<AudioSourcesInfo | null>(null);
   const [selectedSourceId, setSelectedSourceId] = useState<string>('');
-  const [audioMode, setAudioMode] = useState<AudioCaptureMode>('system');
+  const [audioMode, setAudioMode] = useState<AudioCaptureMode>(
+    () =>
+      loadCapturePreferences(typeof window !== 'undefined' ? window.localStorage : null).audioMode,
+  );
   const [selectedAppIndex, setSelectedAppIndex] = useState<number | undefined>(undefined);
-  const [quality, setQuality] = useState<QualityPreset>('720p30');
+  const [quality, setQuality] = useState<QualityPreset>(
+    () =>
+      loadCapturePreferences(typeof window !== 'undefined' ? window.localStorage : null).quality,
+  );
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadSources = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const [videos, audio] = await Promise.all([
         window.electronAPI.listVideoSources(),
@@ -59,6 +68,10 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
         }
         return prev;
       });
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : 'Erro ao listar telas e aplicativos de áudio.',
+      );
     } finally {
       setLoading(false);
     }
@@ -71,6 +84,15 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
       setVideoSources([]);
     }
   }, [isOpen, loadSources]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   const { screenCount, windowCount } = useMemo(() => {
     let screens = 0;
@@ -114,14 +136,23 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
   if (!isOpen) return null;
 
   const canConfirm =
-    selectedSource !== null &&
-    (audioMode !== 'app' || selectedAppIndex !== undefined);
+    selectedSource !== null && (audioMode !== 'app' || selectedAppIndex !== undefined);
 
   return (
-    <div className="modal-backdrop">
-      <div className="modal-card">
+    <div
+      className="modal-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="source-picker-title"
+      >
         <div className="modal-header">
-          <h2>Selecionar Tela ou Aplicativo</h2>
+          <h2 id="source-picker-title">Selecionar Tela ou Aplicativo</h2>
           <button className="btn btn-secondary" onClick={onClose}>
             Cancelar
           </button>
@@ -161,14 +192,20 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
             >
               <img src={source.thumbnailDataUrl} alt={source.name} />
               <span className="source-name" title={source.name}>
+                {source.iconDataUrl && (
+                  <img className="source-icon" src={source.iconDataUrl} alt="" aria-hidden="true" />
+                )}
                 {source.name}
               </span>
             </button>
           ))}
-          {filteredSources.length === 0 && (
-            <div className="video-placeholder">
-              Nenhuma fonte disponível nesta aba.
+          {loadError && (
+            <div className="error-banner" role="alert">
+              {loadError}
             </div>
+          )}
+          {filteredSources.length === 0 && !loadError && (
+            <div className="video-placeholder">Nenhuma fonte disponível nesta aba.</div>
           )}
         </div>
 
@@ -185,9 +222,7 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
               Sem áudio
             </label>
 
-            <label
-              className={`radio-chip ${!audioInfo?.supportsSystemAudio ? 'disabled' : ''}`}
-            >
+            <label className={`radio-chip ${!audioInfo?.supportsSystemAudio ? 'disabled' : ''}`}>
               <input
                 type="radio"
                 name="audioMode"
@@ -198,9 +233,7 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
               Áudio do sistema inteiro
             </label>
 
-            <label
-              className={`radio-chip ${!audioInfo?.supportsAppIsolation ? 'disabled' : ''}`}
-            >
+            <label className={`radio-chip ${!audioInfo?.supportsAppIsolation ? 'disabled' : ''}`}>
               <input
                 type="radio"
                 name="audioMode"
@@ -286,6 +319,10 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
             disabled={!canConfirm}
             onClick={() => {
               if (!selectedSource) return;
+              saveCapturePreferences(typeof window !== 'undefined' ? window.localStorage : null, {
+                quality,
+                audioMode,
+              });
               const selectedApp =
                 audioMode === 'app'
                   ? audioInfo?.apps.find((a) => a.index === selectedAppIndex)

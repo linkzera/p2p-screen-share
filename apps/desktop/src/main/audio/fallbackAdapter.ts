@@ -1,8 +1,4 @@
-import type {
-  AudioCaptureAdapter,
-  AudioSourcesInfo,
-  StartAudioCaptureOptions,
-} from './types';
+import type { AudioCaptureAdapter, AudioSourcesInfo, StartAudioCaptureOptions } from './types';
 
 export class FallbackAudioAdapter implements AudioCaptureAdapter {
   async listSources(): Promise<AudioSourcesInfo> {

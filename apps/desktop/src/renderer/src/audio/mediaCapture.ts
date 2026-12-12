@@ -113,7 +113,9 @@ export async function captureMediaStream(
 
     const audioTracks = stream.getAudioTracks();
     if (audioTracks.length === 0) {
-      onAudioError?.('Áudio do sistema não foi capturado pelo Windows (nenhuma faixa de áudio retornada).');
+      onAudioError?.(
+        'Áudio do sistema não foi capturado pelo Windows (nenhuma faixa de áudio retornada).',
+      );
     } else {
       for (const audioTrack of audioTracks) {
         await audioTrack

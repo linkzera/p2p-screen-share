@@ -13,11 +13,7 @@ export interface PcmChunkBatcherOptions {
 
 function isAlignedBufferSilent(buffer: Buffer, threshold: number): boolean {
   const sampleCount = Math.floor(buffer.length / 4);
-  const floats = new Float32Array(
-    buffer.buffer,
-    buffer.byteOffset,
-    sampleCount,
-  );
+  const floats = new Float32Array(buffer.buffer, buffer.byteOffset, sampleCount);
   for (let i = 0; i < floats.length; i++) {
     if (Math.abs(floats[i]!) > threshold) {
       return false;

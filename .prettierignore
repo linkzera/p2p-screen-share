@@ -1,0 +1,8 @@
+node_modules
+dist
+dist-electron
+release
+coverage
+bin
+package-lock.json
+CHANGELOG.md

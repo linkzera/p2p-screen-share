@@ -34,7 +34,15 @@ function findVcvars64() {
   try {
     const installPath = execFileSync(
       vswhere,
-      ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'],
+      [
+        '-latest',
+        '-products',
+        '*',
+        '-requires',
+        'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+        '-property',
+        'installationPath',
+      ],
       { encoding: 'utf8' },
     ).trim();
 

@@ -8,17 +8,26 @@ Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema 
 - `apps/signaling`: servidor WebSocket leve para pareamento de salas multi-transmissão (até 7 participantes simultâneos, onde qualquer participante pode transmitir e assistir aos demais com controle de volume individual).
 - `apps/desktop`: app Electron + React + Vite com captura de vídeo (`desktopCapturer`) e áudio (`pactl`/`parecord` + `AudioWorklet` no Linux).
 
+## Requisitos
+
+- **Node.js >= 20** e npm (o CI e o Docker usam Node 24).
+- Linux: PipeWire (`pw-record`, `pw-dump`, `pw-link`) ou PulseAudio (`pactl`, `parecord`) instalados para captura de áudio — veja Troubleshooting.
+- Windows 10 build 19041+ / 11 para áudio isolado por aplicativo (WASAPI); builds anteriores usam o fallback de áudio do sistema via `display-media`.
+
 ## Como rodar
 
 1. Instale as dependências na raiz:
+
    ```bash
    npm install
    ```
 
 2. Em um terminal, inicie o servidor de sinalização:
+
    ```bash
    npm run dev:signaling
    ```
+
    Por padrão escuta em `ws://0.0.0.0:8787`.
 
 3. Em outro terminal, inicie o aplicativo desktop:
@@ -34,11 +43,55 @@ Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema 
 
 ## Scripts
 
-- `npm test` — executa testes unitários e de integração (`vitest`).
-- `npm run typecheck` — verifica tipos TypeScript em todos os workspaces.
+- `npm test` — testes unitários/de integração (`vitest`) em todos os workspaces.
+- `npm run test:coverage` — testes com relatório e thresholds de cobertura por workspace.
+- `npm run typecheck` — tipos TypeScript em todos os workspaces.
+- `npm run lint` — ESLint (raiz).
+- `npm run format` / `npm run format:check` — Prettier (escrita / verificação).
+- `npm run version:check` — falha se as versões dos pacotes saírem de sincronia (fonte: `apps/desktop/package.json`; sincronize com `npm run version:sync`).
 - `npm run build` — compila `shared`, `signaling` e `desktop`.
 - `npm run dist:linux` — gera o `.AppImage` em `apps/desktop/release/`.
 - `npm run dist:win` — gera o instalador `.exe` (NSIS) e executável portátil em `apps/desktop/release/`.
+
+O CI (`.github/workflows/ci.yml`) roda todos esses gates em push/PR; o workflow de release exige os mesmos gates antes de empacotar.
+
+## Segurança e privacidade
+
+- Salas podem ter **senha opcional**: defina-a ao criar a sala; quem entra precisa informar a mesma senha. Compartilhe código + senha só com quem deve assistir.
+- Prefira servidor **`wss://`** — com `ws://` remoto, nomes e sinalização trafegam em claro (o app avisa na tela inicial).
+- A mídia é WebRTC p2p; o servidor de sinalização em memória não grava nada em disco (reiniciar o servidor zera as salas) e existe um endpoint `GET /healthz`.
+- Releases **não assinados**: o Windows/macOS pode exibir avisos de segurança na instalação.
+- Veja [`SECURITY.md`](SECURITY.md) para reportar vulnerabilidades e [`CONTRIBUTING.md`](CONTRIBUTING.md) para desenvolver.
+
+## Variáveis de ambiente
+
+| Variável                     | Onde                     | Efeito                                                                                                                                                              |
+| ---------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `VITE_SIGNALING_URL`         | build (desktop)          | URL `wss://`/`ws://` padrão do servidor embutida no executável. Releases por tag falham se ela estiver vazia.                                                       |
+| `VITE_ICE_SERVERS`           | build (desktop)          | JSON de ICE servers, ex.: `[{"urls":"turn:turn.exemplo.com:3478","username":"u","credential":"s"}]`. Sem ela, só STUN público (falha atrás de NAT simétrico/CGNAT). No release do GitHub, vem da variável/secret `VITE_ICE_SERVERS` do repositório quando definida. |
+| `PORT` / `HOST`              | signaling                | Porta/host de escuta (padrão `8787` / `0.0.0.0`).                                                                                                                   |
+| `SALINHA_DISABLE_HW_ACCEL=1` | runtime (desktop, Linux) | Desativa aceleração de hardware VA-API.                                                                                                                             |
+
+## Troubleshooting
+
+**Áudio do sistema não aparece (Linux).** Verifique as ferramentas do PipeWire/PulseAudio:
+
+```bash
+which pw-record pw-dump pw-link pactl parecord
+pactl get-default-sink
+```
+
+Sem elas, a captura de áudio fica indisponível (só vídeo). Se você instalou as ferramentas com o app aberto, reinicie o app (a detecção é cacheada por 60 s).
+
+**Participante entra na sala mas o vídeo nunca conecta.** É o caso clássico de NAT simétrico/CGNAT: sem um servidor TURN, o WebRTC não tem como atravessar. Suba um TURN (ex.: coturn), defina `VITE_ICE_SERVERS` no build e confirme que as portas UDP do TURN estão liberadas no firewall. Os dois lados precisam do mesmo TURN para conexão direta.
+
+**“Senha da sala inválida ou ausente”.** A sala foi criada com senha; informe exatamente a mesma no campo “Senha da sala” ao entrar. Senhas não são salvas no histórico local.
+
+**Sala sumiu após reiniciar o servidor.** As salas vivem apenas em memória: reiniciar o servidor as zera. Os clientes reconectam automaticamente e recriam a sala pelo código (com a senha, se houver).
+
+**Windows: áudio isolado indisponível.** Requer Windows 10 build 19041+ / 11. Em builds anteriores, o app cai para o áudio do sistema inteiro via loopback do Electron.
+
+**AppImage não acha ferramentas de áudio do host.** O app limpa `LD_LIBRARY_PATH` injetado pelo AppImage antes de chamar `pactl`/`pw-record`; se mesmo assim falhar, rode com `SALINHA_DISABLE_HW_ACCEL=1` e use “Copiar diagnóstico” na tela inicial para anexar os logs recentes ao reportar o problema.
 
 ## Distribuição e Deploy
 

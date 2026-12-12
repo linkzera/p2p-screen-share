@@ -1,7 +1,8 @@
 {
   "name": "@p2p/desktop",
+  "desktopName": "com.salinha.p2p",
   "version": "0.3.1",
-  "description": "Aplicativo desktop P2P de transmissão de tela com áudio isolado",
+  "description": "Aplicativo desktop P2P de transmiss\u00e3o de tela com \u00e1udio isolado",
   "author": "Salinha P2P",
   "private": true,
   "main": "dist-electron/main/index.js",
@@ -16,12 +17,13 @@
     "dist:mac": "npm run build && electron-builder --mac --publish never",
     "dist:dir": "npm run build && electron-builder --dir",
     "typecheck": "tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage"
   },
   "build": {
     "appId": "com.salinha.p2p",
     "productName": "Salinha P2P",
-    "electronVersion": "35.7.5",
+    "electronVersion": "45.7.0",
     "directories": {
       "output": "release"
     },
@@ -35,7 +37,8 @@
       "target": [
         "AppImage"
       ],
-      "category": "Network"
+      "category": "Network",
+      "syncDesktopName": true
     },
     "win": {
       "target": [
@@ -71,7 +74,8 @@
         "owner": "linkzera",
         "repo": "salinha-p2p-releases"
       }
-    ]
+    ],
+    "executableName": "salinha-p2p"
   },
   "dependencies": {
     "@p2p/shared": "*",
@@ -80,16 +84,22 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@testing-library/react": "^16.3.3",
     "@types/node": "^22.10.2",
     "@types/react": "^19.0.8",
     "@types/react-dom": "^19.0.3",
     "@vitejs/plugin-react": "^4.3.4",
+    "@vitest/coverage-v8": "^5.1.2",
     "concurrently": "^9.1.2",
-    "electron": "35.7.5",
-    "electron-builder": "^25.1.8",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "jsdom": "^27.4.0",
     "typescript": "^5.7.3",
     "vite": "^6.1.0",
-    "vitest": "^3.0.5",
+    "vitest": "^5.1.2",
     "wait-on": "^8.0.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
   }
 }

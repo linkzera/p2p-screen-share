@@ -7,6 +7,12 @@ import type {
 } from '../main/audio/types';
 import type { UpdateStatus } from '../main/updater';
 
+export interface RendererLogEntry {
+  level: 'info' | 'warn' | 'error';
+  scope: string;
+  message: string;
+}
+
 export interface ElectronAPI {
   listVideoSources: () => Promise<VideoSourceItem[]>;
   listAudioSources: () => Promise<AudioSourcesInfo>;
@@ -22,6 +28,7 @@ export interface ElectronAPI {
   openReleasesPage: () => Promise<void>;
   installUpdate: () => Promise<void>;
   onUpdateStatus: (listener: (status: UpdateStatus) => void) => () => void;
+  log: (entry: RendererLogEntry) => void;
 }
 
 const electronAPI: ElectronAPI = {
@@ -51,7 +58,8 @@ const electronAPI: ElectronAPI = {
   checkForUpdates: () => ipcRenderer.invoke('updater:check'),
   getUpdateStatus: () => ipcRenderer.invoke('updater:get-status'),
   getAppVersion: () => ipcRenderer.invoke('app:version'),
-  setBackgroundThrottling: (enabled) => ipcRenderer.invoke('app:set-background-throttling', enabled),
+  setBackgroundThrottling: (enabled) =>
+    ipcRenderer.invoke('app:set-background-throttling', enabled),
   openReleasesPage: () => ipcRenderer.invoke('updater:open-releases'),
   installUpdate: () => ipcRenderer.invoke('updater:install'),
   onUpdateStatus: (listener) => {
@@ -62,6 +70,9 @@ const electronAPI: ElectronAPI = {
     return () => {
       ipcRenderer.removeListener('updater:status', handler);
     };
+  },
+  log: (entry) => {
+    ipcRenderer.send('app:log', entry);
   },
 };
 

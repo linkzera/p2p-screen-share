@@ -53,6 +53,8 @@ describe('findMatchingAppIndex', () => {
     };
 
     expect(findMatchingAppIndex('Custom Window Title', winAudioInfo, 'window:655480:0')).toBe(4120);
-    expect(findMatchingAppIndex('YouTube - Google Chrome', winAudioInfo, 'window:111:0')).toBe(8200);
+    expect(findMatchingAppIndex('YouTube - Google Chrome', winAudioInfo, 'window:111:0')).toBe(
+      8200,
+    );
   });
 });

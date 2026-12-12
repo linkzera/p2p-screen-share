@@ -1,0 +1,75 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { UpdateBanner } from './UpdateBanner';
+
+describe('UpdateBanner', () => {
+  afterEach(() => cleanup());
+  it('renders nothing when idle', () => {
+    const { container } = render(
+      <UpdateBanner
+        status={{ state: 'idle' }}
+        currentVersion="0.3.1"
+        installing={false}
+        onInstall={vi.fn()}
+        onRetry={vi.fn()}
+        onOpenReleases={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(container.textContent).toBe('');
+  });
+
+  it('shows install action when downloaded and wires the click', () => {
+    const onInstall = vi.fn();
+    const { container } = render(
+      <UpdateBanner
+        status={{ state: 'downloaded', version: '0.4.0' }}
+        currentVersion="0.3.1"
+        installing={false}
+        onInstall={onInstall}
+        onRetry={vi.fn()}
+        onOpenReleases={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(container.textContent).toContain('v0.4.0 pronta');
+    fireEvent.click(screen.getByRole('button', { name: /Reiniciar e Atualizar/ }));
+    expect(onInstall).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows retry/manual actions and dismiss only without a known version', () => {
+    const onDismiss = vi.fn();
+    const onRetry = vi.fn();
+    const { rerender } = render(
+      <UpdateBanner
+        status={{ state: 'error', message: 'rede indisponível', manual: true }}
+        currentVersion="0.3.1"
+        installing={false}
+        onInstall={vi.fn()}
+        onRetry={onRetry}
+        onOpenReleases={vi.fn()}
+        onDismiss={onDismiss}
+      />,
+    );
+    expect(screen.getByText(/Erro ao verificar atualizações: rede indisponível/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Tentar novamente' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Fechar' }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <UpdateBanner
+        status={{ state: 'error', message: 'falha no download', version: '0.4.0' }}
+        currentVersion="0.3.1"
+        installing={false}
+        onInstall={vi.fn()}
+        onRetry={vi.fn()}
+        onOpenReleases={vi.fn()}
+        onDismiss={onDismiss}
+      />,
+    );
+    expect(screen.getByText(/falhou ao baixar: falha no download/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Fechar' })).toBeNull();
+  });
+});

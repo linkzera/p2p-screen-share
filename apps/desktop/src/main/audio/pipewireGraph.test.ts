@@ -188,9 +188,7 @@ describe('computeDesiredSystemLinks', () => {
   });
 
   it('returns captureNodeFound: false when capture node or ports are missing', () => {
-    expect(
-      computeDesiredSystemLinks(baseGraph, 'missing-node', () => false),
-    ).toEqual({
+    expect(computeDesiredSystemLinks(baseGraph, 'missing-node', () => false)).toEqual({
       captureNodeFound: false,
       toCreate: [],
       toRemove: [],

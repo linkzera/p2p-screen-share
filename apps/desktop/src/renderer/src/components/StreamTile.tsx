@@ -129,9 +129,7 @@ export const StreamTile = memo(function StreamTile({
         <video ref={videoRef} autoPlay playsInline muted={isLocal || muted} />
         {!stream && <div className="video-placeholder">Conectando à transmissão...</div>}
         {stream && pauseLocalPreview && (
-          <div className="video-placeholder">
-            Prévia local pausada para economizar CPU/GPU
-          </div>
+          <div className="video-placeholder">Prévia local pausada para economizar CPU/GPU</div>
         )}
       </div>
 

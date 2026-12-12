@@ -3,6 +3,12 @@ export const ROOM_CODE_LENGTH = 6;
 export const MIN_ROOM_CODE_LENGTH = 3;
 export const MAX_ROOM_CODE_LENGTH = 20;
 export const MAX_DISPLAY_NAME_LENGTH = 32;
+export const PROTOCOL_VERSION = 1;
+export const MAX_SDP_LENGTH = 64_000;
+export const MAX_ICE_CANDIDATE_LENGTH = 2_048;
+export const MAX_PEER_ID_LENGTH = 128;
+export const MIN_ROOM_PASSWORD_LENGTH = 4;
+export const MAX_ROOM_PASSWORD_LENGTH = 64;
 
 export interface PeerInfo {
   peerId: string;
@@ -23,9 +29,16 @@ export interface IceCandidatePayload {
 }
 
 export type ClientMessage =
-  | { type: 'create-room'; displayName?: string }
-  | { type: 'join-room'; roomCode: string; displayName?: string }
+  | { type: 'create-room'; displayName?: string; password?: string; protocolVersion?: number }
+  | {
+      type: 'join-room';
+      roomCode: string;
+      displayName?: string;
+      password?: string;
+      protocolVersion?: number;
+    }
   | { type: 'stream-state'; isStreaming: boolean }
+  | { type: 'receiver-state'; targetPeerId: string; streamPeerId: string; receiving: boolean }
   | { type: 'offer'; targetPeerId: string; streamPeerId: string; sdp: SessionDescriptionPayload }
   | { type: 'answer'; targetPeerId: string; streamPeerId: string; sdp: SessionDescriptionPayload }
   | {
@@ -37,17 +50,25 @@ export type ClientMessage =
   | { type: 'leave-room' };
 
 export type ServerMessage =
-  | { type: 'room-created'; roomCode: string; peerId: string; displayName: string }
+  | {
+      type: 'room-created';
+      roomCode: string;
+      peerId: string;
+      displayName: string;
+      protocolVersion?: number;
+    }
   | {
       type: 'room-joined';
       roomCode: string;
       peerId: string;
       displayName: string;
       peers: PeerInfo[];
+      protocolVersion?: number;
     }
   | { type: 'peer-joined'; peer: PeerInfo }
   | { type: 'peer-left'; peerId: string }
   | { type: 'peer-stream-state'; peerId: string; isStreaming: boolean }
+  | { type: 'receiver-state'; fromPeerId: string; streamPeerId: string; receiving: boolean }
   | { type: 'offer'; fromPeerId: string; streamPeerId: string; sdp: SessionDescriptionPayload }
   | { type: 'answer'; fromPeerId: string; streamPeerId: string; sdp: SessionDescriptionPayload }
   | {
@@ -66,31 +87,82 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+function isValidId(value: unknown): value is string {
+  return isNonEmptyString(value) && value.length <= MAX_PEER_ID_LENGTH;
+}
+
+/**
+ * Removes control characters and Unicode bidi/format spoofing characters, then
+ * truncates by code point (never splitting a surrogate pair).
+ */
 export function sanitizeDisplayName(name: unknown): string {
   if (typeof name !== 'string') return '';
-  return name.trim().slice(0, MAX_DISPLAY_NAME_LENGTH);
+  const cleaned = [...name]
+    .filter((ch) => {
+      const cp = ch.codePointAt(0) ?? 0;
+      if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return false;
+      if (cp === 0x200e || cp === 0x200f || cp === 0xfeff) return false;
+      if (cp >= 0x202a && cp <= 0x202e) return false;
+      if (cp >= 0x2066 && cp <= 0x2069) return false;
+      return true;
+    })
+    .join('');
+  return [...cleaned.trim()].slice(0, MAX_DISPLAY_NAME_LENGTH).join('');
+}
+
+/** Returns undefined when absent; returns null when present but malformed. */
+function parseProtocolVersion(value: unknown): number | undefined | null {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 9999) {
+    return null;
+  }
+  return value;
+}
+
+/** True when the peer version is absent (legacy) or not newer than we support. */
+export function isSupportedProtocolVersion(version: number | undefined): boolean {
+  return version === undefined || version <= PROTOCOL_VERSION;
+}
+
+function parseOptionalPassword(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length < MIN_ROOM_PASSWORD_LENGTH || trimmed.length > MAX_ROOM_PASSWORD_LENGTH) {
+    return null;
+  }
+  return trimmed;
 }
 
 function isValidPeerInfo(value: unknown): value is PeerInfo {
   return (
     isRecord(value) &&
-    isNonEmptyString(value.peerId) &&
+    isValidId(value.peerId) &&
     isNonEmptyString(value.displayName) &&
+    value.displayName.length <= MAX_DISPLAY_NAME_LENGTH &&
     typeof value.isStreaming === 'boolean'
   );
 }
 
-function isValidSdp(value: unknown, expectedType: 'offer' | 'answer'): value is SessionDescriptionPayload {
+function isValidSdp(
+  value: unknown,
+  expectedType: 'offer' | 'answer',
+): value is SessionDescriptionPayload {
   return (
     isRecord(value) &&
     value.type === expectedType &&
     typeof value.sdp === 'string' &&
-    value.sdp.length > 0
+    value.sdp.length > 0 &&
+    value.sdp.length <= MAX_SDP_LENGTH
   );
 }
 
 function isValidIceCandidate(value: unknown): value is IceCandidatePayload {
-  if (!isRecord(value) || typeof value.candidate !== 'string') {
+  if (
+    !isRecord(value) ||
+    typeof value.candidate !== 'string' ||
+    value.candidate.length > MAX_ICE_CANDIDATE_LENGTH
+  ) {
     return false;
   }
   if (value.sdpMid !== undefined && value.sdpMid !== null && typeof value.sdpMid !== 'string') {
@@ -142,8 +214,17 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       if (parsed.displayName !== undefined && typeof parsed.displayName !== 'string') {
         return null;
       }
+      const password = parseOptionalPassword(parsed.password);
+      if (password === null) return null;
+      const protocolVersion = parseProtocolVersion(parsed.protocolVersion);
+      if (protocolVersion === null) return null;
       const displayName = sanitizeDisplayName(parsed.displayName);
-      return displayName ? { type: 'create-room', displayName } : { type: 'create-room' };
+      return {
+        type: 'create-room',
+        ...(displayName ? { displayName } : {}),
+        ...(password ? { password } : {}),
+        ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+      };
     }
     case 'leave-room':
       return { type: 'leave-room' };
@@ -152,21 +233,44 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       if (parsed.displayName !== undefined && typeof parsed.displayName !== 'string') {
         return null;
       }
+      const password = parseOptionalPassword(parsed.password);
+      if (password === null) return null;
+      const protocolVersion = parseProtocolVersion(parsed.protocolVersion);
+      if (protocolVersion === null) return null;
       const roomCode = normalizeRoomCode(parsed.roomCode);
       if (!isValidRoomCode(roomCode)) return null;
       const displayName = sanitizeDisplayName(parsed.displayName);
-      return displayName
-        ? { type: 'join-room', roomCode, displayName }
-        : { type: 'join-room', roomCode };
+      return {
+        type: 'join-room',
+        roomCode,
+        ...(displayName ? { displayName } : {}),
+        ...(password ? { password } : {}),
+        ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+      };
     }
     case 'stream-state': {
       if (typeof parsed.isStreaming !== 'boolean') return null;
       return { type: 'stream-state', isStreaming: parsed.isStreaming };
     }
+    case 'receiver-state': {
+      if (
+        !isValidId(parsed.targetPeerId) ||
+        !isValidId(parsed.streamPeerId) ||
+        typeof parsed.receiving !== 'boolean'
+      ) {
+        return null;
+      }
+      return {
+        type: 'receiver-state',
+        targetPeerId: parsed.targetPeerId,
+        streamPeerId: parsed.streamPeerId,
+        receiving: parsed.receiving,
+      };
+    }
     case 'offer': {
       if (
-        !isNonEmptyString(parsed.targetPeerId) ||
-        !isNonEmptyString(parsed.streamPeerId) ||
+        !isValidId(parsed.targetPeerId) ||
+        !isValidId(parsed.streamPeerId) ||
         !isValidSdp(parsed.sdp, 'offer')
       ) {
         return null;
@@ -180,8 +284,8 @@ export function parseClientMessage(raw: string): ClientMessage | null {
     }
     case 'answer': {
       if (
-        !isNonEmptyString(parsed.targetPeerId) ||
-        !isNonEmptyString(parsed.streamPeerId) ||
+        !isValidId(parsed.targetPeerId) ||
+        !isValidId(parsed.streamPeerId) ||
         !isValidSdp(parsed.sdp, 'answer')
       ) {
         return null;
@@ -195,8 +299,8 @@ export function parseClientMessage(raw: string): ClientMessage | null {
     }
     case 'ice-candidate': {
       if (
-        !isNonEmptyString(parsed.targetPeerId) ||
-        !isNonEmptyString(parsed.streamPeerId) ||
+        !isValidId(parsed.targetPeerId) ||
+        !isValidId(parsed.streamPeerId) ||
         !isValidIceCandidate(parsed.candidate)
       ) {
         return null;
@@ -230,52 +334,75 @@ export function parseServerMessage(raw: string): ServerMessage | null {
   }
 
   switch (parsed.type) {
-    case 'room-created':
+    case 'room-created': {
       if (
         !isNonEmptyString(parsed.roomCode) ||
-        !isNonEmptyString(parsed.peerId) ||
+        !isValidId(parsed.peerId) ||
         !isNonEmptyString(parsed.displayName)
       ) {
         return null;
       }
+      const protocolVersion = parseProtocolVersion(parsed.protocolVersion);
+      if (protocolVersion === null) return null;
       return {
         type: 'room-created',
         roomCode: parsed.roomCode,
         peerId: parsed.peerId,
         displayName: parsed.displayName,
+        ...(protocolVersion !== undefined ? { protocolVersion } : {}),
       };
-    case 'room-joined':
+    }
+    case 'room-joined': {
       if (
         !isNonEmptyString(parsed.roomCode) ||
-        !isNonEmptyString(parsed.peerId) ||
+        !isValidId(parsed.peerId) ||
         !isNonEmptyString(parsed.displayName) ||
         !Array.isArray(parsed.peers) ||
+        parsed.peers.length > MAX_PARTICIPANTS ||
         !parsed.peers.every(isValidPeerInfo)
       ) {
         return null;
       }
+      const protocolVersion = parseProtocolVersion(parsed.protocolVersion);
+      if (protocolVersion === null) return null;
       return {
         type: 'room-joined',
         roomCode: parsed.roomCode,
         peerId: parsed.peerId,
         displayName: parsed.displayName,
         peers: parsed.peers,
+        ...(protocolVersion !== undefined ? { protocolVersion } : {}),
       };
+    }
     case 'peer-joined':
       if (!isValidPeerInfo(parsed.peer)) return null;
       return { type: 'peer-joined', peer: parsed.peer };
     case 'peer-left':
-      if (!isNonEmptyString(parsed.peerId)) return null;
+      if (!isValidId(parsed.peerId)) return null;
       return { type: 'peer-left', peerId: parsed.peerId };
     case 'peer-stream-state':
-      if (!isNonEmptyString(parsed.peerId) || typeof parsed.isStreaming !== 'boolean') {
+      if (!isValidId(parsed.peerId) || typeof parsed.isStreaming !== 'boolean') {
         return null;
       }
       return { type: 'peer-stream-state', peerId: parsed.peerId, isStreaming: parsed.isStreaming };
+    case 'receiver-state':
+      if (
+        !isValidId(parsed.fromPeerId) ||
+        !isValidId(parsed.streamPeerId) ||
+        typeof parsed.receiving !== 'boolean'
+      ) {
+        return null;
+      }
+      return {
+        type: 'receiver-state',
+        fromPeerId: parsed.fromPeerId,
+        streamPeerId: parsed.streamPeerId,
+        receiving: parsed.receiving,
+      };
     case 'offer':
       if (
-        !isNonEmptyString(parsed.fromPeerId) ||
-        !isNonEmptyString(parsed.streamPeerId) ||
+        !isValidId(parsed.fromPeerId) ||
+        !isValidId(parsed.streamPeerId) ||
         !isValidSdp(parsed.sdp, 'offer')
       ) {
         return null;
@@ -288,8 +415,8 @@ export function parseServerMessage(raw: string): ServerMessage | null {
       };
     case 'answer':
       if (
-        !isNonEmptyString(parsed.fromPeerId) ||
-        !isNonEmptyString(parsed.streamPeerId) ||
+        !isValidId(parsed.fromPeerId) ||
+        !isValidId(parsed.streamPeerId) ||
         !isValidSdp(parsed.sdp, 'answer')
       ) {
         return null;
@@ -302,8 +429,8 @@ export function parseServerMessage(raw: string): ServerMessage | null {
       };
     case 'ice-candidate':
       if (
-        !isNonEmptyString(parsed.fromPeerId) ||
-        !isNonEmptyString(parsed.streamPeerId) ||
+        !isValidId(parsed.fromPeerId) ||
+        !isValidId(parsed.streamPeerId) ||
         !isValidIceCandidate(parsed.candidate)
       ) {
         return null;
@@ -315,7 +442,14 @@ export function parseServerMessage(raw: string): ServerMessage | null {
         candidate: parsed.candidate,
       };
     case 'error':
-      if (!isNonEmptyString(parsed.code) || !isNonEmptyString(parsed.message)) return null;
+      if (
+        !isNonEmptyString(parsed.code) ||
+        parsed.code.length > 64 ||
+        !isNonEmptyString(parsed.message) ||
+        parsed.message.length > 512
+      ) {
+        return null;
+      }
       return { type: 'error', code: parsed.code, message: parsed.message };
     default:
       return null;

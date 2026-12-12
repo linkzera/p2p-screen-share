@@ -1,9 +1,5 @@
 import type { UpdateStatus } from '../../../main/updater';
-import {
-  clampPercent,
-  formatTransferProgress,
-  shouldShowUpdateBanner,
-} from './updateFormat';
+import { clampPercent, formatTransferProgress, shouldShowUpdateBanner } from './updateFormat';
 
 interface UpdateBannerProps {
   status: UpdateStatus;

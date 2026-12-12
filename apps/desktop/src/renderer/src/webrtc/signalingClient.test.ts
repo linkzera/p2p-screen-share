@@ -75,7 +75,11 @@ describe('SignalingClient', () => {
   });
 
   it('reconnects with exponential backoff after unexpected disconnect and resets on success', async () => {
-    const client = new SignalingClient({ baseReconnectDelayMs: 1000, maxReconnectDelayMs: 3000 });
+    const client = new SignalingClient({
+      baseReconnectDelayMs: 1000,
+      maxReconnectDelayMs: 3000,
+      random: () => 1,
+    });
     const onClose = vi.fn();
     const onReconnecting = vi.fn();
     const onReconnect = vi.fn();
@@ -144,5 +148,68 @@ describe('SignalingClient', () => {
     expect(MockWebSocket.instances).toHaveLength(1);
     expect(onReconnect).not.toHaveBeenCalled();
     expect(client.isConnected()).toBe(false);
+  });
+
+  it('applies jitter so the first reconnect delay lands in [cap/2, cap]', async () => {
+    const client = new SignalingClient({
+      baseReconnectDelayMs: 1000,
+      maxReconnectDelayMs: 5000,
+      random: () => 0,
+    });
+    const onReconnecting = vi.fn();
+    client.onReconnecting(onReconnecting);
+
+    const connectPromise = client.connect('ws://localhost:8787');
+    MockWebSocket.instances[0]!.simulateOpen();
+    await connectPromise;
+
+    MockWebSocket.instances[0]!.simulateClose();
+    expect(onReconnecting).toHaveBeenCalledWith(1, 500);
+    client.disconnect();
+  });
+
+  it('rejects the pending connect promise when disconnecting while connecting', async () => {
+    const client = new SignalingClient();
+    const connectPromise = client.connect('ws://localhost:8787');
+    client.disconnect();
+    await expect(connectPromise).rejects.toThrow(/cancelada|substituída/);
+  });
+
+  it('rejects invalid signaling urls without opening a socket', async () => {
+    const client = new SignalingClient();
+    await expect(client.connect('http://localhost:8787')).rejects.toThrow(/inválida/);
+    await expect(client.connect('ws://user:pass@example.com')).rejects.toThrow(/inválida/);
+    expect(MockWebSocket.instances).toHaveLength(0);
+  });
+
+  it('rejects the first connect when a second connect supersedes it', async () => {
+    const client = new SignalingClient({ random: () => 1 });
+    const first = client.connect('ws://localhost:8787');
+    const second = client.connect('ws://localhost:8787');
+    await expect(first).rejects.toThrow(/substituída|cancelada/);
+
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    await second;
+    expect(client.isConnected()).toBe(true);
+  });
+
+  it('isolates a throwing message listener from the others', async () => {
+    const client = new SignalingClient();
+    const good = vi.fn();
+    client.onMessage(() => {
+      throw new Error('boom');
+    });
+    client.onMessage(good);
+
+    const connectPromise = client.connect('ws://localhost:8787');
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    await connectPromise;
+
+    ws.onmessage?.({
+      data: JSON.stringify({ type: 'peer-left', peerId: 'peer-1' }),
+    });
+    expect(good).toHaveBeenCalledTimes(1);
   });
 });

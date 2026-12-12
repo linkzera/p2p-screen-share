@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import { app } from 'electron';
+import { CaptureWatchdog, appendBoundedStderr } from './captureWatchdog';
 import { ECHO_EXCLUDED_APP_TOKENS, isEchoExcludedApp } from './excludedApps';
 import type {
   AppAudioSource,
@@ -16,6 +17,9 @@ import type {
 const execFileAsync = promisify(execFile);
 
 export const MIN_PROCESS_LOOPBACK_BUILD = 19041;
+export const MAX_WINDOWS_RECONNECT_ATTEMPTS = 3;
+export const WINDOWS_RECONNECT_DELAY_MS = 500;
+export const WINDOWS_CAPTURE_STALL_MS = 15_000;
 
 export function parseWindowsBuildNumber(release: string): number | null {
   const match = /^\d+\.\d+\.(\d+)/.exec(release.trim());
@@ -49,16 +53,24 @@ export function parseWindowsAudioApps(stdout: string): AppAudioSource[] {
   for (const item of parsed) {
     if (typeof item !== 'object' || item === null) continue;
     const record = item as Record<string, unknown>;
-    const index = typeof record.index === 'number' && Number.isInteger(record.index) ? record.index : null;
-    const appName = typeof record.appName === 'string' && record.appName.trim().length > 0
-      ? record.appName.trim()
-      : null;
+    const index =
+      typeof record.index === 'number' && Number.isInteger(record.index) ? record.index : null;
+    const appName =
+      typeof record.appName === 'string' && record.appName.trim().length > 0
+        ? record.appName.trim()
+        : null;
 
     if (index === null || index <= 0 || !appName) continue;
 
     const mediaName = typeof record.mediaName === 'string' ? record.mediaName.trim() : '';
-    const pid = typeof record.pid === 'string' && record.pid.trim().length > 0 ? record.pid.trim() : String(index);
-    const binary = typeof record.binary === 'string' && record.binary.trim().length > 0 ? record.binary.trim() : null;
+    const pid =
+      typeof record.pid === 'string' && record.pid.trim().length > 0
+        ? record.pid.trim()
+        : String(index);
+    const binary =
+      typeof record.binary === 'string' && record.binary.trim().length > 0
+        ? record.binary.trim()
+        : null;
     const hwnds = Array.isArray(record.hwnds)
       ? record.hwnds.filter((h): h is string => typeof h === 'string' && /^\d+$/.test(h))
       : undefined;
@@ -106,7 +118,9 @@ export function buildWindowsCaptureArgs(
     return ['--capture-hwnd', hwnd];
   }
 
-  throw new Error('Nenhum aplicativo ou janela válido selecionado para captura de áudio no Windows.');
+  throw new Error(
+    'Nenhum aplicativo ou janela válido selecionado para captura de áudio no Windows.',
+  );
 }
 
 function resolveDefaultHelperPath(): string {
@@ -119,6 +133,8 @@ function resolveDefaultHelperPath(): string {
 export class WindowsWasapiAudioAdapter implements AudioCaptureAdapter {
   private activeProcess: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
   private captureGeneration = 0;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private watchdog: CaptureWatchdog | null = null;
 
   constructor(private readonly helperPathOverride?: string) {}
 
@@ -190,6 +206,16 @@ export class WindowsWasapiAudioAdapter implements AudioCaptureAdapter {
       );
     }
 
+    this.spawnCaptureProcess(options, onChunk, onError, generation, 0);
+  }
+
+  private spawnCaptureProcess(
+    options: StartAudioCaptureOptions,
+    onChunk: (pcmChunk: Buffer) => void,
+    onError: (err: Error) => void,
+    generation: number,
+    retryCount: number,
+  ): void {
     const helperPath = this.getHelperPath();
     const args = buildWindowsCaptureArgs(options, process.pid);
 
@@ -199,18 +225,38 @@ export class WindowsWasapiAudioAdapter implements AudioCaptureAdapter {
     });
     this.activeProcess = child;
 
+    const watchdog = new CaptureWatchdog({
+      stallMs: WINDOWS_CAPTURE_STALL_MS,
+      onStall: () => {
+        if (this.activeProcess === child && generation === this.captureGeneration) {
+          onError(new Error('win-audio-capture parou de enviar áudio (timeout de captura).'));
+          try {
+            child.kill();
+          } catch {
+            // Process already gone.
+          }
+        }
+      },
+    });
+    this.watchdog = watchdog;
+    watchdog.start();
+
+    let currentRetryCount = retryCount;
     child.stdout.on('data', (chunk: Buffer) => {
       if (this.activeProcess === child && generation === this.captureGeneration) {
+        currentRetryCount = 0;
+        watchdog.touch();
         onChunk(chunk);
       }
     });
 
     let stderrBuffer = '';
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrBuffer += chunk.toString('utf8');
+      stderrBuffer = appendBoundedStderr(stderrBuffer, chunk.toString('utf8'));
     });
 
     child.on('error', (err) => {
+      watchdog.stop();
       if (this.activeProcess === child && generation === this.captureGeneration) {
         this.activeProcess = null;
         onError(err);
@@ -218,12 +264,32 @@ export class WindowsWasapiAudioAdapter implements AudioCaptureAdapter {
     });
 
     child.on('exit', (code, signal) => {
+      watchdog.stop();
       if (this.activeProcess !== child || generation !== this.captureGeneration) {
         return;
       }
       this.activeProcess = null;
 
       if (signal === 'SIGTERM' || signal === 'SIGKILL') {
+        return;
+      }
+
+      // Mirror the Linux adapter: briefly retry respawning the helper before
+      // surfacing the failure, so transient helper exits do not kill the stream.
+      if (currentRetryCount < MAX_WINDOWS_RECONNECT_ATTEMPTS) {
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          if (generation !== this.captureGeneration) return;
+          if (!this.canUseProcessLoopback()) {
+            onError(
+              new Error(
+                'win-audio-capture não está mais disponível para reconectar a captura de áudio.',
+              ),
+            );
+            return;
+          }
+          this.spawnCaptureProcess(options, onChunk, onError, generation, currentRetryCount + 1);
+        }, WINDOWS_RECONNECT_DELAY_MS);
         return;
       }
 
@@ -238,12 +304,20 @@ export class WindowsWasapiAudioAdapter implements AudioCaptureAdapter {
         );
       } else if (options.mode === 'app') {
         onError(new Error('O fluxo de áudio da janela/aplicativo selecionado foi encerrado.'));
+      } else {
+        onError(new Error('win-audio-capture encerrou inesperadamente.'));
       }
     });
   }
 
   async stopCapture(): Promise<void> {
     this.captureGeneration++;
+    this.watchdog?.stop();
+    this.watchdog = null;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
 
     const proc = this.activeProcess;
     this.activeProcess = null;

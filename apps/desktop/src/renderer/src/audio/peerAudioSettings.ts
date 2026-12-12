@@ -24,10 +24,7 @@ export function normalizePeerAudioKey(displayName: string): string {
   return displayName.trim().toLowerCase();
 }
 
-export function getPeerAudioSetting(
-  map: PeerAudioSettingsMap,
-  peerId: string,
-): PeerAudioSetting {
+export function getPeerAudioSetting(map: PeerAudioSettingsMap, peerId: string): PeerAudioSetting {
   return map[peerId] ?? DEFAULT_PEER_AUDIO_SETTING;
 }
 

@@ -1,38 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   MAX_DISPLAY_NAME_LENGTH,
   MAX_ROOM_CODE_LENGTH,
+  MAX_ROOM_PASSWORD_LENGTH,
   MIN_ROOM_CODE_LENGTH,
+  MIN_ROOM_PASSWORD_LENGTH,
+  PROTOCOL_VERSION,
   isValidRoomCode,
   normalizeRoomCode,
   sanitizeDisplayName,
-  type PeerInfo,
 } from '@p2p/shared';
-import { captureMediaStream, type CaptureSelection, type QualityPreset } from './audio/mediaCapture';
-import type { PcmAudioStreamHandle } from './audio/pcmAudioStream';
-import {
-  loadSavedPeerAudioSettings,
-  removePeerAudioSetting,
-  resolvePeerAudioSetting,
-  saveSavedPeerAudioSettings,
-  setPeerVolume,
-  togglePeerMute,
-  upsertSavedPeerAudioSetting,
-  type PeerAudioSettingsMap,
-} from './audio/peerAudioSettings';
+import type { CaptureSelection } from './audio/mediaCapture';
+import { resolvePeerAudioSetting } from './audio/peerAudioSettings';
+import { copyTextToClipboard } from './clipboard';
 import { SourcePickerModal } from './components/SourcePickerModal';
 import { StreamTile } from './components/StreamTile';
 import { UpdateBanner } from './components/UpdateBanner';
-import { RoomPeerManager } from './webrtc/peerManager';
-import { SignalingClient } from './webrtc/signalingClient';
-import {
-  hideStream,
-  isStreamHidden,
-  partitionStreamsByVisibility,
-  showStream,
-  syncRemoteStreamTracks,
-} from './webrtc/streamVisibility';
-import type { UpdateStatus } from '../../main/updater';
+import { useRoomSession } from './hooks/useRoomSession';
+import { useUpdateStatus } from './hooks/useUpdateStatus';
+import { buildDiagnosticsText, logRenderer } from './log';
 import {
   MAX_ROOM_HISTORY,
   MAX_SIGNALING_HISTORY,
@@ -42,23 +28,54 @@ import {
   clearHistory,
   loadDisplayName,
   loadHistory,
-  saveDisplayName,
+  resolveInitialSignalingUrl,
   saveHistory,
 } from './storage/history';
+import { isStreamHidden, partitionStreamsByVisibility } from './webrtc/streamVisibility';
+import { parseSignalingUrl } from './webrtc/signalingUrl';
 
 type PickerIntent = 'create-and-stream' | 'in-room-stream';
 
-function formatAudioLabel(selection: CaptureSelection): string {
-  if (selection.audioMode === 'none') return 'Sem áudio';
-  if (selection.audioMode === 'system') return 'Áudio: Sistema';
-  return `Áudio: ${selection.appName || `App #${selection.appIndex}`}`;
-}
-
 export function App() {
-  const [inRoom, setInRoom] = useState(false);
-  const [isLocalStreaming, setIsLocalStreaming] = useState(false);
-  const [localPeerId, setLocalPeerId] = useState('');
-  const [localDisplayName, setLocalDisplayName] = useState('');
+  const recordSignalingUrl = useCallback((url: string) => {
+    setSignalingHistory((prev) => {
+      const next = addToHistory(prev, url, MAX_SIGNALING_HISTORY);
+      saveHistory(window.localStorage, SIGNALING_URLS_KEY, next);
+      return next;
+    });
+  }, []);
+
+  const session = useRoomSession({ recordSignalingUrl });
+  const {
+    inRoom,
+    isLocalStreaming,
+    localPeerId,
+    localDisplayName,
+    activeRoomCode,
+    connectionState,
+    isSignalingConnected,
+    error,
+    setError,
+    activeAudioLabel,
+    localStream,
+    peers,
+    remoteStreams,
+    remoteConnectionStates,
+    peerAudioSettings,
+    savedPeerAudioSettings,
+    hiddenStreamIds,
+    focusedStreamId,
+  } = session;
+
+  const {
+    updateStatus,
+    appVersion,
+    installingUpdate,
+    checkForUpdates,
+    installUpdate,
+    dismissUpdate,
+  } = useUpdateStatus(session.cleanupSession);
+
   const [displayNameInput, setDisplayNameInput] = useState(() =>
     loadDisplayName(window.localStorage),
   );
@@ -68,132 +85,23 @@ export function App() {
   const [roomHistory, setRoomHistory] = useState<string[]>(() =>
     loadHistory(window.localStorage, ROOM_CODES_KEY),
   );
-  const [signalingUrl, setSignalingUrl] = useState(() => {
-    const saved = loadHistory(window.localStorage, SIGNALING_URLS_KEY);
-    return saved[0] || import.meta.env.VITE_SIGNALING_URL || 'ws://localhost:8787';
-  });
+  const [signalingUrl, setSignalingUrl] = useState(() =>
+    resolveInitialSignalingUrl(
+      loadHistory(window.localStorage, SIGNALING_URLS_KEY),
+      import.meta.env.VITE_SIGNALING_URL,
+    ),
+  );
   const [roomCodeInput, setRoomCodeInput] = useState(() => {
     const saved = loadHistory(window.localStorage, ROOM_CODES_KEY);
     return saved[0] || '';
   });
-  const [activeRoomCode, setActiveRoomCode] = useState('');
-  const [connectionState, setConnectionState] = useState<string>('Desconectado');
-  const [isSignalingConnected, setIsSignalingConnected] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [roomPasswordInput, setRoomPasswordInput] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [activeAudioLabel, setActiveAudioLabel] = useState<string>('');
-  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
-  const [peers, setPeers] = useState<PeerInfo[]>([]);
-  const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
-  const [remoteConnectionStates, setRemoteConnectionStates] = useState<Record<string, string>>({});
-  const [peerAudioSettings, setPeerAudioSettings] = useState<PeerAudioSettingsMap>({});
-  const [savedPeerAudioSettings, setSavedPeerAudioSettings] = useState<PeerAudioSettingsMap>(() =>
-    loadSavedPeerAudioSettings(window.localStorage),
-  );
-  const [hiddenStreamIds, setHiddenStreamIds] = useState<string[]>([]);
-  const [focusedStreamId, setFocusedStreamId] = useState<string | null>(null);
-  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>({ state: 'idle' });
-  const [appVersion, setAppVersion] = useState<string>('');
-  const [installingUpdate, setInstallingUpdate] = useState<boolean>(false);
+  const [copiedDiagnostics, setCopiedDiagnostics] = useState(false);
+  const [isConnecting, setIsConnecting] = useState(false);
 
-  const inRoomRef = useRef(inRoom);
-  inRoomRef.current = inRoom;
-  const activeRoomCodeRef = useRef(activeRoomCode);
-  activeRoomCodeRef.current = activeRoomCode;
-  const localDisplayNameRef = useRef(localDisplayName);
-  localDisplayNameRef.current = localDisplayName;
-  const isReconnectingRef = useRef(false);
-  const isLocalStreamingRef = useRef(isLocalStreaming);
-  isLocalStreamingRef.current = isLocalStreaming;
-  const localStreamRef = useRef<MediaStream | null>(localStream);
-  localStreamRef.current = localStream;
-  const audioHandleRef = useRef<PcmAudioStreamHandle | null>(null);
-  const signalingRef = useRef<SignalingClient | null>(null);
-  const peerManagerRef = useRef<RoomPeerManager | null>(null);
   const pickerIntentRef = useRef<PickerIntent>('create-and-stream');
-  const activeQualityRef = useRef<QualityPreset>('720p30');
-  const peersRef = useRef(peers);
-  peersRef.current = peers;
-  const peerAudioSettingsRef = useRef(peerAudioSettings);
-  peerAudioSettingsRef.current = peerAudioSettings;
-  const savedPeerAudioSettingsRef = useRef(savedPeerAudioSettings);
-  savedPeerAudioSettingsRef.current = savedPeerAudioSettings;
-
-  const stopLocalMedia = useCallback(async () => {
-    if (audioHandleRef.current) {
-      await audioHandleRef.current.stop();
-      audioHandleRef.current = null;
-    }
-    if (localStreamRef.current) {
-      for (const track of localStreamRef.current.getTracks()) {
-        track.stop();
-      }
-      localStreamRef.current = null;
-    }
-    setLocalStream(null);
-    setActiveAudioLabel('');
-  }, []);
-
-  const cleanupSession = useCallback(async () => {
-    peerManagerRef.current?.closeAll();
-    peerManagerRef.current = null;
-    signalingRef.current?.disconnect();
-    signalingRef.current = null;
-    await stopLocalMedia();
-    setInRoom(false);
-    setIsLocalStreaming(false);
-    setLocalPeerId('');
-    setLocalDisplayName('');
-    setActiveRoomCode('');
-    setPeers([]);
-    setRemoteStreams({});
-    setRemoteConnectionStates({});
-    setPeerAudioSettings({});
-    setHiddenStreamIds([]);
-    setFocusedStreamId(null);
-    setIsSignalingConnected(false);
-    isReconnectingRef.current = false;
-    setConnectionState('Desconectado');
-  }, [stopLocalMedia]);
-
-  useEffect(() => {
-    void window.electronAPI.setBackgroundThrottling?.(!(inRoom || isLocalStreaming)).catch(() => {});
-  }, [inRoom, isLocalStreaming]);
-
-  useEffect(() => {
-    const unsubscribe = window.electronAPI.onUpdateStatus((status) => {
-      setUpdateStatus(status);
-    });
-    void window.electronAPI.getUpdateStatus().then(setUpdateStatus).catch(() => {});
-    void window.electronAPI.getAppVersion().then(setAppVersion).catch(() => {});
-    return () => {
-      unsubscribe();
-      void cleanupSession();
-    };
-  }, [cleanupSession]);
-
-  useEffect(() => {
-    if (updateStatus.state !== 'not-available' || !updateStatus.manual) return;
-    const timer = setTimeout(() => {
-      setUpdateStatus((prev) =>
-        prev.state === 'not-available' && prev.manual ? { state: 'idle' } : prev,
-      );
-    }, 5000);
-    return () => clearTimeout(timer);
-  }, [updateStatus]);
-
-  useEffect(() => {
-    syncRemoteStreamTracks(remoteStreams, hiddenStreamIds);
-  }, [remoteStreams, hiddenStreamIds]);
-
-  const recordSignalingUrl = useCallback((url: string) => {
-    setSignalingHistory((prev) => {
-      const next = addToHistory(prev, url, MAX_SIGNALING_HISTORY);
-      saveHistory(window.localStorage, SIGNALING_URLS_KEY, next);
-      return next;
-    });
-  }, []);
 
   const recordRoomCode = useCallback((code: string) => {
     setRoomHistory((prev) => {
@@ -203,280 +111,122 @@ export function App() {
     });
   }, []);
 
-  const startCaptureWithSelection = async (selection: CaptureSelection): Promise<MediaStream> => {
-    await stopLocalMedia();
-
-    const { stream, audioHandle } = await captureMediaStream(selection, {
-      onAudioError: (msg) => setError(`Áudio: ${msg}`),
-    });
-
-    audioHandleRef.current = audioHandle;
-    localStreamRef.current = stream;
-    setLocalStream(stream);
-    setActiveAudioLabel(formatAudioLabel(selection));
-    return stream;
+  /** Returns trimmed password, undefined when empty, or null when invalid (error already set). */
+  const validatedRoomPassword = (): string | undefined | null => {
+    const trimmed = roomPasswordInput.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.length < MIN_ROOM_PASSWORD_LENGTH || trimmed.length > MAX_ROOM_PASSWORD_LENGTH) {
+      const message = `Senha da sala deve ter de ${MIN_ROOM_PASSWORD_LENGTH} a ${MAX_ROOM_PASSWORD_LENGTH} caracteres.`;
+      logRenderer('warn', 'ui', message);
+      setError(message);
+      return null;
+    }
+    return trimmed;
   };
 
-  const createRoomPeerManager = useCallback(
-    (client: SignalingClient, peerId: string): RoomPeerManager => {
-      return new RoomPeerManager(client, peerId, {
-        onRemoteStream: (remotePeerId, stream) => {
-          setRemoteStreams((prev) => ({ ...prev, [remotePeerId]: stream }));
-        },
-        onRemoteStreamRemoved: (remotePeerId) => {
-          setRemoteStreams((prev) => {
-            if (!(remotePeerId in prev)) return prev;
-            const { [remotePeerId]: _, ...rest } = prev;
-            return rest;
-          });
-          setRemoteConnectionStates((prev) => {
-            if (!(remotePeerId in prev)) return prev;
-            const { [remotePeerId]: _, ...rest } = prev;
-            return rest;
-          });
-          setFocusedStreamId((prev) => (prev === remotePeerId ? null : prev));
-        },
-        onInboundStateChange: (remotePeerId, state) => {
-          setRemoteConnectionStates((prev) => ({ ...prev, [remotePeerId]: state }));
-        },
-      });
-    },
-    [],
-  );
+  const createRoomMessage = (password: string | undefined, displayName: string) => ({
+    type: 'create-room' as const,
+    ...(displayName ? { displayName } : {}),
+    ...(password ? { password } : {}),
+    protocolVersion: PROTOCOL_VERSION,
+  });
 
-  const connectAndSetupRoom = useCallback(
-    async (
-      onConnected: (client: SignalingClient) => void,
-      initialStream: MediaStream | null,
-    ): Promise<void> => {
-      const trimmedUrl = signalingUrl.trim();
-      const client = new SignalingClient();
-      await client.connect(trimmedUrl);
-      setIsSignalingConnected(true);
-      recordSignalingUrl(trimmedUrl);
-      signalingRef.current = client;
-
-      const sanitizedName = sanitizeDisplayName(displayNameInput);
-      saveDisplayName(window.localStorage, sanitizedName);
-
-      client.onMessage((msg) => {
-        switch (msg.type) {
-          case 'room-created': {
-            const manager = createRoomPeerManager(client, msg.peerId);
-            peerManagerRef.current = manager;
-            setLocalPeerId(msg.peerId);
-            setLocalDisplayName(msg.displayName);
-            setActiveRoomCode(msg.roomCode);
-            setPeers([]);
-            setInRoom(true);
-            setIsSignalingConnected(true);
-            setConnectionState('Na sala (P2P)');
-
-            if (initialStream) {
-              manager.setLocalStream(initialStream, activeQualityRef.current);
-              setIsLocalStreaming(true);
-              client.send({ type: 'stream-state', isStreaming: true });
-            } else {
-              setIsLocalStreaming(false);
-            }
-            break;
-          }
-          case 'room-joined': {
-            peerManagerRef.current?.closeAll();
-            const manager = createRoomPeerManager(client, msg.peerId);
-            peerManagerRef.current = manager;
-            manager.setInitialPeers(msg.peers.map((p) => p.peerId));
-            setLocalPeerId(msg.peerId);
-            setLocalDisplayName(msg.displayName);
-            setActiveRoomCode(msg.roomCode);
-            setPeers(msg.peers);
-            setRemoteStreams({});
-            setRemoteConnectionStates({});
-            const peerIdSet = new Set(msg.peers.map((p) => p.peerId));
-            setHiddenStreamIds((prev) => prev.filter((id) => id === 'local' || peerIdSet.has(id)));
-            setInRoom(true);
-            setIsSignalingConnected(true);
-            isReconnectingRef.current = false;
-            setError(null);
-            setConnectionState('Na sala (P2P)');
-
-            const activeLocalStream = localStreamRef.current;
-            const hasLiveLocalStream =
-              isLocalStreamingRef.current &&
-              activeLocalStream !== null &&
-              activeLocalStream.getTracks().some((t) => t.readyState === 'live');
-            if (hasLiveLocalStream) {
-              manager.setLocalStream(activeLocalStream, activeQualityRef.current);
-              setIsLocalStreaming(true);
-              client.send({ type: 'stream-state', isStreaming: true });
-            } else {
-              setIsLocalStreaming(false);
-            }
-            break;
-          }
-          case 'peer-joined': {
-            setPeers((prev) => {
-              const filtered = prev.filter((p) => p.peerId !== msg.peer.peerId);
-              return [...filtered, msg.peer];
-            });
-            peerManagerRef.current?.handlePeerJoined(msg.peer.peerId);
-            break;
-          }
-          case 'peer-left': {
-            setPeers((prev) => prev.filter((p) => p.peerId !== msg.peerId));
-            setPeerAudioSettings((prev) => removePeerAudioSetting(prev, msg.peerId));
-            setHiddenStreamIds((prev) => showStream(prev, msg.peerId));
-            peerManagerRef.current?.handlePeerLeft(msg.peerId);
-            break;
-          }
-          case 'peer-stream-state': {
-            setPeers((prev) =>
-              prev.map((p) =>
-                p.peerId === msg.peerId ? { ...p, isStreaming: msg.isStreaming } : p,
-              ),
-            );
-            if (!msg.isStreaming) {
-              peerManagerRef.current?.handlePeerStreamStopped(msg.peerId);
-            }
-            break;
-          }
-          case 'offer':
-            void peerManagerRef.current?.handleOffer(msg.fromPeerId, msg.streamPeerId, msg.sdp);
-            break;
-          case 'answer':
-            void peerManagerRef.current?.handleAnswer(msg.fromPeerId, msg.streamPeerId, msg.sdp);
-            break;
-          case 'ice-candidate':
-            void peerManagerRef.current?.handleIceCandidate(
-              msg.fromPeerId,
-              msg.streamPeerId,
-              msg.candidate,
-            );
-            break;
-          case 'error':
-            if (isReconnectingRef.current && msg.code === 'ROOM_NOT_FOUND') {
-              isReconnectingRef.current = false;
-              setIsSignalingConnected(false);
-              setConnectionState('Sala encerrada no servidor');
-              setError(
-                'A sala não existe mais no servidor (ele pode ter reiniciado). Saia e crie uma nova sala.',
-              );
-            } else {
-              setError(msg.message);
-              if (!inRoomRef.current) {
-                void cleanupSession();
-              }
-            }
-            break;
-        }
-      });
-
-      client.onClose(() => {
-        setIsSignalingConnected(false);
-        setConnectionState('Sinalização desconectada');
-      });
-
-      client.onReconnecting((attempt) => {
-        isReconnectingRef.current = true;
-        setIsSignalingConnected(false);
-        setConnectionState(
-          attempt > 1
-            ? `Reconectando sinalização (${attempt})...`
-            : 'Reconectando sinalização...',
-        );
-      });
-
-      client.onReconnect(() => {
-        if (inRoomRef.current && activeRoomCodeRef.current) {
-          const name = localDisplayNameRef.current;
-          try {
-            client.send(
-              name
-                ? { type: 'join-room', roomCode: activeRoomCodeRef.current, displayName: name }
-                : { type: 'join-room', roomCode: activeRoomCodeRef.current },
-            );
-          } catch {
-            // Ignore transient send error; close/reconnect handlers will retry if needed
-          }
-          return;
-        }
-        setIsSignalingConnected(true);
-      });
-
-      onConnected(client);
-    },
-    [
-      cleanupSession,
-      createRoomPeerManager,
-      displayNameInput,
-      recordSignalingUrl,
-      signalingUrl,
-    ],
-  );
+  const joinRoomMessage = (password: string | undefined, displayName: string, code: string) => ({
+    type: 'join-room' as const,
+    roomCode: code,
+    ...(displayName ? { displayName } : {}),
+    ...(password ? { password } : {}),
+    protocolVersion: PROTOCOL_VERSION,
+  });
 
   const handleConfirmSource = async (selection: CaptureSelection) => {
+    if (isConnecting) return;
     setPickerOpen(false);
     setError(null);
-    activeQualityRef.current = selection.quality;
+    session.setActiveQuality(selection.quality);
 
-    if (inRoomRef.current && pickerIntentRef.current === 'in-room-stream') {
-      if (!signalingRef.current?.isConnected()) {
+    if (inRoom && pickerIntentRef.current === 'in-room-stream') {
+      if (!session.signalingRef.current?.isConnected()) {
         setError('Aguardando reconexão com o servidor de sinalização.');
         return;
       }
       try {
-        const stream = await startCaptureWithSelection(selection);
-        peerManagerRef.current?.setLocalStream(stream, selection.quality);
-        if (!isLocalStreamingRef.current) {
-          setIsLocalStreaming(true);
-          signalingRef.current?.send({ type: 'stream-state', isStreaming: true });
+        const stream = await session.startCaptureWithSelection(selection);
+        session.peerManagerRef.current?.setLocalStream(stream, selection.quality);
+        if (!session.isLocalStreamingRef.current) {
+          try {
+            session.signalingRef.current?.send({ type: 'stream-state', isStreaming: true });
+          } catch {
+            // Signaling dropped between capture and send; reconnect rejoin restores state.
+          }
         }
       } catch (err) {
-        await stopLocalMedia();
-        if (isLocalStreamingRef.current) {
-          peerManagerRef.current?.clearLocalStream();
-          setIsLocalStreaming(false);
+        await session.stopLocalMedia();
+        if (session.isLocalStreamingRef.current) {
+          session.peerManagerRef.current?.clearLocalStream();
           try {
-            signalingRef.current?.send({ type: 'stream-state', isStreaming: false });
+            session.signalingRef.current?.send({ type: 'stream-state', isStreaming: false });
           } catch {
             // Ignore signaling errors if already disconnected
           }
         }
-        setError(err instanceof Error ? err.message : 'Erro ao iniciar transmissão.');
+        const message = err instanceof Error ? err.message : 'Erro ao iniciar transmissão.';
+        logRenderer('error', 'capture', message);
+        setError(message);
       }
       return;
     }
 
+    const password = validatedRoomPassword();
+    if (password === null) return;
+    setIsConnecting(true);
     try {
-      const stream = await startCaptureWithSelection(selection);
+      const stream = await session.startCaptureWithSelection(selection);
       const sanitizedName = sanitizeDisplayName(displayNameInput);
-      await connectAndSetupRoom((client) => {
-        client.send(
-          sanitizedName ? { type: 'create-room', displayName: sanitizedName } : { type: 'create-room' },
-        );
-      }, stream);
+      await session.connectAndSetupRoom({
+        signalingUrl,
+        displayName: displayNameInput,
+        password,
+        initialStream: stream,
+        onConnected: (client) => client.send(createRoomMessage(password, sanitizedName)),
+      });
     } catch (err) {
-      await cleanupSession();
-      setError(err instanceof Error ? err.message : 'Erro ao criar sala.');
+      await session.cleanupSession();
+      const message = err instanceof Error ? err.message : 'Erro ao criar sala.';
+      logRenderer('error', 'ui', message);
+      setError(message);
+    } finally {
+      setIsConnecting(false);
     }
   };
 
   const handleCreateEmptyRoom = async () => {
+    if (isConnecting) return;
     setError(null);
+    const password = validatedRoomPassword();
+    if (password === null) return;
+    setIsConnecting(true);
     try {
       const sanitizedName = sanitizeDisplayName(displayNameInput);
-      await connectAndSetupRoom((client) => {
-        client.send(
-          sanitizedName ? { type: 'create-room', displayName: sanitizedName } : { type: 'create-room' },
-        );
-      }, null);
+      await session.connectAndSetupRoom({
+        signalingUrl,
+        displayName: displayNameInput,
+        password,
+        initialStream: null,
+        onConnected: (client) => client.send(createRoomMessage(password, sanitizedName)),
+      });
     } catch (err) {
-      await cleanupSession();
-      setError(err instanceof Error ? err.message : 'Erro ao criar sala.');
+      await session.cleanupSession();
+      const message = err instanceof Error ? err.message : 'Erro ao criar sala.';
+      logRenderer('error', 'ui', message);
+      setError(message);
+    } finally {
+      setIsConnecting(false);
     }
   };
 
   const handleJoinRoom = async () => {
+    if (isConnecting) return;
     setError(null);
     const code = normalizeRoomCode(roomCodeInput);
     if (!isValidRoomCode(code)) {
@@ -485,110 +235,61 @@ export function App() {
       );
       return;
     }
+    const password = validatedRoomPassword();
+    if (password === null) return;
 
+    setIsConnecting(true);
     try {
       const sanitizedName = sanitizeDisplayName(displayNameInput);
       recordRoomCode(code);
-      await connectAndSetupRoom((client) => {
-        client.send(
-          sanitizedName
-            ? { type: 'join-room', roomCode: code, displayName: sanitizedName }
-            : { type: 'join-room', roomCode: code },
-        );
-      }, null);
+      await session.connectAndSetupRoom({
+        signalingUrl,
+        displayName: displayNameInput,
+        password,
+        initialStream: null,
+        onConnected: (client) => client.send(joinRoomMessage(password, sanitizedName, code)),
+      });
     } catch (err) {
-      await cleanupSession();
-      setError(err instanceof Error ? err.message : 'Erro ao entrar na sala.');
+      await session.cleanupSession();
+      const message = err instanceof Error ? err.message : 'Erro ao entrar na sala.';
+      logRenderer('error', 'ui', message);
+      setError(message);
+    } finally {
+      setIsConnecting(false);
     }
-  };
-
-  const handleStopLocalStream = async () => {
-    peerManagerRef.current?.clearLocalStream();
-    await stopLocalMedia();
-    setIsLocalStreaming(false);
-    setHiddenStreamIds((prev) => showStream(prev, 'local'));
-    setFocusedStreamId((prev) => (prev === 'local' ? null : prev));
-    try {
-      signalingRef.current?.send({ type: 'stream-state', isStreaming: false });
-    } catch {
-      // Ignore if signaling is closed
-    }
-  };
-
-  const handleLeaveRoom = async () => {
-    try {
-      signalingRef.current?.send({ type: 'leave-room' });
-    } catch {
-      // Ignore if signaling is already closed
-    }
-    await cleanupSession();
   };
 
   const handleCopyCode = async () => {
     if (!activeRoomCode) return;
-    await navigator.clipboard.writeText(activeRoomCode);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    if (await copyTextToClipboard(activeRoomCode)) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } else {
+      logRenderer('error', 'ui', 'Falha ao copiar código da sala.');
+      setError('Não foi possível copiar o código da sala.');
+    }
   };
 
-  const handleHideStream = useCallback((streamId: string) => {
-    setHiddenStreamIds((prev) => hideStream(prev, streamId));
-    setFocusedStreamId((prev) => (prev === streamId ? null : prev));
-  }, []);
+  const parsedSignalingUrl = parseSignalingUrl(signalingUrl);
 
-  const handleShowStream = useCallback((streamId: string) => {
-    setHiddenStreamIds((prev) => showStream(prev, streamId));
-  }, []);
-
-  const handleShowAllStreams = useCallback(() => {
-    setHiddenStreamIds([]);
-  }, []);
-
-  const handleTileVolumeChange = useCallback((peerId: string, volume: number) => {
-    const peer = peersRef.current.find((p) => p.peerId === peerId);
-    const current = resolvePeerAudioSetting(
-      peerAudioSettingsRef.current,
-      savedPeerAudioSettingsRef.current,
-      peerId,
-      peer?.displayName,
-    );
-    const nextSetting = setPeerVolume({ [peerId]: current }, peerId, volume)[peerId]!;
-    setPeerAudioSettings((prev) => ({ ...prev, [peerId]: nextSetting }));
-    if (peer?.displayName) {
-      const nextSaved = upsertSavedPeerAudioSetting(
-        savedPeerAudioSettingsRef.current,
-        peer.displayName,
-        nextSetting,
-      );
-      setSavedPeerAudioSettings(nextSaved);
-      saveSavedPeerAudioSettings(window.localStorage, nextSaved);
+  const handleCopyDiagnostics = async () => {
+    const text = buildDiagnosticsText({
+      appVersion,
+      platform: typeof navigator !== 'undefined' ? navigator.platform : 'desconhecida',
+      connectionState,
+      inRoom,
+      peerCount: peers.length + (inRoom ? 1 : 0),
+      streamingCount: peers.filter((p) => p.isStreaming).length + (isLocalStreaming ? 1 : 0),
+      audioLabel: activeAudioLabel,
+      signalingHost: parsedSignalingUrl?.hostname ?? null,
+    });
+    if (await copyTextToClipboard(text)) {
+      setCopiedDiagnostics(true);
+      setTimeout(() => setCopiedDiagnostics(false), 2000);
+    } else {
+      setError('Não foi possível copiar o diagnóstico.');
     }
-  }, []);
-
-  const handleTileToggleMute = useCallback((peerId: string) => {
-    const peer = peersRef.current.find((p) => p.peerId === peerId);
-    const current = resolvePeerAudioSetting(
-      peerAudioSettingsRef.current,
-      savedPeerAudioSettingsRef.current,
-      peerId,
-      peer?.displayName,
-    );
-    const nextSetting = togglePeerMute({ [peerId]: current }, peerId)[peerId]!;
-    setPeerAudioSettings((prev) => ({ ...prev, [peerId]: nextSetting }));
-    if (peer?.displayName) {
-      const nextSaved = upsertSavedPeerAudioSetting(
-        savedPeerAudioSettingsRef.current,
-        peer.displayName,
-        nextSetting,
-      );
-      setSavedPeerAudioSettings(nextSaved);
-      saveSavedPeerAudioSettings(window.localStorage, nextSaved);
-    }
-  }, []);
-
-  const handleTileToggleFocus = useCallback((tileId: string) => {
-    setFocusedStreamId((prev) => (prev === tileId ? null : tileId));
-  }, []);
+  };
 
   const activeTiles = useMemo(() => {
     const tiles: Array<{
@@ -642,11 +343,7 @@ export function App() {
   const hasFocus =
     focusedStreamId !== null && visibleTiles.some((tile) => tile.id === focusedStreamId);
   const gridCountClass =
-    visibleTiles.length <= 1
-      ? 'count-1'
-      : visibleTiles.length <= 4
-        ? 'count-2'
-        : 'count-3';
+    visibleTiles.length <= 1 ? 'count-1' : visibleTiles.length <= 4 ? 'count-2' : 'count-3';
 
   return (
     <div className="app-shell">
@@ -662,12 +359,7 @@ export function App() {
               type="button"
               className="btn btn-secondary btn-sm"
               disabled={updateStatus.state === 'checking' || updateStatus.state === 'downloading'}
-              onClick={() => {
-                void window.electronAPI
-                  .checkForUpdates()
-                  .then(setUpdateStatus)
-                  .catch(() => {});
-              }}
+              onClick={() => void checkForUpdates()}
             >
               {updateStatus.state === 'checking' ? 'Verificando...' : 'Verificar atualização'}
             </button>
@@ -684,25 +376,19 @@ export function App() {
         status={updateStatus}
         currentVersion={appVersion}
         installing={installingUpdate}
-        onInstall={() => {
-          setInstallingUpdate(true);
-          void window.electronAPI.installUpdate();
-        }}
-        onRetry={() => {
-          void window.electronAPI
-            .checkForUpdates()
-            .then(setUpdateStatus)
-            .catch(() => {});
-        }}
+        onInstall={installUpdate}
+        onRetry={() => void checkForUpdates()}
         onOpenReleases={() => {
           void window.electronAPI.openReleasesPage();
         }}
-        onDismiss={() => setUpdateStatus({ state: 'idle' })}
+        onDismiss={dismissUpdate}
       />
 
       {error && (
         <div style={{ padding: '12px 20px 0' }}>
-          <div className="error-banner">{error}</div>
+          <div className="error-banner" role="alert">
+            {error}
+          </div>
         </div>
       )}
 
@@ -743,6 +429,17 @@ export function App() {
                   onChange={(e) => setSignalingUrl(e.target.value)}
                   placeholder="ws://localhost:8787"
                 />
+                {signalingUrl.trim() && !parsedSignalingUrl && (
+                  <span className="field-hint warning">
+                    URL inválida — use um endereço ws:// ou wss:// válido.
+                  </span>
+                )}
+                {parsedSignalingUrl && !parsedSignalingUrl.isSecure && (
+                  <span className="field-hint warning">
+                    Conexão remota sem criptografia (ws://): nomes e sinalização trafegam em claro.
+                    Prefira um servidor wss://.
+                  </span>
+                )}
                 {signalingHistory.length > 0 && (
                   <div className="history-row">
                     {signalingHistory.map((url) => (
@@ -775,8 +472,24 @@ export function App() {
               <div className="action-box">
                 <h2>Criar Sala</h2>
                 <p>Crie uma sala nova e comece transmitindo agora ou entre apenas para assistir.</p>
+                <div className="field-group">
+                  <label className="field-label" htmlFor="room-password-create">
+                    Senha da sala (opcional)
+                  </label>
+                  <input
+                    id="room-password-create"
+                    className="input"
+                    type="password"
+                    autoComplete="new-password"
+                    value={roomPasswordInput}
+                    onChange={(e) => setRoomPasswordInput(e.target.value)}
+                    placeholder={`Mín. ${MIN_ROOM_PASSWORD_LENGTH} caracteres`}
+                    maxLength={MAX_ROOM_PASSWORD_LENGTH}
+                  />
+                </div>
                 <button
                   className="btn btn-primary"
+                  disabled={isConnecting}
                   onClick={() => {
                     setError(null);
                     pickerIntentRef.current = 'create-and-stream';
@@ -785,14 +498,21 @@ export function App() {
                 >
                   Criar e Transmitir
                 </button>
-                <button className="btn btn-secondary" onClick={() => void handleCreateEmptyRoom()}>
+                <button
+                  className="btn btn-secondary"
+                  disabled={isConnecting}
+                  onClick={() => void handleCreateEmptyRoom()}
+                >
                   Criar Sala Vazia
                 </button>
               </div>
 
               <div className="action-box">
                 <h2>Entrar na Sala</h2>
-                <p>Use um código fixo (ex.: SALINHA) — se a sala ainda não existir, ela é criada automaticamente.</p>
+                <p>
+                  Use um código fixo (ex.: SALINHA) — se a sala ainda não existir, ela é criada
+                  automaticamente.
+                </p>
                 <input
                   className="input"
                   value={roomCodeInput}
@@ -805,6 +525,21 @@ export function App() {
                   placeholder="Ex: SALINHA"
                   maxLength={MAX_ROOM_CODE_LENGTH}
                 />
+                <div className="field-group">
+                  <label className="field-label" htmlFor="room-password-join">
+                    Senha da sala (se houver)
+                  </label>
+                  <input
+                    id="room-password-join"
+                    className="input"
+                    type="password"
+                    autoComplete="current-password"
+                    value={roomPasswordInput}
+                    onChange={(e) => setRoomPasswordInput(e.target.value)}
+                    placeholder="Senha definida na criação"
+                    maxLength={MAX_ROOM_PASSWORD_LENGTH}
+                  />
+                </div>
                 {roomHistory.length > 0 && (
                   <div className="history-row">
                     {roomHistory.map((code) => (
@@ -829,10 +564,29 @@ export function App() {
                     </button>
                   </div>
                 )}
-                <button className="btn btn-secondary" onClick={() => void handleJoinRoom()}>
+                <button
+                  className="btn btn-secondary"
+                  disabled={isConnecting}
+                  onClick={() => void handleJoinRoom()}
+                >
                   Entrar na Sala
                 </button>
               </div>
+            </div>
+
+            <div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void handleCopyDiagnostics()}
+              >
+                {copiedDiagnostics ? 'Diagnóstico copiado!' : 'Copiar diagnóstico'}
+              </button>
+              <span className="field-hint">
+                {' '}
+                Inclui versão, estado da conexão e logs recentes (sem senha) para reportar
+                problemas.
+              </span>
             </div>
           </div>
         </main>
@@ -844,6 +598,13 @@ export function App() {
               <span className="room-code-badge">{activeRoomCode}</span>
               <button className="btn btn-secondary" onClick={() => void handleCopyCode()}>
                 {copied ? 'Copiado!' : 'Copiar Código'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void handleCopyDiagnostics()}
+              >
+                {copiedDiagnostics ? 'Diagnóstico copiado!' : 'Diagnóstico'}
               </button>
               <span className="status-pill">{peers.length + 1} na sala</span>
               <span className="status-pill">{activeTiles.length} transmitindo</span>
@@ -861,7 +622,7 @@ export function App() {
               {!isLocalStreaming ? (
                 <button
                   className="btn btn-primary"
-                  disabled={!isSignalingConnected}
+                  disabled={!isSignalingConnected || isConnecting}
                   title={
                     !isSignalingConnected
                       ? 'Aguardando reconexão com o servidor de sinalização'
@@ -879,7 +640,7 @@ export function App() {
                 <>
                   <button
                     className="btn btn-secondary"
-                    disabled={!isSignalingConnected}
+                    disabled={!isSignalingConnected || isConnecting}
                     title={
                       !isSignalingConnected
                         ? 'Aguardando reconexão com o servidor de sinalização'
@@ -893,12 +654,15 @@ export function App() {
                   >
                     Trocar Tela / Áudio
                   </button>
-                  <button className="btn btn-secondary" onClick={() => void handleStopLocalStream()}>
+                  <button
+                    className="btn btn-secondary"
+                    onClick={() => void session.handleStopLocalStream()}
+                  >
                     Parar Transmissão
                   </button>
                 </>
               )}
-              <button className="btn btn-danger" onClick={() => void handleLeaveRoom()}>
+              <button className="btn btn-danger" onClick={() => void session.handleLeaveRoom()}>
                 Sair da Sala
               </button>
             </div>
@@ -920,7 +684,9 @@ export function App() {
                       type="button"
                       className={`participant-toggle ${localHidden ? 'is-hidden' : ''}`}
                       onClick={() =>
-                        localHidden ? handleShowStream('local') : handleHideStream('local')
+                        localHidden
+                          ? session.handleShowStream('local')
+                          : session.handleHideStream('local')
                       }
                     >
                       {localHidden ? 'Ver tela' : 'Ocultar'}
@@ -944,7 +710,9 @@ export function App() {
                       type="button"
                       className={`participant-toggle ${peerHidden ? 'is-hidden' : ''}`}
                       onClick={() =>
-                        peerHidden ? handleShowStream(peer.peerId) : handleHideStream(peer.peerId)
+                        peerHidden
+                          ? session.handleShowStream(peer.peerId)
+                          : session.handleHideStream(peer.peerId)
                       }
                     >
                       {peerHidden ? 'Ver tela' : 'Ocultar'}
@@ -957,7 +725,7 @@ export function App() {
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={handleShowAllStreams}
+                onClick={session.handleShowAllStreams}
               >
                 Mostrar todas
               </button>
@@ -989,7 +757,7 @@ export function App() {
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={handleShowAllStreams}
+                  onClick={session.handleShowAllStreams}
                 >
                   Mostrar todas as transmissões
                 </button>
@@ -1030,10 +798,10 @@ export function App() {
                     muted={audioSetting.muted}
                     audioBadge={tile.audioBadge}
                     statusText={tile.statusText}
-                    onVolumeChange={tile.isLocal ? undefined : handleTileVolumeChange}
-                    onToggleMute={tile.isLocal ? undefined : handleTileToggleMute}
-                    onToggleFocus={handleTileToggleFocus}
-                    onHide={handleHideStream}
+                    onVolumeChange={tile.isLocal ? undefined : session.handleTileVolumeChange}
+                    onToggleMute={tile.isLocal ? undefined : session.handleTileToggleMute}
+                    onToggleFocus={session.handleTileToggleFocus}
+                    onHide={session.handleHideStream}
                   />
                 );
               })}

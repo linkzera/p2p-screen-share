@@ -106,10 +106,7 @@ export function readLinuxCmdline(pid: number): string | null {
  * Async version of `readLinuxAncestorPids` using `fs.promises.readFile` to avoid
  * blocking the Electron main event loop during PipeWire graph syncs.
  */
-export async function readLinuxAncestorPidsAsync(
-  pid: number,
-  maxDepth = 10,
-): Promise<Set<number>> {
+export async function readLinuxAncestorPidsAsync(pid: number, maxDepth = 10): Promise<Set<number>> {
   const ancestors = new Set<number>();
   if (!Number.isInteger(pid) || pid <= 0) return ancestors;
 

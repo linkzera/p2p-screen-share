@@ -3,6 +3,7 @@ import type { ClientMessage } from '@p2p/shared';
 import {
   RoomPeerManager,
   computeOutboundVideoEncoding,
+  parseIceServers,
   preferStereoOpus,
   sortLightweightVideoCodecs,
 } from './peerManager';
@@ -110,10 +111,7 @@ describe('preferStereoOpus', () => {
   });
 
   it('creates an fmtp line if Opus rtpmap exists without fmtp', () => {
-    const sdp = [
-      'm=audio 9 UDP/TLS/RTP/SAVPF 111',
-      'a=rtpmap:111 opus/48000/2',
-    ].join('\n');
+    const sdp = ['m=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=rtpmap:111 opus/48000/2'].join('\n');
 
     const tuned = preferStereoOpus(sdp);
     expect(tuned).toContain(
@@ -227,7 +225,9 @@ describe('RoomPeerManager', () => {
     expect(onRemoteStream).toHaveBeenCalledWith('peer-a', remoteStream);
 
     // Local peer also starts streaming while watching peer-a
-    const localStream = new MockMediaStream([{ id: 'l1', stop: vi.fn() }]) as unknown as MediaStream;
+    const localStream = new MockMediaStream([
+      { id: 'l1', stop: vi.fn() },
+    ]) as unknown as MediaStream;
     manager.setLocalStream(localStream);
     await flushMicrotasks();
 
@@ -380,6 +380,160 @@ describe('RoomPeerManager', () => {
     expect(setCodecPreferences).toHaveBeenCalledTimes(1);
     const preferred = setCodecPreferences.mock.calls[0]![0] as RTCRtpCodec[];
     expect(preferred.map((c) => c.mimeType)).toEqual(['video/H264', 'video/VP8', 'video/AV1']);
+  });
+
+  it('recreates the outbound connection when ICE fails while still streaming', async () => {
+    const sent: ClientMessage[] = [];
+    const manager = new RoomPeerManager({ send: (m) => sent.push(m) }, 'local-1', {
+      onRemoteStream: vi.fn(),
+      onRemoteStreamRemoved: vi.fn(),
+    });
+
+    manager.setInitialPeers(['peer-a']);
+    const videoTrack = { id: 'v1', kind: 'video' as const, stop: vi.fn(), enabled: true };
+    manager.setLocalStream(new MockMediaStream([videoTrack]) as unknown as MediaStream);
+    await flushMicrotasks();
+    expect(sent.filter((m) => m.type === 'offer')).toHaveLength(1);
+
+    const firstPc = MockRTCPeerConnection.instances[0]!;
+    firstPc.connectionState = 'failed';
+    firstPc.onconnectionstatechange?.();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    expect(MockRTCPeerConnection.instances).toHaveLength(2);
+    expect(sent.filter((m) => m.type === 'offer')).toHaveLength(2);
+    expect(firstPc.closed).toBe(true);
+  });
+
+  it('retries handleOffer once on a fresh connection when the stale one rejects the offer', async () => {
+    const sent: ClientMessage[] = [];
+    const manager = new RoomPeerManager({ send: (m) => sent.push(m) }, 'local-1', {
+      onRemoteStream: vi.fn(),
+      onRemoteStreamRemoved: vi.fn(),
+    });
+
+    const original = MockRTCPeerConnection.prototype.setRemoteDescription;
+    let calls = 0;
+    MockRTCPeerConnection.prototype.setRemoteDescription = async function (
+      this: MockRTCPeerConnection,
+      desc: { type: 'offer' | 'answer'; sdp: string },
+    ) {
+      calls += 1;
+      if (calls === 1) throw new Error('stale connection');
+      this.remoteDescription = desc;
+    };
+    try {
+      await manager.handleOffer('peer-a', 'peer-a', { type: 'offer', sdp: 'v=0\r\n' });
+    } finally {
+      MockRTCPeerConnection.prototype.setRemoteDescription = original;
+    }
+
+    expect(calls).toBe(2);
+    expect(MockRTCPeerConnection.instances).toHaveLength(2);
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: 'answer',
+        targetPeerId: 'peer-a',
+        sdp: expect.objectContaining({ type: 'answer' }),
+      }),
+    );
+  });
+
+  it('reports local video track end but not intentional detach', async () => {
+    const onLocalTrackEnded = vi.fn();
+    const manager = new RoomPeerManager({ send: () => {} }, 'local-1', {
+      onRemoteStream: vi.fn(),
+      onRemoteStreamRemoved: vi.fn(),
+      onLocalTrackEnded,
+    });
+
+    const videoTrack: MockTrack & { onended?: (() => void) | null } = {
+      id: 'v1',
+      kind: 'video',
+      stop: vi.fn(),
+    };
+    const stream = new MockMediaStream([videoTrack]) as unknown as MediaStream;
+    manager.setLocalStream(stream);
+
+    videoTrack.onended?.();
+    expect(onLocalTrackEnded).toHaveBeenCalledTimes(1);
+
+    manager.detachLocalStream(stream);
+    videoTrack.onended?.();
+    expect(onLocalTrackEnded).toHaveBeenCalledTimes(1);
+  });
+
+  it('pauses only the video sender track when the receiver hides this stream', async () => {
+    const manager = new RoomPeerManager({ send: () => {} }, 'local-1', {
+      onRemoteStream: vi.fn(),
+      onRemoteStreamRemoved: vi.fn(),
+    });
+
+    manager.setInitialPeers(['peer-a']);
+    const videoTrack = { id: 'v1', kind: 'video' as const, stop: vi.fn(), enabled: true };
+    const audioTrack = { id: 'a1', kind: 'audio' as const, stop: vi.fn(), enabled: true };
+    manager.setLocalStream(new MockMediaStream([videoTrack, audioTrack]) as unknown as MediaStream);
+    await flushMicrotasks();
+
+    manager.handleReceiverState('peer-a', 'local-1', false);
+    expect(videoTrack.enabled).toBe(false);
+    expect(audioTrack.enabled).toBe(true);
+
+    manager.handleReceiverState('peer-a', 'local-1', true);
+    expect(videoTrack.enabled).toBe(true);
+  });
+
+  it('reports errors instead of rejecting when an answer cannot be applied', async () => {
+    const onError = vi.fn();
+    const manager = new RoomPeerManager({ send: () => {} }, 'local-1', {
+      onRemoteStream: vi.fn(),
+      onRemoteStreamRemoved: vi.fn(),
+      onError,
+    });
+
+    manager.setInitialPeers(['peer-a']);
+    const videoTrack = { id: 'v1', kind: 'video' as const, stop: vi.fn() };
+    manager.setLocalStream(new MockMediaStream([videoTrack]) as unknown as MediaStream);
+    await flushMicrotasks();
+
+    const pc = MockRTCPeerConnection.instances[0]!;
+    pc.setRemoteDescription = async () => {
+      throw new Error('invalid answer');
+    };
+    await manager.handleAnswer('peer-a', 'local-1', { type: 'answer', sdp: 'v=0\r\n' });
+    expect(onError).toHaveBeenCalledWith('peer-a', expect.stringContaining('invalid answer'));
+  });
+});
+
+describe('parseIceServers', () => {
+  it('falls back to default STUN when unset or malformed', () => {
+    expect(parseIceServers(undefined)).toEqual([
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+    ]);
+    expect(parseIceServers('not-json')).toHaveLength(2);
+    expect(parseIceServers('[]')).toHaveLength(2);
+    expect(parseIceServers('[{"urls":"http://example.com"}]')).toEqual(parseIceServers(undefined));
+  });
+
+  it('parses TURN entries with credentials', () => {
+    const raw = JSON.stringify([
+      { urls: 'stun:stun.example.com:3478' },
+      {
+        urls: ['turn:turn.example.com:3478?transport=udp', 'turns:turn.example.com:5349'],
+        username: 'salinha',
+        credential: 'secret',
+      },
+    ]);
+    expect(parseIceServers(raw)).toEqual([
+      { urls: ['stun:stun.example.com:3478'] },
+      {
+        urls: ['turn:turn.example.com:3478?transport=udp', 'turns:turn.example.com:5349'],
+        username: 'salinha',
+        credential: 'secret',
+      },
+    ]);
   });
 });
 

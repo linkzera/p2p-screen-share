@@ -1,6 +1,6 @@
 {
   "name": "p2p-screen-share",
-  "version": "0.1.0",
+  "version": "0.3.1",
   "private": true,
   "workspaces": [
     "packages/*",
@@ -14,10 +14,27 @@
     "dist:win": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/desktop run dist:win",
     "dist:mac": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/desktop run dist:mac",
     "typecheck": "npm --workspace=@p2p/shared run typecheck && npm --workspace=@p2p/signaling run typecheck && npm --workspace=@p2p/desktop run typecheck",
-    "test": "npm --workspace=@p2p/shared run test && npm --workspace=@p2p/signaling run test && npm --workspace=@p2p/desktop run test"
+    "test": "npm --workspace=@p2p/shared run test && npm --workspace=@p2p/signaling run test && npm --workspace=@p2p/desktop run test",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test:coverage": "npm --workspace=@p2p/shared run test:coverage && npm --workspace=@p2p/signaling run test:coverage && npm --workspace=@p2p/desktop run test:coverage",
+    "version:sync": "node scripts/sync-version.mjs",
+    "version:check": "node scripts/sync-version.mjs --check"
   },
   "devDependencies": {
+    "@vitest/coverage-v8": "^5.1.2",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "prettier": "^3.10.2",
     "typescript": "^5.7.3",
-    "vitest": "^3.0.5"
+    "typescript-eslint": "^8.75.0",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "overrides": {
+    "tar": "^8.1.7"
   }
 }

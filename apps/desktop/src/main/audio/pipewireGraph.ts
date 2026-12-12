@@ -193,15 +193,10 @@ export function computeDesiredSystemLinks(
     if (node.id === captureNode.id || node.nodeName === captureNodeName) continue;
     if (isExcludedNode(node)) continue;
 
-    const outputPorts = graph.ports.filter(
-      (p) => p.nodeId === node.id && p.direction === 'output',
-    );
+    const outputPorts = graph.ports.filter((p) => p.nodeId === node.id && p.direction === 'output');
     if (outputPorts.length === 0) continue;
 
-    if (
-      outputPorts.length === 1 ||
-      outputPorts.some((p) => p.channel?.toUpperCase() === 'MONO')
-    ) {
+    if (outputPorts.length === 1 || outputPorts.some((p) => p.channel?.toUpperCase() === 'MONO')) {
       const monoPort =
         outputPorts.find((p) => p.channel?.toUpperCase() === 'MONO') ?? outputPorts[0]!;
       addDesiredPair(monoPort.id, inLeft.id);

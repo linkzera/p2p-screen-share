@@ -1,11 +1,12 @@
 import { execFile, spawn, type ChildProcess, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import { promisify } from 'node:util';
+import { CaptureWatchdog, appendBoundedStderr } from './captureWatchdog';
+
+export { MAX_CAPTURE_STDERR_CHARS, appendBoundedStderr } from './captureWatchdog';
 import {
   isEchoExcludedApp,
-  readLinuxAncestorPids,
   readLinuxAncestorPidsAsync,
-  readLinuxCmdline,
   readLinuxCmdlineAsync,
 } from './excludedApps';
 import { parsePactlSinkInputs } from './pactlParser';
@@ -26,6 +27,8 @@ const LINK_INIT_MAX_ATTEMPTS = 20;
 const LINK_DEBOUNCE_MS = 350;
 const LINK_SAFETY_POLL_MS = 15000;
 const LINK_FALLBACK_POLL_MS = 5000;
+export const BINARY_CACHE_TTL_MS = 60_000;
+export const CAPTURE_STALL_MS = 15_000;
 
 /**
  * Strips AppImage-injected library paths so host audio binaries (`pactl`, `parecord`,
@@ -122,7 +125,9 @@ export function buildLinuxCaptureCommand(params: LinuxCaptureCommandParams): {
       };
     }
 
-    throw new Error('Ferramenta de captura de áudio (parecord ou pw-record) não encontrada no sistema.');
+    throw new Error(
+      'Ferramenta de captura de áudio (parecord ou pw-record) não encontrada no sistema.',
+    );
   }
 
   if (
@@ -166,7 +171,9 @@ export function buildLinuxCaptureCommand(params: LinuxCaptureCommandParams): {
     };
   }
 
-  throw new Error('Ferramenta de captura de áudio (pw-record ou parecord) não encontrada no sistema.');
+  throw new Error(
+    'Ferramenta de captura de áudio (pw-record ou parecord) não encontrada no sistema.',
+  );
 }
 
 /**
@@ -207,21 +214,23 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
   private syncInFlight = false;
   private syncPending = false;
   private captureGeneration = 0;
-  private binaryCache = new Map<string, boolean>();
+  private binaryCache = new Map<string, { value: boolean; expiresAt: number }>();
+  private watchdog: CaptureWatchdog | null = null;
   private procMetaCache = new Map<number, { ancestors: Set<number>; cmdline: string | null }>();
 
   private async hasBinary(cmd: string): Promise<boolean> {
     const cached = this.binaryCache.get(cmd);
-    if (cached !== undefined) return cached;
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
 
+    let value: boolean;
     try {
       await execFileAsync(cmd, ['--version'], { env: buildHostToolEnv(), timeout: 2000 });
-      this.binaryCache.set(cmd, true);
-      return true;
+      value = true;
     } catch {
-      this.binaryCache.set(cmd, false);
-      return false;
+      value = false;
     }
+    this.binaryCache.set(cmd, { value, expiresAt: Date.now() + BINARY_CACHE_TTL_MS });
+    return value;
   }
 
   private async getDefaultSink(): Promise<string | null> {
@@ -255,22 +264,26 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
 
     let apps: AudioSourcesInfo['apps'] = [];
     try {
-      const { stdout } = await execFileAsync(
-        'pactl',
-        ['--format=json', 'list', 'sink-inputs'],
-        { env: buildHostToolEnv(), timeout: 3000, maxBuffer: 4 * 1024 * 1024 },
-      );
-      apps = parsePactlSinkInputs(stdout).filter((item) => {
-        const numericPid = item.pid && /^\d+$/.test(item.pid) ? Number(item.pid) : null;
-        return !isEchoExcludedApp({
-          appName: item.appName,
-          binary: item.binary,
-          pid: item.pid,
-          selfPid: process.pid,
-          ancestorPids: numericPid ? readLinuxAncestorPids(numericPid) : undefined,
-          cmdline: numericPid ? readLinuxCmdline(numericPid) : null,
-        });
+      const { stdout } = await execFileAsync('pactl', ['--format=json', 'list', 'sink-inputs'], {
+        env: buildHostToolEnv(),
+        timeout: 3000,
+        maxBuffer: 4 * 1024 * 1024,
       });
+      const parsedApps = parsePactlSinkInputs(stdout);
+      const excludedFlags = await Promise.all(
+        parsedApps.map(async (item) => {
+          const numericPid = item.pid && /^\d+$/.test(item.pid) ? Number(item.pid) : null;
+          return isEchoExcludedApp({
+            appName: item.appName,
+            binary: item.binary,
+            pid: item.pid,
+            selfPid: process.pid,
+            ancestorPids: numericPid ? await readLinuxAncestorPidsAsync(numericPid) : undefined,
+            cmdline: numericPid ? await readLinuxCmdlineAsync(numericPid) : null,
+          });
+        }),
+      );
+      apps = parsedApps.filter((_, index) => !excludedFlags[index]);
     } catch {
       apps = [];
     }
@@ -482,11 +495,10 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
       if (plan.toCreate.length > 0) {
         await Promise.all(
           plan.toCreate.map((pair) =>
-            execFileAsync(
-              'pw-link',
-              ['-P', String(pair.outputPortId), String(pair.inputPortId)],
-              { env, timeout: 2000 },
-            ).catch(() => {}),
+            execFileAsync('pw-link', ['-P', String(pair.outputPortId), String(pair.inputPortId)], {
+              env,
+              timeout: 2000,
+            }).catch(() => {}),
           ),
         );
       }
@@ -531,20 +543,38 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
     });
     this.activeProcess = child;
 
+    const watchdog = new CaptureWatchdog({
+      stallMs: CAPTURE_STALL_MS,
+      onStall: () => {
+        if (this.activeProcess === child && generation === this.captureGeneration) {
+          onError(new Error(`${command} parou de enviar áudio (timeout de captura).`));
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // Process already gone.
+          }
+        }
+      },
+    });
+    this.watchdog = watchdog;
+    watchdog.start();
+
     let currentRetryCount = retryCount;
     child.stdout.on('data', (chunk: Buffer) => {
       if (this.activeProcess === child && generation === this.captureGeneration) {
         currentRetryCount = 0;
+        watchdog.touch();
         onChunk(chunk);
       }
     });
 
     let stderrBuffer = '';
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrBuffer += chunk.toString('utf8');
+      stderrBuffer = appendBoundedStderr(stderrBuffer, chunk.toString('utf8'));
     });
 
     child.on('error', (err) => {
+      watchdog.stop();
       if (this.activeProcess === child && generation === this.captureGeneration) {
         this.activeProcess = null;
         onError(err);
@@ -552,6 +582,7 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
     });
 
     child.on('exit', (code, signal) => {
+      watchdog.stop();
       if (this.activeProcess !== child || generation !== this.captureGeneration) {
         return;
       }
@@ -648,6 +679,8 @@ export class LinuxPipeWireAudioAdapter implements AudioCaptureAdapter {
 
   async stopCapture(): Promise<void> {
     this.captureGeneration++;
+    this.watchdog?.stop();
+    this.watchdog = null;
 
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

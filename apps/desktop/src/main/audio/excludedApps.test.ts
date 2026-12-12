@@ -5,10 +5,12 @@ describe('isEchoExcludedApp', () => {
   it('excludes Discord variants, Vesktop, Salinha, Vesalinha, and @p2pdesktop', () => {
     expect(isEchoExcludedApp({ appName: 'Discord', binary: 'Discord.exe' })).toBe(true);
     expect(isEchoExcludedApp({ appName: 'DiscordPTB', binary: 'discord-ptb' })).toBe(true);
-    expect(isEchoExcludedApp({ appName: 'Discord Canary', binary: 'DiscordCanary.exe' })).toBe(true);
-    expect(isEchoExcludedApp({ appName: 'Discord Development', binary: 'DiscordDevelopment' })).toBe(
+    expect(isEchoExcludedApp({ appName: 'Discord Canary', binary: 'DiscordCanary.exe' })).toBe(
       true,
     );
+    expect(
+      isEchoExcludedApp({ appName: 'Discord Development', binary: 'DiscordDevelopment' }),
+    ).toBe(true);
     expect(isEchoExcludedApp({ appName: 'vesktop', binary: 'vesktop' })).toBe(true);
     expect(isEchoExcludedApp({ appName: 'Salinha P2P', binary: 'Salinha P2P.exe' })).toBe(true);
     expect(isEchoExcludedApp({ appName: 'Vesalinha', binary: 'vesalinha' })).toBe(true);

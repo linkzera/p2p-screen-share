@@ -1,7 +1,9 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createServer, type Server as HttpServer } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   MAX_PARTICIPANTS,
+  PROTOCOL_VERSION,
   ROOM_CODE_LENGTH,
   parseClientMessage,
   sanitizeDisplayName,
@@ -12,19 +14,34 @@ import {
 interface Peer {
   id: string;
   ws: WebSocket;
+  ip: string;
   roomCode: string | null;
   displayName: string;
   isStreaming: boolean;
   isAlive: boolean;
+  rateTokens: number;
+  rateLastRefillAt: number;
+  rateViolations: number;
 }
 
 interface Room {
   code: string;
   participants: Set<string>;
   nextParticipantNumber: number;
+  passwordHash?: string;
 }
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export const DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024;
+export const DEFAULT_MAX_ROOMS = 1_000;
+export const DEFAULT_MAX_PEERS = 2_000;
+export const DEFAULT_MAX_CONNECTIONS_PER_IP = 32;
+export const DEFAULT_RATE_CAPACITY = 240;
+export const DEFAULT_RATE_REFILL_PER_SECOND = 120;
+export const DEFAULT_MAX_RATE_VIOLATIONS = 10;
+export const DEFAULT_JOIN_ATTEMPTS_PER_MINUTE = 60;
+const JOIN_WINDOW_MS = 60_000;
 
 function generateRoomCode(existing: Map<string, Room>): string {
   for (let attempt = 0; attempt < 20; attempt++) {
@@ -38,6 +55,18 @@ function generateRoomCode(existing: Map<string, Room>): string {
     }
   }
   throw new Error('Failed to generate unique room code');
+}
+
+function hashRoomPassword(password: string): string {
+  return createHash('sha256').update(password, 'utf8').digest('hex');
+}
+
+function passwordMatches(room: Room, password: string | undefined): boolean {
+  if (!room.passwordHash) return true;
+  if (!password) return false;
+  const expected = Buffer.from(room.passwordHash, 'hex');
+  const actual = Buffer.from(hashRoomPassword(password), 'hex');
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
 function send(ws: WebSocket, msg: ServerMessage): void {
@@ -56,18 +85,31 @@ function toPeerInfo(peer: Peer): PeerInfo {
 
 function resolveDisplayName(rawName: string | undefined, room: Room): string {
   const sanitized = sanitizeDisplayName(rawName);
-  const participantNumber = room.nextParticipantNumber++;
-  return sanitized || `Participante ${participantNumber}`;
+  // Only unnamed participants consume a number, so "Participante N" stays sequential.
+  return sanitized || `Participante ${room.nextParticipantNumber++}`;
 }
 
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 25_000;
 
+export interface RateLimitOptions {
+  capacity?: number;
+  refillPerSecond?: number;
+  maxViolations?: number;
+}
+
 export interface SignalingServerOptions {
   heartbeatIntervalMs?: number;
+  maxPayloadBytes?: number;
+  maxRooms?: number;
+  maxPeers?: number;
+  maxConnectionsPerIp?: number;
+  joinAttemptsPerMinute?: number;
+  rateLimit?: RateLimitOptions;
 }
 
 export interface SignalingServerHandle {
   wss: WebSocketServer;
+  httpServer: HttpServer;
   port: number;
   close: () => Promise<void>;
 }
@@ -82,10 +124,57 @@ export async function createSignalingServer(
   host = '0.0.0.0',
   options: SignalingServerOptions = {},
 ): Promise<SignalingServerHandle> {
-  const wss = new WebSocketServer({ port, host });
   const peers = new Map<string, Peer>();
   const rooms = new Map<string, Room>();
+  const connectionsByIp = new Map<string, number>();
+  const joinAttemptsByIp = new Map<string, number[]>();
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const maxRooms = options.maxRooms ?? DEFAULT_MAX_ROOMS;
+  const maxPeers = options.maxPeers ?? DEFAULT_MAX_PEERS;
+  const maxConnectionsPerIp = options.maxConnectionsPerIp ?? DEFAULT_MAX_CONNECTIONS_PER_IP;
+  const joinAttemptsPerMinute = options.joinAttemptsPerMinute ?? DEFAULT_JOIN_ATTEMPTS_PER_MINUTE;
+  const rateCapacity = options.rateLimit?.capacity ?? DEFAULT_RATE_CAPACITY;
+  const rateRefillPerSecond = options.rateLimit?.refillPerSecond ?? DEFAULT_RATE_REFILL_PER_SECOND;
+  const maxRateViolations = options.rateLimit?.maxViolations ?? DEFAULT_MAX_RATE_VIOLATIONS;
+
+  const httpServer = createServer((req, res) => {
+    const url = req.url ?? '/';
+    if (url === '/healthz' || url === '/health') {
+      const body = JSON.stringify({
+        status: 'ok',
+        rooms: rooms.size,
+        peers: peers.size,
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(body);
+      return;
+    }
+    if (url === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('Salinha P2P signaling server. Use uma conexão WebSocket.');
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+  });
+
+  const wss = new WebSocketServer({
+    server: httpServer,
+    maxPayload: options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES,
+    verifyClient: (info, cb) => {
+      const ip = info.req.socket.remoteAddress ?? 'unknown';
+      if (peers.size >= maxPeers || (connectionsByIp.get(ip) ?? 0) >= maxConnectionsPerIp) {
+        cb(false, 429, 'Too Many Connections');
+        return;
+      }
+      cb(true);
+    },
+  });
+
+  wss.on('error', (err) => {
+    console.error('[signaling] websocket server error:', err.message);
+  });
 
   const heartbeatTimer =
     heartbeatIntervalMs > 0
@@ -131,16 +220,56 @@ export async function createSignalingServer(
     broadcastToRoom(room, peer.id, { type: 'peer-left', peerId: peer.id });
   }
 
-  wss.on('connection', (ws) => {
+  /** Token bucket: returns false (and counts a violation) when the budget is exhausted. */
+  function consumeRateToken(peer: Peer): boolean {
+    const now = Date.now();
+    const elapsedMs = Math.max(0, now - peer.rateLastRefillAt);
+    peer.rateLastRefillAt = now;
+    peer.rateTokens = Math.min(
+      rateCapacity,
+      peer.rateTokens + (elapsedMs / 1000) * rateRefillPerSecond,
+    );
+    if (peer.rateTokens < 1) {
+      peer.rateViolations += 1;
+      return false;
+    }
+    peer.rateTokens -= 1;
+    return true;
+  }
+
+  function recordJoinAttempt(ip: string): boolean {
+    const now = Date.now();
+    const recent = (joinAttemptsByIp.get(ip) ?? []).filter((t) => now - t < JOIN_WINDOW_MS);
+    recent.push(now);
+    joinAttemptsByIp.set(ip, recent);
+    return recent.length <= joinAttemptsPerMinute;
+  }
+
+  wss.on('connection', (ws, req) => {
+    const ip = req.socket.remoteAddress ?? 'unknown';
+    connectionsByIp.set(ip, (connectionsByIp.get(ip) ?? 0) + 1);
     const peer: Peer = {
       id: randomUUID(),
       ws,
+      ip,
       roomCode: null,
       displayName: '',
       isStreaming: false,
       isAlive: true,
+      rateTokens: rateCapacity,
+      rateLastRefillAt: Date.now(),
+      rateViolations: 0,
     };
     peers.set(peer.id, peer);
+
+    ws.on('error', (err) => {
+      console.error('[signaling] socket error:', err.message);
+      try {
+        ws.terminate();
+      } catch {
+        // Socket already gone.
+      }
+    });
 
     ws.on('pong', () => {
       peer.isAlive = true;
@@ -148,201 +277,338 @@ export async function createSignalingServer(
 
     ws.on('message', (data) => {
       peer.isAlive = true;
-      const raw = typeof data === 'string' ? data : data.toString('utf8');
-      const msg = parseClientMessage(raw);
-      if (!msg) {
-        send(ws, { type: 'error', code: 'INVALID_MESSAGE', message: 'Invalid signaling message' });
-        return;
-      }
-
-      switch (msg.type) {
-        case 'create-room': {
-          leaveCurrentRoom(peer);
-          const roomCode = generateRoomCode(rooms);
-          const room: Room = {
-            code: roomCode,
-            participants: new Set([peer.id]),
-            nextParticipantNumber: 1,
-          };
-          rooms.set(roomCode, room);
-          peer.roomCode = roomCode;
-          peer.isStreaming = false;
-          peer.displayName = resolveDisplayName(msg.displayName, room);
+      try {
+        if (!consumeRateToken(peer)) {
           send(ws, {
-            type: 'room-created',
-            roomCode,
-            peerId: peer.id,
-            displayName: peer.displayName,
+            type: 'error',
+            code: 'RATE_LIMITED',
+            message: 'Muitas mensagens em pouco tempo. Aguarde um instante.',
           });
-          break;
+          if (peer.rateViolations >= maxRateViolations) {
+            ws.terminate();
+          }
+          return;
         }
 
-        case 'join-room': {
-          let room = rooms.get(msg.roomCode);
-          if (room) {
-            if (peer.roomCode === room.code) {
-              send(ws, {
-                type: 'error',
-                code: 'ALREADY_IN_ROOM',
-                message: 'Você já está nesta sala.',
-              });
-              return;
-            }
-            if (room.participants.size >= MAX_PARTICIPANTS) {
-              send(ws, {
-                type: 'error',
-                code: 'ROOM_FULL',
-                message: `Sala cheia (máximo ${MAX_PARTICIPANTS} participantes).`,
-              });
-              return;
-            }
-          }
-          leaveCurrentRoom(peer);
+        const raw = typeof data === 'string' ? data : data.toString('utf8');
+        const msg = parseClientMessage(raw);
+        if (!msg) {
+          send(ws, {
+            type: 'error',
+            code: 'INVALID_MESSAGE',
+            message: 'Invalid signaling message',
+          });
+          return;
+        }
 
-          if (!room) {
-            room = {
-              code: msg.roomCode,
-              participants: new Set(),
+        switch (msg.type) {
+          case 'create-room': {
+            if (!recordJoinAttempt(peer.ip)) {
+              send(ws, {
+                type: 'error',
+                code: 'RATE_LIMITED',
+                message: 'Muitas tentativas de sala. Aguarde um minuto.',
+              });
+              return;
+            }
+            leaveCurrentRoom(peer);
+            if (rooms.size >= maxRooms) {
+              send(ws, {
+                type: 'error',
+                code: 'SERVER_FULL',
+                message: 'Servidor cheio no momento. Tente novamente mais tarde.',
+              });
+              return;
+            }
+            const roomCode = generateRoomCode(rooms);
+            const room: Room = {
+              code: roomCode,
+              participants: new Set([peer.id]),
               nextParticipantNumber: 1,
+              ...(msg.password ? { passwordHash: hashRoomPassword(msg.password) } : {}),
             };
-            rooms.set(room.code, room);
+            rooms.set(roomCode, room);
+            peer.roomCode = roomCode;
+            peer.isStreaming = false;
+            peer.displayName = resolveDisplayName(msg.displayName, room);
+            send(ws, {
+              type: 'room-created',
+              roomCode,
+              peerId: peer.id,
+              displayName: peer.displayName,
+              protocolVersion: PROTOCOL_VERSION,
+            });
+            break;
           }
 
-          const existingPeers: PeerInfo[] = [];
-          for (const participantId of room.participants) {
-            const participant = peers.get(participantId);
-            if (participant) {
-              existingPeers.push(toPeerInfo(participant));
+          case 'join-room': {
+            if (!recordJoinAttempt(peer.ip)) {
+              send(ws, {
+                type: 'error',
+                code: 'RATE_LIMITED',
+                message: 'Muitas tentativas de sala. Aguarde um minuto.',
+              });
+              return;
             }
-          }
+            let room = rooms.get(msg.roomCode);
+            if (room) {
+              if (peer.roomCode === room.code) {
+                send(ws, {
+                  type: 'error',
+                  code: 'ALREADY_IN_ROOM',
+                  message: 'Você já está nesta sala.',
+                });
+                return;
+              }
+              if (room.participants.size >= MAX_PARTICIPANTS) {
+                send(ws, {
+                  type: 'error',
+                  code: 'ROOM_FULL',
+                  message: `Sala cheia (máximo ${MAX_PARTICIPANTS} participantes).`,
+                });
+                return;
+              }
+              if (!passwordMatches(room, msg.password)) {
+                send(ws, {
+                  type: 'error',
+                  code: 'INVALID_PASSWORD',
+                  message: 'Senha da sala inválida ou ausente.',
+                });
+                return;
+              }
+            }
+            leaveCurrentRoom(peer);
 
-          room.participants.add(peer.id);
-          peer.roomCode = room.code;
-          peer.isStreaming = false;
-          peer.displayName = resolveDisplayName(msg.displayName, room);
+            if (!room) {
+              if (rooms.size >= maxRooms) {
+                send(ws, {
+                  type: 'error',
+                  code: 'SERVER_FULL',
+                  message: 'Servidor cheio no momento. Tente novamente mais tarde.',
+                });
+                return;
+              }
+              room = {
+                code: msg.roomCode,
+                participants: new Set(),
+                nextParticipantNumber: 1,
+                ...(msg.password ? { passwordHash: hashRoomPassword(msg.password) } : {}),
+              };
+              rooms.set(room.code, room);
+            }
 
-          send(ws, {
-            type: 'room-joined',
-            roomCode: room.code,
-            peerId: peer.id,
-            displayName: peer.displayName,
-            peers: existingPeers,
-          });
+            const existingPeers: PeerInfo[] = [];
+            for (const participantId of room.participants) {
+              const participant = peers.get(participantId);
+              if (participant) {
+                existingPeers.push(toPeerInfo(participant));
+              }
+            }
 
-          broadcastToRoom(room, peer.id, {
-            type: 'peer-joined',
-            peer: toPeerInfo(peer),
-          });
-          break;
-        }
+            room.participants.add(peer.id);
+            peer.roomCode = room.code;
+            peer.isStreaming = false;
+            peer.displayName = resolveDisplayName(msg.displayName, room);
 
-        case 'stream-state': {
-          if (!peer.roomCode) {
-            send(ws, { type: 'error', code: 'NOT_IN_ROOM', message: 'Entre em uma sala primeiro.' });
-            return;
-          }
-          const room = rooms.get(peer.roomCode);
-          if (!room) return;
-          peer.isStreaming = msg.isStreaming;
-          broadcastToRoom(room, peer.id, {
-            type: 'peer-stream-state',
-            peerId: peer.id,
-            isStreaming: peer.isStreaming,
-          });
-          break;
-        }
-
-        case 'offer':
-        case 'answer':
-        case 'ice-candidate': {
-          if (!peer.roomCode) {
-            send(ws, { type: 'error', code: 'NOT_IN_ROOM', message: 'Entre em uma sala primeiro.' });
-            return;
-          }
-          const target = peers.get(msg.targetPeerId);
-          if (!target || target.roomCode !== peer.roomCode || target.id === peer.id) {
             send(ws, {
-              type: 'error',
-              code: 'TARGET_NOT_FOUND',
-              message: 'Participante não encontrado na sala.',
+              type: 'room-joined',
+              roomCode: room.code,
+              peerId: peer.id,
+              displayName: peer.displayName,
+              peers: existingPeers,
+              protocolVersion: PROTOCOL_VERSION,
             });
-            return;
+
+            broadcastToRoom(room, peer.id, {
+              type: 'peer-joined',
+              peer: toPeerInfo(peer),
+            });
+            break;
           }
 
-          const validStreamPeer =
-            msg.type === 'offer'
-              ? msg.streamPeerId === peer.id
-              : msg.type === 'answer'
-                ? msg.streamPeerId === target.id
-                : msg.streamPeerId === peer.id || msg.streamPeerId === target.id;
-
-          if (!validStreamPeer) {
-            send(ws, {
-              type: 'error',
-              code: 'INVALID_STREAM_PEER',
-              message: 'Identificador de transmissão inválido.',
+          case 'stream-state': {
+            if (!peer.roomCode) {
+              send(ws, {
+                type: 'error',
+                code: 'NOT_IN_ROOM',
+                message: 'Entre em uma sala primeiro.',
+              });
+              return;
+            }
+            const room = rooms.get(peer.roomCode);
+            if (!room) return;
+            peer.isStreaming = msg.isStreaming;
+            broadcastToRoom(room, peer.id, {
+              type: 'peer-stream-state',
+              peerId: peer.id,
+              isStreaming: peer.isStreaming,
             });
-            return;
+            break;
           }
 
-          if (msg.type === 'offer') {
+          case 'receiver-state': {
+            if (!peer.roomCode) {
+              send(ws, {
+                type: 'error',
+                code: 'NOT_IN_ROOM',
+                message: 'Entre em uma sala primeiro.',
+              });
+              return;
+            }
+            const target = peers.get(msg.targetPeerId);
+            if (!target || target.roomCode !== peer.roomCode || target.id === peer.id) {
+              send(ws, {
+                type: 'error',
+                code: 'TARGET_NOT_FOUND',
+                message: 'Participante não encontrado na sala.',
+              });
+              return;
+            }
+            if (msg.streamPeerId !== target.id) {
+              send(ws, {
+                type: 'error',
+                code: 'INVALID_STREAM_PEER',
+                message: 'Identificador de transmissão inválido.',
+              });
+              return;
+            }
             send(target.ws, {
-              type: 'offer',
+              type: 'receiver-state',
               fromPeerId: peer.id,
               streamPeerId: msg.streamPeerId,
-              sdp: msg.sdp,
+              receiving: msg.receiving,
             });
-          } else if (msg.type === 'answer') {
-            send(target.ws, {
-              type: 'answer',
-              fromPeerId: peer.id,
-              streamPeerId: msg.streamPeerId,
-              sdp: msg.sdp,
-            });
-          } else {
-            send(target.ws, {
-              type: 'ice-candidate',
-              fromPeerId: peer.id,
-              streamPeerId: msg.streamPeerId,
-              candidate: msg.candidate,
-            });
+            break;
           }
-          break;
+
+          case 'offer':
+          case 'answer':
+          case 'ice-candidate': {
+            if (!peer.roomCode) {
+              send(ws, {
+                type: 'error',
+                code: 'NOT_IN_ROOM',
+                message: 'Entre em uma sala primeiro.',
+              });
+              return;
+            }
+            const target = peers.get(msg.targetPeerId);
+            if (!target || target.roomCode !== peer.roomCode || target.id === peer.id) {
+              send(ws, {
+                type: 'error',
+                code: 'TARGET_NOT_FOUND',
+                message: 'Participante não encontrado na sala.',
+              });
+              return;
+            }
+
+            const validStreamPeer =
+              msg.type === 'offer'
+                ? msg.streamPeerId === peer.id
+                : msg.type === 'answer'
+                  ? msg.streamPeerId === target.id
+                  : msg.streamPeerId === peer.id || msg.streamPeerId === target.id;
+
+            if (!validStreamPeer) {
+              send(ws, {
+                type: 'error',
+                code: 'INVALID_STREAM_PEER',
+                message: 'Identificador de transmissão inválido.',
+              });
+              return;
+            }
+
+            if (msg.type === 'offer') {
+              send(target.ws, {
+                type: 'offer',
+                fromPeerId: peer.id,
+                streamPeerId: msg.streamPeerId,
+                sdp: msg.sdp,
+              });
+            } else if (msg.type === 'answer') {
+              send(target.ws, {
+                type: 'answer',
+                fromPeerId: peer.id,
+                streamPeerId: msg.streamPeerId,
+                sdp: msg.sdp,
+              });
+            } else {
+              send(target.ws, {
+                type: 'ice-candidate',
+                fromPeerId: peer.id,
+                streamPeerId: msg.streamPeerId,
+                candidate: msg.candidate,
+              });
+            }
+            break;
+          }
+
+          case 'leave-room': {
+            leaveCurrentRoom(peer);
+            break;
+          }
         }
-
-        case 'leave-room': {
-          leaveCurrentRoom(peer);
-          break;
-        }
+      } catch (err) {
+        console.error(
+          '[signaling] failed to handle message:',
+          err instanceof Error ? err.message : err,
+        );
+        send(ws, {
+          type: 'error',
+          code: 'INTERNAL_ERROR',
+          message: 'Erro interno ao processar a mensagem.',
+        });
       }
     });
 
     ws.on('close', () => {
       leaveCurrentRoom(peer);
       peers.delete(peer.id);
+      const remaining = (connectionsByIp.get(ip) ?? 1) - 1;
+      if (remaining <= 0) {
+        connectionsByIp.delete(ip);
+      } else {
+        connectionsByIp.set(ip, remaining);
+      }
     });
   });
 
+  httpServer.listen(port, host);
+
   await new Promise<void>((resolve, reject) => {
-    wss.once('listening', () => resolve());
-    wss.once('error', (err) => reject(err));
+    httpServer.once('listening', () => resolve());
+    httpServer.once('error', (err) => reject(err));
   });
 
-  const addr = wss.address();
+  const addr = httpServer.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
 
+  let closed = false;
   return {
     wss,
+    httpServer,
     port: actualPort,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
-        if (heartbeatTimer) {
-          clearInterval(heartbeatTimer);
-        }
-        for (const client of wss.clients) {
-          client.terminate();
-        }
-        wss.close((err) => (err ? reject(err) : resolve()));
-      }),
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+      }
+      for (const client of wss.clients) {
+        client.terminate();
+      }
+      await Promise.allSettled([
+        new Promise<void>((resolve, reject) => {
+          wss.close((err) => (err ? reject(err) : resolve()));
+        }),
+        new Promise<void>((resolve, reject) => {
+          httpServer.close((err) => (err ? reject(err) : resolve()));
+        }),
+      ]);
+      peers.clear();
+      rooms.clear();
+      connectionsByIp.clear();
+      joinAttemptsByIp.clear();
+    },
   };
 }

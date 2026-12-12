@@ -10,8 +10,7 @@ describe('buildHostToolEnv', () => {
     const env = buildHostToolEnv({
       PATH: '/usr/bin',
       APPDIR: '/tmp/.mount_Salinha123',
-      LD_LIBRARY_PATH:
-        '/tmp/.mount_Salinha123/usr/lib:/tmp/.mount_Salinha123:/usr/lib:/opt/lib',
+      LD_LIBRARY_PATH: '/tmp/.mount_Salinha123/usr/lib:/tmp/.mount_Salinha123:/usr/lib:/opt/lib',
     });
 
     expect(env.LD_LIBRARY_PATH).toBe('/usr/lib:/opt/lib');
@@ -182,6 +181,8 @@ describe('findReplacementAppStream', () => {
     expect(findReplacementAppStream(apps, { pid: '2222', binary: 'vesktop' })?.index).toBe(202);
     expect(findReplacementAppStream(apps, { pid: '9999', binary: 'VESKTOP' })?.index).toBe(101);
     expect(findReplacementAppStream(apps, { appName: 'firefox' })?.index).toBe(202);
-    expect(findReplacementAppStream(apps, { pid: '9999', binary: 'vlc', appName: 'VLC' })).toBeUndefined();
+    expect(
+      findReplacementAppStream(apps, { pid: '9999', binary: 'vlc', appName: 'VLC' }),
+    ).toBeUndefined();
   });
 });

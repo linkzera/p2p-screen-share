@@ -4,6 +4,7 @@ import {
   clearHistory,
   loadDisplayName,
   loadHistory,
+  resolveInitialSignalingUrl,
   saveDisplayName,
   saveHistory,
   type StorageLike,
@@ -63,5 +64,27 @@ describe('history storage', () => {
 
     saveDisplayName(storage, '   ');
     expect(loadDisplayName(storage)).toBe('');
+  });
+
+  it('resolves the initial signaling url without stale defaults shadowing the shipped one', () => {
+    // Custom saved server wins over the shipped default.
+    expect(resolveInitialSignalingUrl(['wss://meu.example.com'], 'wss://padrao.example.com')).toBe(
+      'wss://meu.example.com',
+    );
+    // Stale localhost default does not shadow a newly shipped default.
+    expect(resolveInitialSignalingUrl(['ws://localhost:8787'], 'wss://padrao.example.com')).toBe(
+      'wss://padrao.example.com',
+    );
+    // Any non-default saved URL is treated as user-customized and wins (the
+    // history only records URLs the user actually connected with).
+    expect(
+      resolveInitialSignalingUrl(['wss://antigo.example.com'], 'wss://padrao.example.com'),
+    ).toBe('wss://antigo.example.com');
+    // No env: fall back to saved, then localhost.
+    expect(resolveInitialSignalingUrl(['ws://localhost:8787'], undefined)).toBe(
+      'ws://localhost:8787',
+    );
+    expect(resolveInitialSignalingUrl([], undefined)).toBe('ws://localhost:8787');
+    expect(resolveInitialSignalingUrl(['  '], '')).toBe('ws://localhost:8787');
   });
 });

@@ -1,4 +1,5 @@
-import { app, ipcMain, shell, type BrowserWindow } from 'electron';
+import { app, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import { isTrustedSender } from './ipcValidation';
 import { autoUpdater } from 'electron-updater';
 
 export const RELEASES_URL = 'https://github.com/linkzera/salinha-p2p-releases/releases/latest';
@@ -45,15 +46,31 @@ export function setupAutoUpdater(getWindow: () => BrowserWindow | null): void {
     }
   };
 
-  ipcMain.handle('app:version', () => app.getVersion());
+  const assertUpdaterSender = (event: IpcMainInvokeEvent): void => {
+    const win = getWindow();
+    const expected = win && !win.isDestroyed() ? win.webContents : null;
+    if (!isTrustedSender(event.sender, expected)) {
+      throw new Error('IPC rejeitado: remetente não confiável.');
+    }
+  };
 
-  ipcMain.handle('updater:get-status', (): UpdateStatus => currentStatus);
+  ipcMain.handle('app:version', (event) => {
+    assertUpdaterSender(event);
+    return app.getVersion();
+  });
 
-  ipcMain.handle('updater:open-releases', async () => {
+  ipcMain.handle('updater:get-status', (event): UpdateStatus => {
+    assertUpdaterSender(event);
+    return currentStatus;
+  });
+
+  ipcMain.handle('updater:open-releases', async (event) => {
+    assertUpdaterSender(event);
     await shell.openExternal(RELEASES_URL);
   });
 
-  ipcMain.handle('updater:check', async (): Promise<UpdateStatus> => {
+  ipcMain.handle('updater:check', async (event): Promise<UpdateStatus> => {
+    assertUpdaterSender(event);
     lastCheckManual = true;
     if (!app.isPackaged) {
       setStatus({ state: 'not-available', manual: true });
@@ -79,7 +96,8 @@ export function setupAutoUpdater(getWindow: () => BrowserWindow | null): void {
     }
   });
 
-  ipcMain.handle('updater:install', () => {
+  ipcMain.handle('updater:install', (event) => {
+    assertUpdaterSender(event);
     if (app.isPackaged) {
       const win = getWindow();
       if (win && !win.isDestroyed()) {

@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   MAX_DISPLAY_NAME_LENGTH,
+  MAX_SDP_LENGTH,
+  PROTOCOL_VERSION,
+  isSupportedProtocolVersion,
   isValidRoomCode,
   normalizeRoomCode,
   parseClientMessage,
@@ -30,6 +33,116 @@ describe('protocol', () => {
     expect(sanitizeDisplayName(longName)).toBe('A'.repeat(MAX_DISPLAY_NAME_LENGTH));
   });
 
+  it('strips control and bidi spoofing characters and never splits surrogate pairs', () => {
+    expect(sanitizeDisplayName('Al\u202Eice')).toBe('Alice');
+    expect(sanitizeDisplayName('A\nB\tC')).toBe('ABC');
+    const withEmoji = 'A'.repeat(MAX_DISPLAY_NAME_LENGTH - 1) + '\u{1F600}'.repeat(3);
+    const sanitized = sanitizeDisplayName(withEmoji);
+    expect([...sanitized]).toHaveLength(MAX_DISPLAY_NAME_LENGTH);
+    expect(sanitized.endsWith('\u{1F600}')).toBe(true);
+  });
+
+  it('rejects oversized SDP, candidates and ids', () => {
+    const bigSdp = 'x'.repeat(MAX_SDP_LENGTH + 1);
+    expect(
+      parseClientMessage(
+        JSON.stringify({
+          type: 'offer',
+          targetPeerId: 'peer-1',
+          streamPeerId: 'peer-0',
+          sdp: { type: 'offer', sdp: bigSdp },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseClientMessage(
+        JSON.stringify({
+          type: 'ice-candidate',
+          targetPeerId: 'peer-1',
+          streamPeerId: 'peer-0',
+          candidate: { candidate: 'c'.repeat(3000) },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseClientMessage(
+        JSON.stringify({
+          type: 'offer',
+          targetPeerId: 'p'.repeat(200),
+          streamPeerId: 'peer-0',
+          sdp: { type: 'offer', sdp: 'v=0' },
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it('parses room password and protocol version, rejecting malformed values', () => {
+    expect(
+      parseClientMessage(
+        JSON.stringify({
+          type: 'join-room',
+          roomCode: 'SALA1',
+          password: '  segredo1 ',
+          protocolVersion: PROTOCOL_VERSION,
+        }),
+      ),
+    ).toEqual({
+      type: 'join-room',
+      roomCode: 'SALA1',
+      password: 'segredo1',
+      protocolVersion: PROTOCOL_VERSION,
+    });
+    expect(
+      parseClientMessage(JSON.stringify({ type: 'join-room', roomCode: 'SALA1', password: 'abc' })),
+    ).toBeNull();
+    expect(
+      parseClientMessage(
+        JSON.stringify({ type: 'join-room', roomCode: 'SALA1', protocolVersion: 'um' }),
+      ),
+    ).toBeNull();
+    expect(isSupportedProtocolVersion(undefined)).toBe(true);
+    expect(isSupportedProtocolVersion(PROTOCOL_VERSION)).toBe(true);
+    expect(isSupportedProtocolVersion(PROTOCOL_VERSION + 1)).toBe(false);
+  });
+
+  it('parses receiver-state in both directions', () => {
+    expect(
+      parseClientMessage(
+        JSON.stringify({
+          type: 'receiver-state',
+          targetPeerId: 'peer-1',
+          streamPeerId: 'peer-1',
+          receiving: false,
+        }),
+      ),
+    ).toEqual({
+      type: 'receiver-state',
+      targetPeerId: 'peer-1',
+      streamPeerId: 'peer-1',
+      receiving: false,
+    });
+    expect(
+      parseServerMessage(
+        JSON.stringify({
+          type: 'receiver-state',
+          fromPeerId: 'peer-2',
+          streamPeerId: 'peer-1',
+          receiving: true,
+        }),
+      ),
+    ).toEqual({
+      type: 'receiver-state',
+      fromPeerId: 'peer-2',
+      streamPeerId: 'peer-1',
+      receiving: true,
+    });
+    expect(
+      parseClientMessage(
+        JSON.stringify({ type: 'receiver-state', targetPeerId: 'peer-1', streamPeerId: 'peer-1' }),
+      ),
+    ).toBeNull();
+  });
+
   it('parses valid client messages', () => {
     expect(parseClientMessage(JSON.stringify({ type: 'create-room' }))).toEqual({
       type: 'create-room',
@@ -42,11 +155,11 @@ describe('protocol', () => {
       displayName: 'Host',
     });
 
-    expect(
-      parseClientMessage(JSON.stringify({ type: 'create-room', displayName: '   ' })),
-    ).toEqual({
-      type: 'create-room',
-    });
+    expect(parseClientMessage(JSON.stringify({ type: 'create-room', displayName: '   ' }))).toEqual(
+      {
+        type: 'create-room',
+      },
+    );
 
     expect(
       parseClientMessage(

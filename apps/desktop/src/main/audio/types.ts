@@ -30,6 +30,7 @@ export interface VideoSourceItem {
   name: string;
   kind: 'screen' | 'window';
   thumbnailDataUrl: string;
+  iconDataUrl?: string;
 }
 
 export interface StartAudioCaptureOptions {
