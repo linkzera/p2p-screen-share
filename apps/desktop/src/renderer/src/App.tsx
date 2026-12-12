@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { normalizeRoomCode, isValidRoomCode } from '@p2p/shared';
-import { startPcmAudioStream, type PcmAudioStreamHandle } from './audio/pcmAudioStream';
-import {
-  SourcePickerModal,
-  type CaptureSelection,
-  type QualityPreset,
-} from './components/SourcePickerModal';
+import { captureMediaStream, type CaptureSelection } from './audio/mediaCapture';
+import type { PcmAudioStreamHandle } from './audio/pcmAudioStream';
+import { SourcePickerModal } from './components/SourcePickerModal';
 import { BroadcasterPeerManager, ViewerPeerManager } from './webrtc/peerManager';
 import { SignalingClient } from './webrtc/signalingClient';
 import type { UpdateStatus } from '../../main/updater';
@@ -22,23 +19,10 @@ import {
 
 type AppRole = 'lobby' | 'broadcaster' | 'viewer';
 
-function getVideoConstraints(sourceId: string, quality: QualityPreset): MediaTrackConstraints {
-  const presets: Record<QualityPreset, { width: number; height: number; fps: number }> = {
-    '720p30': { width: 1280, height: 720, fps: 30 },
-    '1080p30': { width: 1920, height: 1080, fps: 30 },
-    '1080p60': { width: 1920, height: 1080, fps: 60 },
-  };
-  const { width, height, fps } = presets[quality];
-
-  return {
-    mandatory: {
-      chromeMediaSource: 'desktop',
-      chromeMediaSourceId: sourceId,
-      maxWidth: width,
-      maxHeight: height,
-      maxFrameRate: fps,
-    },
-  } as unknown as MediaTrackConstraints;
+function formatAudioLabel(selection: CaptureSelection): string {
+  if (selection.audioMode === 'none') return 'Sem áudio';
+  if (selection.audioMode === 'system') return 'Áudio: Sistema';
+  return `Áudio: ${selection.appName || `App #${selection.appIndex}`}`;
 }
 
 export function App() {
@@ -62,14 +46,58 @@ export function App() {
   const [copied, setCopied] = useState(false);
   const [viewerVolume, setViewerVolume] = useState(1);
   const [viewerMuted, setViewerMuted] = useState(false);
+  const [activeAudioLabel, setActiveAudioLabel] = useState<string>('');
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>({ state: 'idle' });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const roleRef = useRef<AppRole>(role);
+  roleRef.current = role;
+  const viewerVolumeRef = useRef<number>(viewerVolume);
+  viewerVolumeRef.current = viewerVolume;
+  const viewerMutedRef = useRef<boolean>(viewerMuted);
+  viewerMutedRef.current = viewerMuted;
   const signalingRef = useRef<SignalingClient | null>(null);
   const broadcasterRef = useRef<BroadcasterPeerManager | null>(null);
   const viewerRef = useRef<ViewerPeerManager | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
   const audioHandleRef = useRef<PcmAudioStreamHandle | null>(null);
+
+  const attachVideoStream = useCallback(
+    (stream: MediaStream | null, targetRole: AppRole) => {
+      const videoEl = videoRef.current;
+      if (!videoEl) return;
+
+      if (videoEl.srcObject !== stream) {
+        videoEl.srcObject = stream;
+      }
+
+      if (targetRole === 'viewer') {
+        videoEl.volume = viewerVolumeRef.current;
+        videoEl.muted = viewerMutedRef.current;
+      } else if (targetRole === 'broadcaster') {
+        videoEl.muted = true;
+      }
+
+      if (stream) {
+        void videoEl.play().catch(() => {});
+      }
+    },
+    [],
+  );
+
+  const handleVideoRef = useCallback(
+    (el: HTMLVideoElement | null) => {
+      videoRef.current = el;
+      if (!el) return;
+      if (roleRef.current === 'broadcaster' && localStreamRef.current) {
+        attachVideoStream(localStreamRef.current, 'broadcaster');
+      } else if (roleRef.current === 'viewer' && remoteStreamRef.current) {
+        attachVideoStream(remoteStreamRef.current, 'viewer');
+      }
+    },
+    [attachVideoStream],
+  );
 
   const stopLocalMedia = useCallback(async () => {
     if (audioHandleRef.current) {
@@ -94,9 +122,11 @@ export function App() {
     viewerRef.current = null;
     signalingRef.current?.disconnect();
     signalingRef.current = null;
+    remoteStreamRef.current = null;
     await stopLocalMedia();
     setRole('lobby');
     setActiveRoomCode('');
+    setActiveAudioLabel('');
     setViewerCount(0);
     setConnectionState('Desconectado');
   }, [stopLocalMedia]);
@@ -118,36 +148,26 @@ export function App() {
     }
   }, [viewerVolume, viewerMuted, role]);
 
+  useEffect(() => {
+    if (role === 'broadcaster' && localStreamRef.current) {
+      attachVideoStream(localStreamRef.current, 'broadcaster');
+    } else if (role === 'viewer' && remoteStreamRef.current) {
+      attachVideoStream(remoteStreamRef.current, 'viewer');
+    }
+  }, [role, attachVideoStream]);
+
   const startCaptureWithSelection = async (selection: CaptureSelection): Promise<MediaStream> => {
     await stopLocalMedia();
 
-    const videoStream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: getVideoConstraints(selection.videoSource.id, selection.quality),
+    const { stream, audioHandle } = await captureMediaStream(selection, {
+      onAudioError: (msg) => setError(`Áudio: ${msg}`),
     });
 
-    const combined = new MediaStream();
-    for (const track of videoStream.getVideoTracks()) {
-      combined.addTrack(track);
-    }
-
-    if (selection.audioMode !== 'none') {
-      const handle = await startPcmAudioStream(
-        {
-          mode: selection.audioMode,
-          appIndex: selection.appIndex,
-        },
-        (msg) => setError(`Áudio: ${msg}`),
-      );
-      audioHandleRef.current = handle;
-      combined.addTrack(handle.track);
-    }
-
-    localStreamRef.current = combined;
-    if (videoRef.current) {
-      videoRef.current.srcObject = combined;
-    }
-    return combined;
+    audioHandleRef.current = audioHandle;
+    localStreamRef.current = stream;
+    setActiveAudioLabel(formatAudioLabel(selection));
+    attachVideoStream(stream, 'broadcaster');
+    return stream;
   };
 
   const recordSignalingUrl = useCallback((url: string) => {
@@ -251,9 +271,8 @@ export function App() {
               client,
               msg.broadcasterId,
               (remoteStream) => {
-                if (videoRef.current) {
-                  videoRef.current.srcObject = remoteStream;
-                }
+                remoteStreamRef.current = remoteStream;
+                attachVideoStream(remoteStream, 'viewer');
               },
               (state) => {
                 setConnectionState(`WebRTC: ${state}`);
@@ -448,7 +467,10 @@ export function App() {
                 {copied ? 'Copiado!' : 'Copiar Código'}
               </button>
               {role === 'broadcaster' && (
-                <span className="status-pill">{viewerCount} espectador(es)</span>
+                <>
+                  <span className="status-pill">{viewerCount} espectador(es)</span>
+                  {activeAudioLabel && <span className="status-pill">{activeAudioLabel}</span>}
+                </>
               )}
             </div>
 
@@ -466,7 +488,7 @@ export function App() {
 
           <div className="video-wrapper">
             <video
-              ref={videoRef}
+              ref={handleVideoRef}
               autoPlay
               playsInline
               muted={role === 'broadcaster' || viewerMuted}

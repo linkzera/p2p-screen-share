@@ -8,6 +8,7 @@ export class FallbackAudioAdapter implements AudioCaptureAdapter {
   async listSources(): Promise<AudioSourcesInfo> {
     return {
       platform: process.platform,
+      captureMethod: process.platform === 'win32' ? 'display-media' : 'none',
       supportsSystemAudio: process.platform === 'win32',
       supportsAppIsolation: false,
       defaultSinkName: null,
@@ -20,8 +21,7 @@ export class FallbackAudioAdapter implements AudioCaptureAdapter {
     _onChunk: (pcmChunk: Buffer) => void,
     _onError: (err: Error) => void,
   ): Promise<void> {
-    // On Windows, system loopback audio is captured via Electron's desktopCapturer/displayMedia.
-    // Per-app isolation requires platform-specific native modules not enabled in this fallback.
+    throw new Error('Captura PCM via IPC não é suportada nesta plataforma; use getDisplayMedia.');
   }
 
   async stopCapture(): Promise<void> {

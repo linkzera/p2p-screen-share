@@ -5,6 +5,65 @@ export interface PcmAudioStreamHandle {
   stop: () => Promise<void>;
 }
 
+const PCM_PROCESSOR_CODE = `
+class PcmRingBufferProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    // 48kHz stereo * 0.25s = 12000 frames (24000 interleaved float32 samples)
+    this.capacityFrames = 12000;
+    this.left = new Float32Array(this.capacityFrames);
+    this.right = new Float32Array(this.capacityFrames);
+    this.writeIndex = 0;
+    this.readIndex = 0;
+    this.availableFrames = 0;
+
+    this.port.onmessage = (event) => {
+      const interleaved = event.data;
+      if (!(interleaved instanceof Float32Array)) return;
+      const frameCount = Math.floor(interleaved.length / 2);
+
+      for (let i = 0; i < frameCount; i++) {
+        this.left[this.writeIndex] = interleaved[i * 2];
+        this.right[this.writeIndex] = interleaved[i * 2 + 1];
+        this.writeIndex = (this.writeIndex + 1) % this.capacityFrames;
+
+        if (this.availableFrames < this.capacityFrames) {
+          this.availableFrames++;
+        } else {
+          // Drop oldest frame on overflow to keep latency bounded
+          this.readIndex = (this.readIndex + 1) % this.capacityFrames;
+        }
+      }
+    };
+  }
+
+  process(_inputs, outputs) {
+    const output = outputs[0];
+    if (!output || output.length === 0) return true;
+
+    const outLeft = output[0];
+    const outRight = output[1] || output[0];
+    const framesNeeded = outLeft.length;
+
+    for (let i = 0; i < framesNeeded; i++) {
+      if (this.availableFrames > 0) {
+        outLeft[i] = this.left[this.readIndex];
+        outRight[i] = this.right[this.readIndex];
+        this.readIndex = (this.readIndex + 1) % this.capacityFrames;
+        this.availableFrames--;
+      } else {
+        outLeft[i] = 0;
+        outRight[i] = 0;
+      }
+    }
+
+    return true;
+  }
+}
+
+registerProcessor('pcm-ring-buffer-processor', PcmRingBufferProcessor);
+`;
+
 /**
  * Starts PCM capture in the Electron main process and bridges it into a WebRTC-ready
  * MediaStreamTrack via AudioContext + AudioWorkletNode.
@@ -14,7 +73,17 @@ export async function startPcmAudioStream(
   onError?: (message: string) => void,
 ): Promise<PcmAudioStreamHandle> {
   const audioCtx = new AudioContext({ sampleRate: 48000 });
-  await audioCtx.audioWorklet.addModule('./pcm-processor.js');
+  const moduleUrl = URL.createObjectURL(
+    new Blob([PCM_PROCESSOR_CODE], { type: 'application/javascript' }),
+  );
+  try {
+    await audioCtx.audioWorklet.addModule(moduleUrl);
+  } catch (err) {
+    await audioCtx.close().catch(() => {});
+    throw err;
+  } finally {
+    URL.revokeObjectURL(moduleUrl);
+  }
 
   const workletNode = new AudioWorkletNode(audioCtx, 'pcm-ring-buffer-processor', {
     numberOfInputs: 0,
@@ -25,9 +94,17 @@ export async function startPcmAudioStream(
   const destination = audioCtx.createMediaStreamDestination();
   workletNode.connect(destination);
 
+  let stopped = false;
+  audioCtx.onstatechange = () => {
+    if (!stopped && audioCtx.state === 'suspended') {
+      void audioCtx.resume().catch(() => {});
+    }
+  };
+
   let remainder = new Uint8Array(0);
 
   const unsubscribeChunk = window.electronAPI.onAudioPcmChunk((chunk) => {
+    if (stopped) return;
     // Ensure byte alignment to 8 bytes (2 channels * 4 bytes per float32)
     let combined: Uint8Array;
     if (remainder.length > 0) {
@@ -56,38 +133,49 @@ export async function startPcmAudioStream(
     onError?.(msg);
   });
 
+  const cleanupAudioGraph = async () => {
+    stopped = true;
+    audioCtx.onstatechange = null;
+    unsubscribeChunk();
+    unsubscribeError();
+    workletNode.disconnect();
+    await audioCtx.close().catch(() => {});
+  };
+
   try {
     await window.electronAPI.startAudioCapture(options);
     if (audioCtx.state === 'suspended') {
       await audioCtx.resume();
     }
   } catch (err) {
-    unsubscribeChunk();
-    unsubscribeError();
-    workletNode.disconnect();
-    await audioCtx.close();
+    await cleanupAudioGraph();
     throw err;
   }
 
   const track = destination.stream.getAudioTracks()[0];
   if (!track) {
+    await window.electronAPI.stopAudioCapture().catch(() => {});
+    await cleanupAudioGraph();
     throw new Error('Falha ao criar MediaStreamTrack de áudio.');
   }
 
-  let stopped = false;
+  // Retain strong references to prevent Chromium GC from sweeping active WebAudio nodes.
+  const retainedRefs = { audioCtx, workletNode, destination };
+
   return {
     track,
     stop: async () => {
       if (stopped) return;
       stopped = true;
+      audioCtx.onstatechange = null;
       unsubscribeChunk();
       unsubscribeError();
       try {
         await window.electronAPI.stopAudioCapture();
       } finally {
         track.stop();
-        workletNode.disconnect();
-        await audioCtx.close();
+        retainedRefs.workletNode.disconnect();
+        await retainedRefs.audioCtx.close().catch(() => {});
       }
     },
   };

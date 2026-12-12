@@ -1,5 +1,12 @@
 export type AudioCaptureMode = 'none' | 'system' | 'app';
 
+export type AudioCaptureMethod = 'pcm-ipc' | 'display-media' | 'none';
+
+export interface PrepareDisplayMediaOptions {
+  videoSourceId: string;
+  captureSystemAudio: boolean;
+}
+
 export interface AppAudioSource {
   index: number;
   appName: string;
@@ -10,6 +17,7 @@ export interface AppAudioSource {
 
 export interface AudioSourcesInfo {
   platform: NodeJS.Platform;
+  captureMethod: AudioCaptureMethod;
   supportsSystemAudio: boolean;
   supportsAppIsolation: boolean;
   defaultSinkName: string | null;
@@ -26,6 +34,9 @@ export interface VideoSourceItem {
 export interface StartAudioCaptureOptions {
   mode: Exclude<AudioCaptureMode, 'none'>;
   appIndex?: number;
+  appName?: string;
+  binary?: string | null;
+  pid?: string | null;
 }
 
 export interface AudioCaptureAdapter {

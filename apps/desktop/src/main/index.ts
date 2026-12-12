@@ -1,15 +1,21 @@
 import { app, BrowserWindow, desktopCapturer, ipcMain, session } from 'electron';
 import path from 'node:path';
 import { createAudioCaptureAdapter } from './audio';
-import type { StartAudioCaptureOptions, VideoSourceItem } from './audio/types';
+import type {
+  PrepareDisplayMediaOptions,
+  StartAudioCaptureOptions,
+  VideoSourceItem,
+} from './audio/types';
 import { setupAutoUpdater } from './updater';
 
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
 }
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 const audioAdapter = createAudioCaptureAdapter();
 let mainWindow: BrowserWindow | null = null;
+let pendingDisplayMedia: PrepareDisplayMediaOptions | null = null;
 
 function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
@@ -24,6 +30,7 @@ function createWindow(): BrowserWindow {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      backgroundThrottling: false,
     },
   });
 
@@ -34,6 +41,7 @@ function createWindow(): BrowserWindow {
   }
 
   win.on('closed', () => {
+    pendingDisplayMedia = null;
     void audioAdapter.stopCapture();
     if (mainWindow === win) {
       mainWindow = null;
@@ -45,16 +53,45 @@ function createWindow(): BrowserWindow {
 
 app.whenReady().then(() => {
   session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
-    const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
-    const first = sources[0];
-    if (!first) {
-      callback({});
-      return;
+    let answered = false;
+    const safeCallback = (streams: Electron.Streams) => {
+      if (answered) return;
+      answered = true;
+      try {
+        callback(streams);
+      } catch {
+        // Request may have already been canceled or timed out.
+      }
+    };
+
+    const selection = pendingDisplayMedia;
+    pendingDisplayMedia = null;
+
+    try {
+      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+      const selected = selection
+        ? (sources.find((s) => s.id === selection.videoSourceId) ?? sources[0])
+        : sources[0];
+
+      if (!selected) {
+        safeCallback({});
+        return;
+      }
+
+      safeCallback({
+        video: selected,
+        audio: process.platform === 'win32' && selection?.captureSystemAudio ? 'loopback' : undefined,
+      });
+    } catch {
+      safeCallback({});
     }
-    callback({
-      video: first,
-      audio: process.platform === 'win32' ? 'loopback' : undefined,
-    });
+  });
+
+  ipcMain.handle('capture:prepare-display-media', (_event, options: PrepareDisplayMediaOptions) => {
+    pendingDisplayMedia = {
+      videoSourceId: options.videoSourceId,
+      captureSystemAudio: Boolean(options.captureSystemAudio),
+    };
   });
 
   ipcMain.handle('sources:list-video', async (): Promise<VideoSourceItem[]> => {

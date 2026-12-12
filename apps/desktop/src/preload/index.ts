@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AudioSourcesInfo,
+  PrepareDisplayMediaOptions,
   StartAudioCaptureOptions,
   VideoSourceItem,
 } from '../main/audio/types';
@@ -9,6 +10,7 @@ import type { UpdateStatus } from '../main/updater';
 export interface ElectronAPI {
   listVideoSources: () => Promise<VideoSourceItem[]>;
   listAudioSources: () => Promise<AudioSourcesInfo>;
+  prepareDisplayMedia: (options: PrepareDisplayMediaOptions) => Promise<void>;
   startAudioCapture: (options: StartAudioCaptureOptions) => Promise<void>;
   stopAudioCapture: () => Promise<void>;
   onAudioPcmChunk: (listener: (chunk: Uint8Array) => void) => () => void;
@@ -21,6 +23,7 @@ export interface ElectronAPI {
 const electronAPI: ElectronAPI = {
   listVideoSources: () => ipcRenderer.invoke('sources:list-video'),
   listAudioSources: () => ipcRenderer.invoke('sources:list-audio'),
+  prepareDisplayMedia: (options) => ipcRenderer.invoke('capture:prepare-display-media', options),
   startAudioCapture: (options) => ipcRenderer.invoke('audio:start', options),
   stopAudioCapture: () => ipcRenderer.invoke('audio:stop'),
   onAudioPcmChunk: (listener) => {

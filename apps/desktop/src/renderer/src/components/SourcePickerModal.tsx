@@ -4,37 +4,15 @@ import type {
   AudioSourcesInfo,
   VideoSourceItem,
 } from '../../../main/audio/types';
+import type { CaptureSelection, QualityPreset } from '../audio/mediaCapture';
+import { findMatchingAppIndex } from './sourceMatching';
 
-export type QualityPreset = '720p30' | '1080p30' | '1080p60';
-
-export interface CaptureSelection {
-  videoSource: VideoSourceItem;
-  audioMode: AudioCaptureMode;
-  appIndex?: number;
-  quality: QualityPreset;
-}
+export type { CaptureSelection, QualityPreset };
 
 interface SourcePickerModalProps {
   isOpen: boolean;
   onClose: () => void;
   onConfirm: (selection: CaptureSelection) => void;
-}
-
-function findMatchingAppIndex(
-  windowTitle: string,
-  audioInfo: AudioSourcesInfo | null,
-): number | undefined {
-  if (!audioInfo || audioInfo.apps.length === 0) return undefined;
-  const normalizedTitle = windowTitle.toLowerCase();
-  const match = audioInfo.apps.find((app) => {
-    const appName = app.appName.toLowerCase();
-    const binary = app.binary?.toLowerCase() ?? '';
-    return (
-      (appName.length > 2 && normalizedTitle.includes(appName)) ||
-      (binary.length > 2 && normalizedTitle.includes(binary))
-    );
-  });
-  return match?.index ?? audioInfo.apps[0]?.index;
 }
 
 export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerModalProps) {
@@ -68,7 +46,19 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
             ? prev
             : audio.apps[0]?.index,
         );
+      } else {
+        setSelectedAppIndex(undefined);
       }
+
+      setAudioMode((prev) => {
+        if (prev === 'system' && !audio.supportsSystemAudio) {
+          return 'none';
+        }
+        if (prev === 'app' && !audio.supportsAppIsolation) {
+          return audio.supportsSystemAudio ? 'system' : 'none';
+        }
+        return prev;
+      });
     } finally {
       setLoading(false);
     }
@@ -95,9 +85,12 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
     if (source.kind === 'screen') {
       setAudioMode(audioInfo?.supportsSystemAudio ? 'system' : 'none');
     } else {
-      if (audioInfo?.supportsAppIsolation && audioInfo.apps.length > 0) {
+      const matchedIndex = audioInfo?.supportsAppIsolation
+        ? findMatchingAppIndex(source.name, audioInfo)
+        : undefined;
+      if (matchedIndex !== undefined) {
         setAudioMode('app');
-        setSelectedAppIndex(findMatchingAppIndex(source.name, audioInfo));
+        setSelectedAppIndex(matchedIndex);
       } else if (audioInfo?.supportsSystemAudio) {
         setAudioMode('system');
       } else {
@@ -207,6 +200,12 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
             </label>
           </div>
 
+          {audioInfo?.captureMethod === 'display-media' && (
+            <span className="field-label" style={{ opacity: 0.8 }}>
+              No Windows, a captura transmite o áudio do sistema inteiro via loopback.
+            </span>
+          )}
+
           {audioMode === 'app' && (
             <div className="field-group">
               <label className="field-label" htmlFor="app-audio-select">
@@ -266,10 +265,18 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
             disabled={!canConfirm}
             onClick={() => {
               if (!selectedSource) return;
+              const selectedApp =
+                audioMode === 'app'
+                  ? audioInfo?.apps.find((a) => a.index === selectedAppIndex)
+                  : undefined;
               onConfirm({
                 videoSource: selectedSource,
                 audioMode,
+                captureMethod: audioInfo?.captureMethod ?? 'none',
                 appIndex: audioMode === 'app' ? selectedAppIndex : undefined,
+                appName: selectedApp?.appName,
+                binary: selectedApp?.binary,
+                pid: selectedApp?.pid,
                 quality,
               });
             }}

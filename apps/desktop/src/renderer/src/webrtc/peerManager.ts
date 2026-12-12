@@ -8,6 +8,55 @@ const RTC_CONFIG: RTCConfiguration = {
   ],
 };
 
+/**
+ * Ensures WebRTC Opus SDP negotiates stereo desktop audio instead of mono voice defaults.
+ */
+export function preferStereoOpus(sdp: string): string {
+  const lineEnding = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(/\r?\n/);
+  const rtpmapRegex = /^a=rtpmap:(\d+)\s+opus\/48000\/2\b/i;
+
+  let opusPayloadType: string | null = null;
+  for (const line of lines) {
+    const match = rtpmapRegex.exec(line);
+    if (match) {
+      opusPayloadType = match[1];
+      break;
+    }
+  }
+
+  if (!opusPayloadType) return sdp;
+
+  const fmtpPrefix = `a=fmtp:${opusPayloadType} `;
+  let foundFmtp = false;
+
+  const updated = lines.map((line) => {
+    if (!line.startsWith(fmtpPrefix)) return line;
+    foundFmtp = true;
+    const params = line.slice(fmtpPrefix.length);
+    const additions: string[] = [];
+    if (!/\bstereo=/.test(params)) additions.push('stereo=1');
+    if (!/\bsprop-stereo=/.test(params)) additions.push('sprop-stereo=1');
+    if (!/\bmaxaveragebitrate=/.test(params)) additions.push('maxaveragebitrate=128000');
+    if (additions.length === 0) return line;
+    const separator = params.trim().length > 0 ? ';' : '';
+    return `${line}${separator}${additions.join(';')}`;
+  });
+
+  if (!foundFmtp) {
+    const rtpmapIndex = updated.findIndex((line) => rtpmapRegex.test(line));
+    if (rtpmapIndex !== -1) {
+      updated.splice(
+        rtpmapIndex + 1,
+        0,
+        `${fmtpPrefix}minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000`,
+      );
+    }
+  }
+
+  return updated.join(lineEnding);
+}
+
 export class BroadcasterPeerManager {
   private peers = new Map<string, RTCPeerConnection>();
   private stream: MediaStream | null = null;
@@ -79,7 +128,10 @@ export class BroadcasterPeerManager {
 
   private async createAndSendOffer(peerId: string, pc: RTCPeerConnection): Promise<void> {
     const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
+    const tunedOffer: RTCSessionDescriptionInit = offer.sdp
+      ? { type: offer.type, sdp: preferStereoOpus(offer.sdp) }
+      : offer;
+    await pc.setLocalDescription(tunedOffer);
     if (pc.localDescription) {
       this.signaling.send({
         type: 'offer',
@@ -166,7 +218,10 @@ export class ViewerPeerManager {
     if (!this.pc) return;
     await this.pc.setRemoteDescription(new RTCSessionDescription(sdp));
     const answer = await this.pc.createAnswer();
-    await this.pc.setLocalDescription(answer);
+    const tunedAnswer: RTCSessionDescriptionInit = answer.sdp
+      ? { type: answer.type, sdp: preferStereoOpus(answer.sdp) }
+      : answer;
+    await this.pc.setLocalDescription(tunedAnswer);
     if (this.pc.localDescription) {
       this.signaling.send({
         type: 'answer',
@@ -189,5 +244,9 @@ export class ViewerPeerManager {
       this.pc.close();
       this.pc = null;
     }
+    for (const track of this.remoteStream.getTracks()) {
+      this.remoteStream.removeTrack(track);
+    }
+    this.remoteStream = new MediaStream();
   }
 }
