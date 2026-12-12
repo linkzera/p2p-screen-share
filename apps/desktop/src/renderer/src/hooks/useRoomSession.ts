@@ -274,6 +274,19 @@ export function useRoomSession(options: UseRoomSessionOptions) {
         const sanitizedName = sanitizeDisplayName(params.displayName);
         saveDisplayName(window.localStorage, sanitizedName);
 
+        // A legacy server replies without protocolVersion and silently ignores
+        // the room password — refuse to pretend the room is protected.
+        const rejectLegacyServerWithPassword = (version: number | undefined): boolean => {
+          if (!params.password || version !== undefined) return false;
+          const message =
+            'O servidor de sinalização é antigo e não suporta senha de sala. Atualize o servidor antes de usar senha.';
+          logRenderer('error', 'signaling', message);
+          setError(message);
+          setConnectionState('Servidor incompatível');
+          void cleanupSession();
+          return true;
+        };
+
         const checkProtocolVersion = (version: number | undefined): boolean => {
           if (isSupportedProtocolVersion(version)) return true;
           const message =
@@ -300,6 +313,7 @@ export function useRoomSession(options: UseRoomSessionOptions) {
         client.onMessage((msg) => {
           switch (msg.type) {
             case 'room-created': {
+              if (rejectLegacyServerWithPassword(msg.protocolVersion)) break;
               if (!checkProtocolVersion(msg.protocolVersion)) break;
               peerManagerRef.current?.closeAll();
               const manager = createRoomPeerManager(client, msg.peerId);
@@ -322,6 +336,7 @@ export function useRoomSession(options: UseRoomSessionOptions) {
               break;
             }
             case 'room-joined': {
+              if (rejectLegacyServerWithPassword(msg.protocolVersion)) break;
               if (!checkProtocolVersion(msg.protocolVersion)) break;
               peerManagerRef.current?.closeAll();
               const manager = createRoomPeerManager(client, msg.peerId);

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { createServer, type Server as HttpServer } from 'node:http';
+import { createServer, type IncomingMessage, type Server as HttpServer } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   MAX_PARTICIPANTS,
@@ -105,6 +105,8 @@ export interface SignalingServerOptions {
   maxConnectionsPerIp?: number;
   joinAttemptsPerMinute?: number;
   rateLimit?: RateLimitOptions;
+  /** Trust X-Forwarded-For (only behind a trusted reverse proxy, e.g. TRUST_PROXY=1). */
+  trustProxy?: boolean;
 }
 
 export interface SignalingServerHandle {
@@ -136,6 +138,17 @@ export async function createSignalingServer(
   const rateCapacity = options.rateLimit?.capacity ?? DEFAULT_RATE_CAPACITY;
   const rateRefillPerSecond = options.rateLimit?.refillPerSecond ?? DEFAULT_RATE_REFILL_PER_SECOND;
   const maxRateViolations = options.rateLimit?.maxViolations ?? DEFAULT_MAX_RATE_VIOLATIONS;
+  const trustProxy = options.trustProxy ?? false;
+
+  function getClientIp(req: IncomingMessage): string {
+    if (trustProxy) {
+      const forwarded = req.headers['x-forwarded-for'];
+      const first = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+      const ip = first?.split(',')[0]?.trim();
+      if (ip && ip.length <= 64) return ip;
+    }
+    return req.socket.remoteAddress ?? 'unknown';
+  }
 
   const httpServer = createServer((req, res) => {
     const url = req.url ?? '/';
@@ -163,7 +176,7 @@ export async function createSignalingServer(
     server: httpServer,
     maxPayload: options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES,
     verifyClient: (info, cb) => {
-      const ip = info.req.socket.remoteAddress ?? 'unknown';
+      const ip = getClientIp(info.req);
       if (peers.size >= maxPeers || (connectionsByIp.get(ip) ?? 0) >= maxConnectionsPerIp) {
         cb(false, 429, 'Too Many Connections');
         return;
@@ -242,11 +255,20 @@ export async function createSignalingServer(
     const recent = (joinAttemptsByIp.get(ip) ?? []).filter((t) => now - t < JOIN_WINDOW_MS);
     recent.push(now);
     joinAttemptsByIp.set(ip, recent);
+    // Bound memory under IP rotation: evict fully-expired entries when the map grows large.
+    if (joinAttemptsByIp.size > 10_000) {
+      const cutoff = now - JOIN_WINDOW_MS;
+      for (const [key, stamps] of joinAttemptsByIp) {
+        if (stamps.every((t) => t < cutoff)) {
+          joinAttemptsByIp.delete(key);
+        }
+      }
+    }
     return recent.length <= joinAttemptsPerMinute;
   }
 
   wss.on('connection', (ws, req) => {
-    const ip = req.socket.remoteAddress ?? 'unknown';
+    const ip = getClientIp(req);
     connectionsByIp.set(ip, (connectionsByIp.get(ip) ?? 0) + 1);
     const peer: Peer = {
       id: randomUUID(),
@@ -303,6 +325,14 @@ export async function createSignalingServer(
 
         switch (msg.type) {
           case 'create-room': {
+            if (msg.protocolVersion !== undefined && msg.protocolVersion > PROTOCOL_VERSION) {
+              send(ws, {
+                type: 'error',
+                code: 'UNSUPPORTED_PROTOCOL',
+                message: 'Cliente mais novo que o servidor. Atualize o servidor de sinalização.',
+              });
+              return;
+            }
             if (!recordJoinAttempt(peer.ip)) {
               send(ws, {
                 type: 'error',
@@ -342,6 +372,14 @@ export async function createSignalingServer(
           }
 
           case 'join-room': {
+            if (msg.protocolVersion !== undefined && msg.protocolVersion > PROTOCOL_VERSION) {
+              send(ws, {
+                type: 'error',
+                code: 'UNSUPPORTED_PROTOCOL',
+                message: 'Cliente mais novo que o servidor. Atualize o servidor de sinalização.',
+              });
+              return;
+            }
             if (!recordJoinAttempt(peer.ip)) {
               send(ws, {
                 type: 'error',

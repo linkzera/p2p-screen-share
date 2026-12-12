@@ -50,12 +50,13 @@ describe('ipcValidation', () => {
     expect(() => validateLogPayload({ level: 'info', scope: '', message: 'b' })).toThrow(TypeError);
   });
 
-  it('checks sender identity', () => {
+  it('checks sender identity fail-closed', () => {
     const sender = {};
     const other = {};
     expect(isTrustedSender(sender, sender)).toBe(true);
     expect(isTrustedSender(sender, other)).toBe(false);
-    expect(isTrustedSender(sender, null)).toBe(true);
-    expect(isTrustedSender(sender, undefined)).toBe(true);
+    expect(isTrustedSender(sender, null)).toBe(false);
+    expect(isTrustedSender(sender, undefined)).toBe(false);
+    expect(isTrustedSender(undefined, sender)).toBe(false);
   });
 });

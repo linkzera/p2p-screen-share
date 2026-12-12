@@ -115,8 +115,11 @@ export function validateLogPayload(input: unknown): ValidatedLogPayload {
   return { level: level as LogLevel, scope, message };
 }
 
-/** True when the IPC sender is the expected webContents (or none is bound). */
+/**
+ * Fail-closed sender check: trusted only when an expected webContents is
+ * bound and the IPC sender is exactly that object.
+ */
 export function isTrustedSender(sender: unknown, expected: unknown): boolean {
-  if (expected === null || expected === undefined) return true;
+  if (expected === null || expected === undefined) return false;
   return sender === expected;
 }

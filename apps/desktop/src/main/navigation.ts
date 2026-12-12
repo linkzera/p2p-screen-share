@@ -33,7 +33,12 @@ export function isAllowedNavigation(url: string, options: NavigationOptions): bo
   }
 
   if (parsed.protocol !== 'file:') return false;
-  const pathname = decodeURIComponent(parsed.pathname).replace(/\\/g, '/');
+  let pathname: string;
+  try {
+    pathname = decodeURIComponent(parsed.pathname).replace(/\\/g, '/');
+  } catch {
+    return false;
+  }
   return pathname.endsWith('/dist/index.html');
 }
 

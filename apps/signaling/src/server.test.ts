@@ -586,4 +586,39 @@ describe('signaling server', () => {
     c2.send(JSON.stringify({ type: 'join-room', roomCode: 'SALA-NOVA-1' }));
     expect(await fullPromise).toMatchObject({ type: 'error', code: 'SERVER_FULL' });
   });
+
+  it('rejects clients speaking a future protocol version', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1');
+    handles.push(srv);
+
+    const client = await connectClient(srv.port);
+    sockets.push(client);
+    const errPromise = nextMessage(client);
+    client.send(JSON.stringify({ type: 'join-room', roomCode: 'SALA1', protocolVersion: 999 }));
+    expect(await errPromise).toMatchObject({ type: 'error', code: 'UNSUPPORTED_PROTOCOL' });
+  });
+
+  it('keys per-IP connection limits by X-Forwarded-For only when trustProxy is on', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1', {
+      maxConnectionsPerIp: 1,
+      trustProxy: true,
+    });
+    handles.push(srv);
+
+    const connectWithForwardedFor = (ip: string): Promise<WebSocket> =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${srv.port}`, {
+          headers: { 'x-forwarded-for': ip },
+        });
+        sockets.push(ws);
+        ws.once('open', () => resolve(ws));
+        ws.once('error', reject);
+      });
+
+    await connectWithForwardedFor('203.0.113.1');
+    // Same forwarded IP: rejected at handshake (per-IP cap).
+    await expect(connectWithForwardedFor('203.0.113.1')).rejects.toThrow();
+    // Different forwarded IP: admitted even from the same socket address.
+    await expect(connectWithForwardedFor('203.0.113.2')).resolves.toBeInstanceOf(WebSocket);
+  });
 });

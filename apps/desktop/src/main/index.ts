@@ -42,7 +42,8 @@ let pendingDisplayMedia: {
 let activePcmBatcher: PcmChunkBatcher | null = null;
 
 function assertMainSender(event: IpcMainInvokeEvent): void {
-  if (mainWindow && !mainWindow.isDestroyed() && event.sender !== mainWindow.webContents) {
+  // Fail-closed: without a live main window there is no trusted sender.
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
     throw new Error('IPC rejeitado: remetente não confiável.');
   }
 }

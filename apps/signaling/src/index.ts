@@ -3,7 +3,9 @@ import { createSignalingServer } from './server.js';
 const port = Number(process.env.PORT ?? 8787);
 const host = process.env.HOST ?? '0.0.0.0';
 
-const handle = await createSignalingServer(port, host).catch((err) => {
+const handle = await createSignalingServer(port, host, {
+  trustProxy: process.env.TRUST_PROXY === '1',
+}).catch((err) => {
   console.error('[signaling] failed to start:', err);
   process.exit(1);
 });

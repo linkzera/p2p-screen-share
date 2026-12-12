@@ -20,6 +20,10 @@ describe('navigation guards', () => {
     expect(isAllowedNavigation('file:///opt/Salinha/other.html', { isPackaged: true })).toBe(false);
     expect(isAllowedNavigation('http://localhost:5173/', { isPackaged: true })).toBe(false);
     expect(isAllowedNavigation('https://evil.example.com/', { isPackaged: true })).toBe(false);
+    // Malformed percent-encoding must be rejected, not throw.
+    expect(isAllowedNavigation('file:///opt/%E0%A4%A/dist/index.html', { isPackaged: true })).toBe(
+      false,
+    );
   });
 
   it('resolves only the exact selected source, honoring expiry', () => {
