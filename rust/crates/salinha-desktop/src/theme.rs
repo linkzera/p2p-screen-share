@@ -160,7 +160,7 @@ pub fn pill_badge(
     bg: Color32,
     border: Color32,
     text_color: Color32,
-) {
+) -> egui::Response {
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
@@ -168,7 +168,8 @@ pub fn pill_badge(
         .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(12.0).strong().color(text_color));
-        });
+        })
+        .response
 }
 
 pub fn primary_button(label: &str) -> egui::Button<'_> {

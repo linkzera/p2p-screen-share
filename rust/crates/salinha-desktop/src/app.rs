@@ -264,13 +264,18 @@ impl SalinhaApp {
                                 self.show_toast("Diagnóstico copiado!", ui.ctx());
                             }
 
+                            let peer_names: Vec<String> =
+                                snap.peers.iter().map(|p| p.display_name.clone()).collect();
+                            let participants_tooltip =
+                                room_participants_tooltip(&snap.display_name, &peer_names);
                             theme::pill_badge(
                                 ui,
                                 &format!("{} na sala", snap.peers.len() + 1),
                                 BG_TERTIARY,
                                 BORDER,
                                 TEXT_SECONDARY,
-                            );
+                            )
+                            .on_hover_text(participants_tooltip);
                         }
 
                         let (status_text, bg, border, fg) = match &snap.connection {
@@ -1235,6 +1240,18 @@ fn format_stats_badge(stats: &InboundVideoStats) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+fn room_participants_tooltip(local_display_name: &str, peer_names: &[String]) -> String {
+    let local = if local_display_name.trim().is_empty() {
+        "Você"
+    } else {
+        local_display_name
+    };
+    let mut names = Vec::with_capacity(peer_names.len() + 1);
+    names.push(local);
+    names.extend(peer_names.iter().map(String::as_str));
+    format!("Participantes:\n{}", names.join("\n"))
+}
+
 fn find_matching_audio_pid(source_id: &str, apps: &[AppAudioSource]) -> Option<u32> {
     let hwnd_str = source_id.strip_prefix("window:")?;
     let hwnd: usize = hwnd_str.parse().ok()?;
@@ -1307,6 +1324,20 @@ mod tests {
             None
         );
         assert!(after_expiry.is_none());
+    }
+
+    #[test]
+    fn room_participants_tooltip_lists_local_and_remote_names() {
+        let peers = vec!["Alice".to_string(), "Bruno".to_string()];
+        assert_eq!(
+            room_participants_tooltip("Link", &peers),
+            "Participantes:\nLink\nAlice\nBruno"
+        );
+    }
+
+    #[test]
+    fn room_participants_tooltip_falls_back_to_voce_without_local_name() {
+        assert_eq!(room_participants_tooltip("  ", &[]), "Participantes:\nVocê");
     }
 
     #[test]
