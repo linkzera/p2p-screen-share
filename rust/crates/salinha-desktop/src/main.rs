@@ -6,6 +6,7 @@ mod diagnostics;
 mod peer_audio;
 mod session;
 mod theme;
+mod update;
 
 use app::SalinhaApp;
 use eframe::egui;

@@ -640,8 +640,12 @@ export function App() {
           {updateStatus.state !== 'downloaded' && (
             <button
               type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={updateStatus.state === 'checking' || updateStatus.state === 'downloading'}
+              className={`btn btn-secondary btn-sm${updateStatus.state === 'available' ? ' update-notice' : ''}`}
+              disabled={
+                updateStatus.state === 'checking' ||
+                updateStatus.state === 'available' ||
+                updateStatus.state === 'downloading'
+              }
               onClick={() => void checkForUpdates()}
             >
               <RefreshCwIcon
@@ -652,7 +656,13 @@ export function App() {
                     : undefined
                 }
               />
-              {updateStatus.state === 'checking' ? 'Verificando...' : 'Verificar atualização'}
+              {updateStatus.state === 'checking'
+                ? 'Verificando...'
+                : updateStatus.state === 'available'
+                  ? 'Nova versão disponível'
+                  : updateStatus.state === 'downloading'
+                    ? 'Baixando atualização...'
+                    : 'Verificar atualização'}
             </button>
           )}
           <div

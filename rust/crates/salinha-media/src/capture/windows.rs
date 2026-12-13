@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
-use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
@@ -182,11 +182,12 @@ pub fn start_capture(
             .map_err(|_| MediaError::SourceNotFound(source_id.to_owned()))?;
         let monitor = Monitor::from_index(idx)
             .map_err(|e| MediaError::SourceNotFound(format!("{source_id}: {e}")))?;
+        let border_settings = border_settings_without_capture_outline();
 
         let settings = Settings::new(
             monitor,
             CursorCaptureSettings::WithCursor,
-            DrawBorderSettings::Default,
+            border_settings,
             SecondaryWindowSettings::Default,
             MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
@@ -208,11 +209,12 @@ pub fn start_capture(
         if !window.is_valid() {
             return Err(MediaError::SourceNotFound(source_id.to_owned()));
         }
+        let border_settings = border_settings_without_capture_outline();
 
         let settings = Settings::new(
             window,
             CursorCaptureSettings::WithCursor,
-            DrawBorderSettings::Default,
+            border_settings,
             SecondaryWindowSettings::Default,
             MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
@@ -226,4 +228,14 @@ pub fn start_capture(
     }
 
     Err(MediaError::SourceNotFound(source_id.to_owned()))
+}
+
+fn border_settings_without_capture_outline() -> DrawBorderSettings {
+    if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+        DrawBorderSettings::WithoutBorder
+    } else {
+        // Keep capture working on older Windows builds that cannot disable the
+        // system capture outline.
+        DrawBorderSettings::Default
+    }
 }

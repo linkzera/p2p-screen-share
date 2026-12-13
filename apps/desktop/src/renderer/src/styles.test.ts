@@ -55,6 +55,10 @@ describe('stream tile text overflow', () => {
 });
 
 describe('stream tile focus styling', () => {
+  it('does not draw a frame around the shared screen tile', () => {
+    expect(ruleFor('.stream-tile')).not.toMatch(/\bborder(?:-color)?\s*:/);
+  });
+
   it('does not add a colored border or shadow around the focused shared stream', () => {
     expect(css).not.toMatch(
       /\.streams-grid\.has-focus\s+\.stream-tile\.is-focused\s*\{[^}]*\b(?:border(?:-color)?|outline|box-shadow)\s*:/,

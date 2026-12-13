@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -22,6 +23,7 @@ use crate::theme::{
     DANGER, DANGER_BG, DANGER_TEXT, SUCCESS, SUCCESS_BG, SUCCESS_TEXT, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
 };
+use crate::update::{self, UpdateNotice};
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
 
@@ -33,6 +35,11 @@ struct ToastMessage {
 struct TextureSlot {
     revision: u64,
     handle: TextureHandle,
+}
+
+enum UpdateInstallUiStatus {
+    Scheduled(String),
+    Failed(String),
 }
 
 pub struct SalinhaApp {
@@ -51,6 +58,13 @@ pub struct SalinhaApp {
     pip_was_open: bool,
     window_fullscreen: bool,
     toast: Option<ToastMessage>,
+    update_notice_rx: mpsc::Receiver<Option<UpdateNotice>>,
+    update_install_rx: mpsc::Receiver<Result<String, String>>,
+    update_install_tx: mpsc::Sender<Result<String, String>>,
+    update_notice: Option<UpdateNotice>,
+    update_install_status: Option<UpdateInstallUiStatus>,
+    update_installing: bool,
+    dismissed_update_version: Option<String>,
     session: SessionController,
     textures: HashMap<String, TextureSlot>,
 }
@@ -75,6 +89,18 @@ impl SalinhaApp {
 
         let room_input = prefs.last_room_code.clone();
         let session = SessionController::new(cc.egui_ctx.clone());
+        let (update_tx, update_notice_rx) = mpsc::channel();
+        let (update_install_tx, update_install_rx) = mpsc::channel();
+        let update_ctx = cc.egui_ctx.clone();
+        let _ = thread::Builder::new()
+            .name("update-check".to_owned())
+            .spawn(move || loop {
+                if update_tx.send(update::check_for_update()).is_err() {
+                    break;
+                }
+                update_ctx.request_repaint();
+                thread::sleep(update::CHECK_INTERVAL);
+            });
 
         Self {
             prefs,
@@ -92,6 +118,13 @@ impl SalinhaApp {
             pip_was_open: false,
             window_fullscreen: false,
             toast: None,
+            update_notice_rx,
+            update_install_rx,
+            update_install_tx,
+            update_notice: None,
+            update_install_status: None,
+            update_installing: false,
+            dismissed_update_version: None,
             session,
             textures: HashMap::new(),
         }
@@ -258,6 +291,124 @@ impl SalinhaApp {
                     });
                 });
             });
+    }
+
+    fn render_update_notice(&mut self, ui: &mut egui::Ui) {
+        while let Ok(notice) = self.update_notice_rx.try_recv() {
+            if let Some(notice) = notice {
+                if self.dismissed_update_version.as_deref() != Some(&notice.version) {
+                    self.update_notice = Some(notice);
+                }
+            }
+        }
+
+        while let Ok(result) = self.update_install_rx.try_recv() {
+            self.update_installing = false;
+            match result {
+                Ok(version) => {
+                    self.update_notice = None;
+                    self.update_install_status = Some(UpdateInstallUiStatus::Scheduled(version));
+                }
+                Err(message) => {
+                    self.update_install_status = Some(UpdateInstallUiStatus::Failed(message));
+                }
+            }
+        }
+
+        if let Some(status) = &self.update_install_status {
+            let (message, fill, border, color) = match status {
+                UpdateInstallUiStatus::Scheduled(version) => (
+                    format!(
+                        "Atualização v{version} baixada. Será instalada e o app reiniciará ao fechar."
+                    ),
+                    SUCCESS_BG,
+                    SUCCESS,
+                    SUCCESS_TEXT,
+                ),
+                UpdateInstallUiStatus::Failed(message) => (
+                    format!("Falha ao atualizar: {message}"),
+                    DANGER_BG,
+                    DANGER,
+                    DANGER_TEXT,
+                ),
+            };
+            egui::Panel::top("update_install_status")
+                .frame(
+                    egui::Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, border))
+                        .inner_margin(Margin::symmetric(18, 8)),
+                )
+                .show(ui, |ui| {
+                    ui.label(RichText::new(message).strong().color(color));
+                });
+            if matches!(
+                self.update_install_status.as_ref(),
+                Some(UpdateInstallUiStatus::Scheduled(_))
+            ) {
+                return;
+            }
+        }
+
+        let Some(notice) = self.update_notice.clone() else {
+            return;
+        };
+
+        egui::Panel::top("update_notice")
+            .frame(
+                egui::Frame::new()
+                    .fill(ACCENT_BG)
+                    .stroke(Stroke::new(1.0, ACCENT))
+                    .inner_margin(Margin::symmetric(18, 8)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Nova versão v{} disponível.", notice.version))
+                            .strong()
+                            .color(ACCENT_TEXT),
+                    );
+                    if self.update_installing {
+                        ui.label("Baixando e preparando a atualização…");
+                    } else if ui
+                        .add(theme::primary_button("Atualizar ao fechar"))
+                        .clicked()
+                    {
+                        self.start_update_install(notice.clone(), ui.ctx());
+                    }
+                    ui.hyperlink_to("Baixar manualmente", update::RELEASES_URL);
+                    if !self.update_installing
+                        && ui.add(theme::secondary_button("Agora não")).clicked()
+                    {
+                        self.dismissed_update_version = Some(notice.version.clone());
+                        self.update_install_status = None;
+                        self.update_notice = None;
+                    }
+                });
+            });
+    }
+
+    fn start_update_install(&mut self, notice: UpdateNotice, ctx: &egui::Context) {
+        if self.update_installing {
+            return;
+        }
+        self.update_installing = true;
+        self.update_install_status = None;
+        let sender = self.update_install_tx.clone();
+        let repaint = ctx.clone();
+        let spawned = thread::Builder::new()
+            .name("update-install".to_owned())
+            .spawn(move || {
+                let result = update::download_and_schedule_update(&notice).map(|()| notice.version);
+                let _ = sender.send(result);
+                repaint.request_repaint();
+            });
+        if spawned.is_err() {
+            self.update_installing = false;
+            self.update_install_status = Some(UpdateInstallUiStatus::Failed(
+                "Não foi possível iniciar o processo de atualização.".to_owned(),
+            ));
+        }
     }
 
     fn render_lobby(&mut self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
@@ -698,7 +849,6 @@ impl SalinhaApp {
         let avail = ui.available_size();
         egui::Frame::new()
             .fill(BG_VIDEO)
-            .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(0))
             .show(ui, |ui| {
@@ -834,7 +984,6 @@ impl SalinhaApp {
         let avail = ui.available_size();
         egui::Frame::new()
             .fill(BG_VIDEO)
-            .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(0))
             .show(ui, |ui| {
@@ -1033,6 +1182,7 @@ impl eframe::App for SalinhaApp {
         }
         let snap = self.session.snapshot();
         self.render_topbar(ui, &snap);
+        self.render_update_notice(ui);
         if snap.room_code.is_some() {
             self.render_stage(ui, &snap);
         } else {

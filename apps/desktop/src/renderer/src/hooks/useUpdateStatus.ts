@@ -21,15 +21,21 @@ export function useUpdateStatus(onUnmount?: () => void): UseUpdateStatusResult {
   const [installingUpdate, setInstallingUpdate] = useState<boolean>(false);
 
   const onUnmountRef = useRef(onUnmount);
+  const receivedStatusEventRef = useRef(false);
   onUnmountRef.current = onUnmount;
 
   useEffect(() => {
     const unsubscribe = window.electronAPI.onUpdateStatus((status) => {
+      receivedStatusEventRef.current = true;
       setUpdateStatus(status);
     });
     void window.electronAPI
       .getUpdateStatus()
-      .then(setUpdateStatus)
+      .then((status) => {
+        // A pushed update event is newer than the initial snapshot. Do not let
+        // a delayed IPC response replace a visible "update available" notice.
+        if (!receivedStatusEventRef.current) setUpdateStatus(status);
+      })
       .catch(() => {});
     void window.electronAPI
       .getAppVersion()

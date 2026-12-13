@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.5.3
+
+- **Captura de tela/janela no Windows sem contorno do sistema**: desativada a borda que o Windows desenha ao redor do item capturado, quando suportado pelo sistema.
+- **Atualização automática no cliente Windows (Rust)**: verifica novas versões, oferece baixar e instalar a atualização ao fechar o app e valida o SHA-256 do executável; também permite baixar manualmente.
+- **Atualização inicial da v0.5.2 no Windows**: essa versão ainda não tem o verificador. Baixe a v0.5.3 manualmente uma vez; versões futuras poderão ser instaladas pelo app.
+- **Avisos mais visíveis no Electron**: removida a borda ao redor da transmissão e destacado o aviso de nova versão; corrigida uma condição de corrida que podia escondê-lo.
+
 ## v0.5.2
 
 - **Paridade Electron no cliente Windows (Rust)**: lives remotas voltam a abrir mutadas (50% ao desmutar), com preferência de volume/mute lembrada por participante; botão de tela cheia por tile e mini-janela PiP flutuante sempre no topo; áudio do sistema com exclusão automática de eco (Discord/Vesktop/BetterDiscord/Salinha) via fast path/mixer mode WASAPI.

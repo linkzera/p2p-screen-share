@@ -275,6 +275,19 @@ select {
   background: var(--bg-hover-strong);
 }
 
+.btn-secondary.update-notice {
+  background: var(--accent);
+  color: #fff;
+}
+
+.btn-secondary.update-notice:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.btn-secondary.update-notice:disabled {
+  opacity: 1;
+}
+
 .btn-danger {
   background: var(--danger);
   color: #fff;
@@ -646,7 +659,6 @@ select {
 
 .stream-tile {
   background: var(--bg-secondary);
-  border: 1px solid var(--border);
   border-radius: 12px;
   overflow: hidden;
   display: flex;
