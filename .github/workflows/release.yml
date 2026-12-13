@@ -43,30 +43,86 @@ jobs:
       - name: Build
         run: npm run build
 
-  build:
-    needs: verify
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            platform: linux
-            script: dist:linux
-            files: |
-              apps/desktop/release/*.AppImage
-              apps/desktop/release/latest-linux.yml
-          - os: windows-latest
-            platform: windows
-            script: dist:win
-            files: |
-              apps/desktop/release/*.exe
-              apps/desktop/release/latest.yml
-          # macOS fora da release por ora: o runner macOS custa ~10x o Linux
-          # nos minutos do Actions. Para reativar, restaurar a entrada
-          # {os: macos-latest, platform: macos, script: dist:mac, files: dmg/zip/latest-mac.yml}
-          # (a config de build mac em apps/desktop/package.json permanece).
+  verify-rust:
+    runs-on: windows-latest
+    timeout-minutes: 25
 
-    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Check Rust formatting
+        working-directory: rust
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets
+
+      - name: Test Rust workspace
+        working-directory: rust
+        run: cargo test --workspace --locked
+
+  build-windows-rust:
+    needs: [verify, verify-rust]
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Require signaling URL for tagged releases
+        shell: bash
+        env:
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+        run: |
+          if [ -z "$VITE_SIGNALING_URL" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::Variável VITE_SIGNALING_URL não configurada; o release sairia apontando para ws://127.0.0.1:8787. Configure-a em Settings > Variables."
+              exit 1
+            fi
+            echo "::warning::VITE_SIGNALING_URL vazia; este build usará ws://127.0.0.1:8787 por padrão."
+          fi
+
+      - name: Build Windows Rust desktop
+        working-directory: rust
+        run: cargo build --release --locked -p salinha-desktop
+        env:
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+          VITE_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
+
+      - name: Prepare Windows release asset
+        shell: pwsh
+        run: |
+          $version = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force -Path release-win | Out-Null
+          Copy-Item rust/target/release/salinha-desktop.exe "release-win/Salinha-P2P-$version-windows-x86_64.exe"
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: salinha-p2p-windows
+          path: release-win/*
+
+  build-linux-electron:
+    needs: [verify, verify-rust]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v4
@@ -79,10 +135,6 @@ jobs:
           cache: npm
 
       - run: npm ci
-
-      - name: Setup MSVC for Windows audio helper
-        if: matrix.platform == 'windows'
-        uses: ilammy/msvc-dev-cmd@v1
 
       - name: Require signaling URL for tagged releases
         shell: bash
@@ -97,23 +149,23 @@ jobs:
             echo "::warning::VITE_SIGNALING_URL vazia; este build usará ws://localhost:8787 por padrão."
           fi
 
-      - name: Build ${{ matrix.platform }} installer
-        run: npm run ${{ matrix.script }}
+      - name: Build linux installer
+        run: npm run dist:linux
         env:
           VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
-          # TURN opcional: defina a variável (ou secret) VITE_ICE_SERVERS no repo
-          # quando tiver um servidor TURN; sem ela o build usa só STUN público.
           VITE_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
-      - name: Upload build artifact
+      - name: Upload Linux build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: salinha-p2p-${{ matrix.platform }}
-          path: ${{ matrix.files }}
+          name: salinha-p2p-linux
+          path: |
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/latest-linux.yml
 
   attach-release:
-    needs: build
+    needs: [build-windows-rust, build-linux-electron]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 

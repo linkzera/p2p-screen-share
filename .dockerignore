@@ -3,6 +3,7 @@ dist
 dist-electron
 release
 apps/desktop
+rust/target
 .git
 *.log
 .DS_Store

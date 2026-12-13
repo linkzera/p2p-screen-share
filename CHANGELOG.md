@@ -2,6 +2,16 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.5.0
+
+- **Desktop Windows reescrito em Rust nativo**: nova base nativa com `str0m` (WebRTC com descoberta STUN `srflx` para travessia NAT), `egui`/`wgpu`, captura de tela via Windows Graphics Capture e codecs H.264/Opus, entregue como executável único mais leve e rápido. Suporte a TURN relay no cliente Rust fica planejado para uma atualização seguinte.
+- **Áudio isolado por aplicativo no Windows**: captura seletiva via WASAPI Process Loopback com seleção automática ao escolher uma janela e exclusão automática de eco (Discord, Vesktop e Salinha).
+- **Notificações inferiores com auto-dismiss**: avisos como "Código da sala copiado!" e "Diagnóstico copiado!" agora desaparecem automaticamente após 3 segundos e podem ser fechados com um clique.
+- **Servidor de sinalização em Rust (`salinha-signaling`)**: adotado no `Dockerfile` de deploy mantendo compatibilidade total de protocolo com a série `v0.3.x`.
+- **Linux**: mantém o AppImage (Electron) na v0.5.0 enquanto a captura nativa PipeWire em Rust é finalizada.
+- _Atualização a partir da v0.3.x no Windows:_ como a v0.5.0 passa a distribuir o executável único nativo (`Salinha-P2P-0.5.0-windows-x86_64.exe`) em vez do instalador NSIS Electron, usuários Windows da série `v0.3.x` devem baixar a nova versão manualmente.
+- _Nota:_ o executável Windows continua sem assinatura de código (o Windows SmartScreen pode pedir confirmação na primeira execução).
+
 ## v0.3.7
 
 - Correção ao iniciar ou trocar a transmissão já dentro de uma sala: clicar em **Iniciar Transmissão** voltou a atualizar o estado local de transmissão (exibindo a prévia, os controles de troca/parada e o indicador ao vivo), e falhas ao trocar de fonte voltam a reverter o estado corretamente.

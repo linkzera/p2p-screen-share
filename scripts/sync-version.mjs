@@ -5,6 +5,7 @@ const rootDir = path.resolve(process.cwd());
 const checkOnly = process.argv.includes('--check');
 
 const DESKTOP_PKG = 'apps/desktop/package.json';
+const RUST_WORKSPACE_TOML = 'rust/Cargo.toml';
 const SYNC_TARGETS = [
   'package.json',
   'packages/shared/package.json',
@@ -53,6 +54,32 @@ for (const relPath of SYNC_TARGETS) {
     pkg.version = version;
     writeJson(relPath, pkg);
     console.log(`[sync-version] ${relPath}: version -> ${version}`);
+  }
+}
+
+const rustTomlPath = path.join(rootDir, RUST_WORKSPACE_TOML);
+if (fs.existsSync(rustTomlPath)) {
+  const rustToml = fs.readFileSync(rustTomlPath, 'utf8');
+  const workspaceVersionRegex = /^(\[workspace\.package\][\s\S]*?^version\s*=\s*")([^"]+)(")/m;
+  const match = workspaceVersionRegex.exec(rustToml);
+  if (!match) {
+    console.error(
+      `[sync-version] [workspace.package] version não encontrada em ${RUST_WORKSPACE_TOML}`,
+    );
+    process.exit(1);
+  }
+  const currentRustVersion = match[2];
+  if (currentRustVersion !== version) {
+    if (checkOnly) {
+      console.error(
+        `[sync-version] ${RUST_WORKSPACE_TOML}: version=${currentRustVersion} != ${version} (${DESKTOP_PKG})`,
+      );
+      process.exitCode = 1;
+    } else {
+      const updated = rustToml.replace(workspaceVersionRegex, `$1${version}$3`);
+      fs.writeFileSync(rustTomlPath, updated, 'utf8');
+      console.log(`[sync-version] ${RUST_WORKSPACE_TOML}: version -> ${version}`);
+    }
   }
 }
 

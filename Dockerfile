@@ -1,40 +1,30 @@
 # syntax=docker/dockerfile:1
 
-FROM node:24-alpine AS builder
+FROM rust:1-slim-bookworm AS builder
 WORKDIR /app
 
-COPY package.json package-lock.json ./
-COPY packages/shared/package.json ./packages/shared/package.json
-COPY apps/signaling/package.json ./apps/signaling/package.json
+COPY rust ./rust
+WORKDIR /app/rust
+RUN cargo build --release --locked -p salinha-signaling
 
-RUN npm ci --workspace=@p2p/shared --workspace=@p2p/signaling
-
-COPY packages/shared ./packages/shared
-COPY apps/signaling ./apps/signaling
-
-RUN npm --workspace=@p2p/shared run build && npm --workspace=@p2p/signaling run build
-
-FROM node:24-alpine AS runner
+FROM debian:bookworm-slim AS runner
 WORKDIR /app
 
-ENV NODE_ENV=production
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl \
+  && rm -rf /var/lib/apt/lists/* \
+  && useradd --system --no-create-home salinha
+
 ENV PORT=8787
 ENV HOST=0.0.0.0
+ENV RUST_LOG=info
 
-COPY package.json package-lock.json ./
-COPY packages/shared/package.json ./packages/shared/package.json
-COPY apps/signaling/package.json ./apps/signaling/package.json
+COPY --from=builder /app/rust/target/release/salinha-signaling /usr/local/bin/salinha-signaling
 
-# Production dependencies only in the runner image (no typescript/vitest/tsx).
-RUN npm ci --omit=dev --workspace=@p2p/shared --workspace=@p2p/signaling --ignore-scripts
-
-COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
-COPY --from=builder /app/apps/signaling/dist ./apps/signaling/dist
-
-USER node
+USER salinha
 EXPOSE 8787
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-  CMD wget -qO- "http://127.0.0.1:${PORT:-8787}/healthz" >/dev/null || exit 1
+  CMD curl -fsS "http://127.0.0.1:${PORT:-8787}/healthz" >/dev/null || exit 1
 
-CMD ["node", "apps/signaling/dist/index.js"]
+CMD ["/usr/local/bin/salinha-signaling"]
