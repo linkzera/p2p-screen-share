@@ -1,0 +1,45 @@
+pub mod encoding;
+pub mod peer_manager;
+pub mod signaling;
+
+use std::sync::Arc;
+
+pub use salinha_protocol::{ClientMessage, PeerInfo, ServerMessage, PROTOCOL_VERSION};
+
+pub use encoding::{
+    compute_outbound_video_encoding, DegradationPreference, OutboundVideoEncoding, QualityPreset,
+};
+pub use peer_manager::{RoomRtcManager, RtcError, RtcEvent};
+pub use signaling::{
+    compute_reconnect_delay_ms, SignalingClient, SignalingClientConfig, SignalingClientHandle,
+    SignalingEvent,
+};
+
+/// H.264 Annex-B encoded video frame ready for zero-copy fan-out across peers.
+#[derive(Debug, Clone)]
+pub struct EncodedVideoFrame {
+    pub timestamp_us: u64,
+    pub is_keyframe: bool,
+    pub data: Arc<[u8]>,
+}
+
+/// Opus encoded audio frame (48 kHz stereo, 20 ms) ready for zero-copy fan-out.
+#[derive(Debug, Clone)]
+pub struct EncodedAudioFrame {
+    pub timestamp_us: u64,
+    pub data: Arc<[u8]>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InboundVideoStats {
+    pub kbps: u32,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub loss_pct: f32,
+    pub jitter_ms: u32,
+}
+
+pub fn protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}

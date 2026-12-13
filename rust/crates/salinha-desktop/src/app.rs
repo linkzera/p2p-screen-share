@@ -1,0 +1,792 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, Margin, RichText, Shadow, Stroke, TextureHandle,
+    TextureOptions, Vec2,
+};
+use salinha_media::{list_video_sources, AudioCaptureMode, SourceKind, VideoSource};
+use salinha_rtc::{InboundVideoStats, QualityPreset};
+
+use crate::config::{load_prefs, save_prefs, UserPrefs};
+use crate::session::{
+    ConnectionStatus, RemotePeerView, SessionCommand, SessionController, SessionSnapshot,
+    SharedVideoFrame,
+};
+use crate::theme::{
+    self, ACCENT, ACCENT_BG, ACCENT_TEXT, BG_PRIMARY, BG_SECONDARY, BG_TERTIARY, BG_VIDEO, BORDER,
+    DANGER, DANGER_BG, DANGER_TEXT, SUCCESS, SUCCESS_BG, SUCCESS_TEXT, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
+};
+
+struct TextureSlot {
+    revision: u64,
+    handle: TextureHandle,
+}
+
+pub struct SalinhaApp {
+    prefs: UserPrefs,
+    room_input: String,
+    password_input: String,
+    sources: Vec<VideoSource>,
+    selected_source_id: String,
+    audio_mode: AudioCaptureMode,
+    show_local_preview: bool,
+    focused_peer_id: Option<String>,
+    toast: Option<String>,
+    session: SessionController,
+    textures: HashMap<String, TextureSlot>,
+}
+
+impl SalinhaApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply_salinha_theme(&cc.egui_ctx);
+
+        let prefs = load_prefs();
+        let sources = list_video_sources().unwrap_or_default();
+        let selected_source_id = sources.first().map(|s| s.id.clone()).unwrap_or_default();
+
+        let room_input = prefs.last_room_code.clone();
+        let session = SessionController::new(cc.egui_ctx.clone());
+
+        Self {
+            prefs,
+            room_input,
+            password_input: String::new(),
+            sources,
+            selected_source_id,
+            audio_mode: AudioCaptureMode::System,
+            show_local_preview: true,
+            focused_peer_id: None,
+            toast: None,
+            session,
+            textures: HashMap::new(),
+        }
+    }
+
+    fn refresh_sources(&mut self) {
+        self.sources = list_video_sources().unwrap_or_default();
+        if !self.sources.iter().any(|s| s.id == self.selected_source_id) {
+            self.selected_source_id = self
+                .sources
+                .first()
+                .map(|s| s.id.clone())
+                .unwrap_or_default();
+        }
+    }
+
+    fn persist_prefs(&self) {
+        let mut prefs = self.prefs.clone();
+        prefs.last_room_code = self.room_input.trim().to_ascii_uppercase();
+        save_prefs(&prefs);
+    }
+
+    fn render_topbar(&mut self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
+        egui::Panel::top("salinha_topbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SECONDARY)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .inner_margin(Margin::symmetric(18, 10)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Brand dot + title + version badge
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(11.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 5.0, ACCENT);
+
+                    ui.label(
+                        RichText::new("Salinha P2P")
+                            .size(16.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    theme::pill_badge(
+                        ui,
+                        concat!("v", env!("CARGO_PKG_VERSION")),
+                        BG_TERTIARY,
+                        BORDER,
+                        TEXT_MUTED,
+                    );
+
+                    if let Some(code) = snap.room_code.as_deref() {
+                        ui.add_space(6.0);
+                        theme::pill_badge(
+                            ui,
+                            &format!("Sala {code}"),
+                            ACCENT_BG,
+                            ACCENT,
+                            ACCENT_TEXT,
+                        );
+                        if ui.add(theme::secondary_button("Copiar")).clicked() {
+                            ui.ctx().copy_text(code.to_owned());
+                            self.toast = Some("Código da sala copiado!".into());
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if snap.room_code.is_some() {
+                            if ui.add(theme::danger_button("Sair")).clicked() {
+                                self.focused_peer_id = None;
+                                self.textures.clear();
+                                self.session.send(SessionCommand::LeaveRoom);
+                            }
+
+                            if ui.add(theme::secondary_button("Diagnóstico")).clicked() {
+                                let report = snap.diagnostics.format_report(
+                                    &self.prefs.signaling_url,
+                                    snap.room_code.as_deref(),
+                                    snap.local_peer_id.as_deref(),
+                                    snap.quality,
+                                    snap.peers.len() + 1,
+                                );
+                                ui.ctx().copy_text(report);
+                                self.toast = Some("Diagnóstico copiado!".into());
+                            }
+
+                            theme::pill_badge(
+                                ui,
+                                &format!("{} na sala", snap.peers.len() + 1),
+                                BG_TERTIARY,
+                                BORDER,
+                                TEXT_SECONDARY,
+                            );
+                        }
+
+                        let (status_text, bg, border, fg) = match &snap.connection {
+                            ConnectionStatus::Connected => {
+                                ("Conectado", SUCCESS_BG, SUCCESS, SUCCESS_TEXT)
+                            }
+                            ConnectionStatus::Connecting => {
+                                ("Conectando…", WARNING_BG, WARNING_TEXT, WARNING_TEXT)
+                            }
+                            ConnectionStatus::Reconnecting { .. } => {
+                                ("Reconectando…", WARNING_BG, WARNING_TEXT, WARNING_TEXT)
+                            }
+                            ConnectionStatus::Disconnected => {
+                                ("Desconectado", BG_TERTIARY, BORDER, TEXT_MUTED)
+                            }
+                        };
+                        theme::pill_badge(ui, status_text, bg, border, fg);
+                    });
+                });
+            });
+    }
+
+    fn render_lobby(&mut self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_PRIMARY))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    let top_pad = ((ui.available_height() - 470.0) * 0.38).max(28.0);
+                    ui.add_space(top_pad);
+
+                    egui::Frame::new()
+                        .fill(BG_SECONDARY)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(28))
+                        .shadow(Shadow {
+                            offset: [0, 10],
+                            blur: 28,
+                            spread: 0,
+                            color: Color32::from_black_alpha(100),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(450.0);
+
+                            ui.label(
+                                RichText::new("Entrar em uma sala")
+                                    .size(22.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Transmissão P2P nativa de tela e áudio com baixa latência.",
+                                )
+                                .size(13.5)
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(18.0);
+
+                            theme::field_label(ui, "Seu nome");
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.prefs.display_name)
+                                    .hint_text("Como você quer aparecer na sala (opcional)")
+                                    .margin(Margin::symmetric(12, 9))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(14.0);
+
+                            theme::field_label(ui, "Código da sala");
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.room_input)
+                                    .hint_text("Ex: ABC123 (para entrar em sala existente)")
+                                    .margin(Margin::symmetric(12, 9))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(14.0);
+
+                            theme::field_label(ui, "Senha da sala (opcional)");
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.password_input)
+                                    .password(true)
+                                    .hint_text("Mín. 4 caracteres se desejar proteger")
+                                    .margin(Margin::symmetric(12, 9))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(18.0);
+
+                            let busy = matches!(snap.connection, ConnectionStatus::Connecting);
+                            ui.columns(2, |cols| {
+                                let create_btn = theme::primary_button("Criar nova sala")
+                                    .min_size(Vec2::new(cols[0].available_width(), 38.0));
+                                if cols[0].add_enabled(!busy, create_btn).clicked() {
+                                    self.persist_prefs();
+                                    self.session.send(SessionCommand::JoinOrCreate {
+                                        signaling_url: self.prefs.signaling_url.trim().to_owned(),
+                                        room_code: None,
+                                        display_name: self.prefs.display_name.clone(),
+                                        password: Some(self.password_input.clone()),
+                                    });
+                                }
+
+                                let can_join = !busy && !self.room_input.trim().is_empty();
+                                let join_btn = theme::secondary_button("Entrar na sala")
+                                    .min_size(Vec2::new(cols[1].available_width(), 38.0));
+                                if cols[1].add_enabled(can_join, join_btn).clicked() {
+                                    self.persist_prefs();
+                                    self.session.send(SessionCommand::JoinOrCreate {
+                                        signaling_url: self.prefs.signaling_url.trim().to_owned(),
+                                        room_code: Some(self.room_input.clone()),
+                                        display_name: self.prefs.display_name.clone(),
+                                        password: Some(self.password_input.clone()),
+                                    });
+                                }
+                            });
+
+                            ui.add_space(12.0);
+                            egui::CollapsingHeader::new(
+                                RichText::new("Servidor de sinalização")
+                                    .size(12.5)
+                                    .color(TEXT_MUTED),
+                            )
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.prefs.signaling_url)
+                                        .margin(Margin::symmetric(10, 7))
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+
+                            if busy {
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Conectando ao servidor…")
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
+                            }
+
+                            if let Some(err) = &snap.status_error {
+                                ui.add_space(12.0);
+                                egui::Frame::new()
+                                    .fill(DANGER_BG)
+                                    .stroke(Stroke::new(1.0, DANGER))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(RichText::new(err).color(DANGER_TEXT));
+                                    });
+                            }
+                        });
+                });
+            });
+    }
+
+    fn render_stage(&mut self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
+        // Bottom docked stream control bar
+        egui::Panel::bottom("control_dock")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SECONDARY)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .inner_margin(Margin::symmetric(18, 10)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Fonte").size(12.5).color(TEXT_SECONDARY));
+                    let selected_label = self
+                        .sources
+                        .iter()
+                        .find(|s| s.id == self.selected_source_id)
+                        .map(|s| s.name.as_str())
+                        .unwrap_or("Nenhuma fonte");
+
+                    egui::ComboBox::from_id_salt("video_source_combo")
+                        .selected_text(selected_label)
+                        .width(240.0)
+                        .show_ui(ui, |ui| {
+                            for src in &self.sources {
+                                let prefix = match src.kind {
+                                    SourceKind::Monitor => "[Tela] ",
+                                    SourceKind::Window => "[Janela] ",
+                                };
+                                ui.selectable_value(
+                                    &mut self.selected_source_id,
+                                    src.id.clone(),
+                                    format!("{prefix}{}", src.name),
+                                );
+                            }
+                        });
+
+                    if ui.add(theme::secondary_button("Atualizar")).clicked() {
+                        self.refresh_sources();
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Qualidade").size(12.5).color(TEXT_SECONDARY));
+                    let mut quality = self.prefs.quality;
+                    egui::ComboBox::from_id_salt("quality_combo")
+                        .selected_text(quality.label())
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for preset in QualityPreset::ALL {
+                                ui.selectable_value(&mut quality, preset, preset.label());
+                            }
+                        });
+                    if quality != self.prefs.quality {
+                        self.prefs.quality = quality;
+                        self.persist_prefs();
+                        self.session.send(SessionCommand::SetQuality(quality));
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Áudio").size(12.5).color(TEXT_SECONDARY));
+                    egui::ComboBox::from_id_salt("audio_mode_combo")
+                        .selected_text(match self.audio_mode {
+                            AudioCaptureMode::System => "Sistema",
+                            AudioCaptureMode::None => "Sem áudio",
+                        })
+                        .width(105.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.audio_mode,
+                                AudioCaptureMode::System,
+                                "Sistema",
+                            );
+                            ui.selectable_value(
+                                &mut self.audio_mode,
+                                AudioCaptureMode::None,
+                                "Sem áudio",
+                            );
+                        });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if snap.is_streaming {
+                            if ui
+                                .add(
+                                    theme::danger_button("Parar transmissão")
+                                        .min_size(Vec2::new(138.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                self.session.send(SessionCommand::StopStream);
+                            }
+                            let preview_label = if self.show_local_preview {
+                                "Ocultar preview"
+                            } else {
+                                "Mostrar preview"
+                            };
+                            if ui.add(theme::secondary_button(preview_label)).clicked() {
+                                self.show_local_preview = !self.show_local_preview;
+                            }
+                        } else {
+                            let can_start = !self.selected_source_id.is_empty();
+                            if ui
+                                .add_enabled(
+                                    can_start,
+                                    theme::success_button("Transmitir")
+                                        .min_size(Vec2::new(118.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                self.session.send(SessionCommand::StartStream {
+                                    source_id: self.selected_source_id.clone(),
+                                    quality: self.prefs.quality,
+                                    audio_mode: self.audio_mode,
+                                });
+                            }
+                        }
+                    });
+                });
+
+                if let Some(err) = &snap.status_error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).size(12.5).color(DANGER_TEXT));
+                } else if let Some(toast) = &self.toast {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(toast).size(12.5).color(ACCENT_TEXT));
+                }
+            });
+
+        // Main responsive full-bleed stage
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PRIMARY)
+                    .inner_margin(Margin::same(12)),
+            )
+            .show(ui, |ui| {
+                let streaming_peers: Vec<&RemotePeerView> =
+                    snap.peers.iter().filter(|p| p.is_streaming).collect();
+
+                if let Some(focused_id) = self.focused_peer_id.clone() {
+                    if let Some(peer) = streaming_peers.iter().find(|p| p.peer_id == focused_id) {
+                        let size = ui.available_size();
+                        ui.allocate_ui(size, |ui| {
+                            self.render_remote_tile(ui, peer, true);
+                        });
+                        return;
+                    }
+                    self.focused_peer_id = None;
+                }
+
+                let show_preview = snap.is_streaming && self.show_local_preview;
+                let total_tiles = streaming_peers.len() + usize::from(show_preview);
+
+                if total_tiles == 0 {
+                    ui.centered_and_justified(|ui| {
+                        egui::Frame::new()
+                            .fill(BG_SECONDARY)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(Margin::symmetric(28, 22))
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("Nenhuma transmissão ativa")
+                                            .size(17.0)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Escolha uma tela ou janela na barra abaixo e clique em \"Transmitir\".",
+                                        )
+                                        .size(13.5)
+                                        .color(TEXT_SECONDARY),
+                                    );
+                                });
+                            });
+                    });
+                    return;
+                }
+
+                let avail = ui.available_size();
+                let (cols, rows) = compute_grid_layout(total_tiles, avail);
+                let gap = 12.0;
+                let tile_w = ((avail.x - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+                let tile_h = ((avail.y - gap * (rows as f32 - 1.0)) / rows as f32).max(160.0);
+
+                // Collect tile descriptors so we lay out exact rows with zero scrollbars.
+                enum TileKind<'a> {
+                    Remote(&'a RemotePeerView),
+                    LocalPreview,
+                }
+                let mut tiles: Vec<TileKind<'_>> =
+                    streaming_peers.iter().map(|p| TileKind::Remote(p)).collect();
+                if show_preview {
+                    tiles.push(TileKind::LocalPreview);
+                }
+
+                ui.spacing_mut().item_spacing = Vec2::splat(gap);
+                for row_tiles in tiles.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        for tile in row_tiles {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(tile_w, tile_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| match tile {
+                                    TileKind::Remote(peer) => {
+                                        self.render_remote_tile(ui, peer, false);
+                                    }
+                                    TileKind::LocalPreview => {
+                                        self.render_local_preview_tile(
+                                            ui,
+                                            &snap.local_preview_slot,
+                                        );
+                                    }
+                                },
+                            );
+                        }
+                    });
+                }
+            });
+    }
+
+    fn render_remote_tile(&mut self, ui: &mut egui::Ui, peer: &RemotePeerView, is_focused: bool) {
+        let avail = ui.available_size();
+        egui::Frame::new()
+            .fill(BG_VIDEO)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(0))
+            .show(ui, |ui| {
+                ui.set_min_size(avail);
+                ui.set_max_size(avail);
+
+                // Tile header bar
+                egui::Frame::new()
+                    .fill(BG_SECONDARY)
+                    .corner_radius(CornerRadius {
+                        nw: 12,
+                        ne: 12,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            theme::pill_badge(ui, "AO VIVO", DANGER_BG, DANGER, DANGER_TEXT);
+                            ui.label(
+                                RichText::new(&peer.display_name)
+                                    .size(14.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            if let Some(badge) = format_stats_badge(&peer.stats) {
+                                theme::pill_badge(ui, &badge, BG_TERTIARY, BORDER, TEXT_SECONDARY);
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let hide_label =
+                                        if peer.hidden { "Mostrar" } else { "Ocultar" };
+                                    if ui.add(theme::secondary_button(hide_label)).clicked() {
+                                        self.session.send(SessionCommand::SetPeerHidden {
+                                            peer_id: peer.peer_id.clone(),
+                                            hidden: !peer.hidden,
+                                        });
+                                    }
+
+                                    let focus_label = if is_focused { "Grade" } else { "Focar" };
+                                    if ui.add(theme::secondary_button(focus_label)).clicked() {
+                                        self.focused_peer_id = if is_focused {
+                                            None
+                                        } else {
+                                            Some(peer.peer_id.clone())
+                                        };
+                                    }
+
+                                    let mute_label = if peer.muted { "Desmutar" } else { "Mutar" };
+                                    if ui.add(theme::secondary_button(mute_label)).clicked() {
+                                        self.session.send(SessionCommand::SetPeerAudio {
+                                            peer_id: peer.peer_id.clone(),
+                                            muted: !peer.muted,
+                                            volume: peer.volume,
+                                        });
+                                    }
+
+                                    let mut vol = peer.volume;
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut vol, 0.0..=1.5)
+                                                .show_value(false),
+                                        )
+                                        .changed()
+                                    {
+                                        self.session.send(SessionCommand::SetPeerAudio {
+                                            peer_id: peer.peer_id.clone(),
+                                            muted: peer.muted,
+                                            volume: vol,
+                                        });
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                // Video canvas
+                if peer.hidden {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("Transmissão oculta (vídeo pausado no transmissor)")
+                                .size(13.5)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                } else {
+                    self.draw_video_slot(ui, &peer.peer_id, &peer.frame_slot);
+                }
+            });
+    }
+
+    fn render_local_preview_tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        slot: &Arc<Mutex<Option<SharedVideoFrame>>>,
+    ) {
+        let avail = ui.available_size();
+        egui::Frame::new()
+            .fill(BG_VIDEO)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(0))
+            .show(ui, |ui| {
+                ui.set_min_size(avail);
+                ui.set_max_size(avail);
+
+                egui::Frame::new()
+                    .fill(BG_SECONDARY)
+                    .corner_radius(CornerRadius {
+                        nw: 12,
+                        ne: 12,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            theme::pill_badge(ui, "VOCÊ", ACCENT_BG, ACCENT, ACCENT_TEXT);
+                            ui.label(
+                                RichText::new("Sua transmissão (preview local)")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                        });
+                    });
+
+                self.draw_video_slot(ui, "__local_preview__", slot);
+            });
+    }
+
+    /// Uploads a new RGBA frame directly from the shared lock into the GPU texture ONLY when
+    /// `revision` advances — zero `Vec<u8>` clones on the UI thread.
+    fn draw_video_slot(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &str,
+        slot: &Arc<Mutex<Option<SharedVideoFrame>>>,
+    ) {
+        let current_rev = self.textures.get(key).map(|t| t.revision).unwrap_or(0);
+        if let Ok(guard) = slot.lock() {
+            if let Some(frame) = guard.as_ref() {
+                if frame.width > 0 && frame.height > 0 && frame.revision != current_rev {
+                    let image = ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.rgba,
+                    );
+                    match self.textures.get_mut(key) {
+                        Some(tex_slot) => {
+                            tex_slot.handle.set(image, TextureOptions::LINEAR);
+                            tex_slot.revision = frame.revision;
+                        }
+                        None => {
+                            let handle = ui.ctx().load_texture(
+                                format!("video_{key}"),
+                                image,
+                                TextureOptions::LINEAR,
+                            );
+                            self.textures.insert(
+                                key.to_owned(),
+                                TextureSlot {
+                                    revision: frame.revision,
+                                    handle,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(tex_slot) = self.textures.get(key) {
+            let tex_size = tex_slot.handle.resolution_vec2();
+            let avail = ui.available_size();
+            let scale =
+                (avail.x / tex_size.x.max(1.0)).min(avail.y.max(80.0) / tex_size.y.max(1.0));
+            let draw_size = tex_size * scale.max(0.05);
+            ui.centered_and_justified(|ui| {
+                ui.image((tex_slot.handle.id(), draw_size));
+            });
+        } else {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("Aguardando primeiro frame…")
+                        .size(13.5)
+                        .color(TEXT_MUTED),
+                );
+            });
+        }
+    }
+}
+
+impl eframe::App for SalinhaApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let snap = self.session.snapshot();
+        self.render_topbar(ui, &snap);
+        if snap.room_code.is_some() {
+            self.render_stage(ui, &snap);
+        } else {
+            self.render_lobby(ui, &snap);
+        }
+    }
+}
+
+fn compute_grid_layout(count: usize, avail: Vec2) -> (usize, usize) {
+    if count <= 1 {
+        return (1, 1);
+    }
+    if count == 2 {
+        return if avail.x >= avail.y * 1.15 {
+            (2, 1)
+        } else {
+            (1, 2)
+        };
+    }
+    if count <= 4 {
+        return (2, 2);
+    }
+    if count <= 6 {
+        return (3, 2);
+    }
+    (3, 3)
+}
+
+fn format_stats_badge(stats: &InboundVideoStats) -> Option<String> {
+    if stats.kbps == 0 && stats.fps == 0 && stats.height == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if stats.height >= 1000 {
+        parts.push("1080p".to_owned());
+    } else if stats.height >= 700 {
+        parts.push("720p".to_owned());
+    } else if stats.height > 0 {
+        parts.push(format!("{}p", stats.height));
+    }
+    if stats.fps > 0 {
+        parts.push(format!("{} fps", stats.fps));
+    }
+    if stats.kbps >= 1000 {
+        parts.push(format!("{:.1} Mb/s", stats.kbps as f32 / 1000.0));
+    } else if stats.kbps > 0 {
+        parts.push(format!("{} kb/s", stats.kbps));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}

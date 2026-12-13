@@ -8,3 +8,4 @@ release/
 .env.local
 coverage/
 apps/desktop/bin/
+rust/target/

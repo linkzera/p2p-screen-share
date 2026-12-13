@@ -1,0 +1,825 @@
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
+
+use salinha_protocol::{
+    ClientMessage, IceCandidatePayload, SdpType, ServerMessage, SessionDescriptionPayload,
+};
+use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::format::Codec;
+use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Pt, Rid};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
+use thiserror::Error;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+
+use crate::{EncodedAudioFrame, EncodedVideoFrame, InboundVideoStats};
+
+static CRYPTO_INIT: Once = Once::new();
+
+fn ensure_crypto_provider() {
+    CRYPTO_INIT.call_once(|| {
+        str0m::crypto::from_feature_flags().install_process_default();
+    });
+}
+
+#[derive(Debug, Error)]
+pub enum RtcError {
+    #[error("WebRTC error: {0}")]
+    Str0m(#[from] str0m::RtcError),
+    #[error("SDP parse error: {0}")]
+    Sdp(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone)]
+pub enum RtcEvent {
+    OutboundSignal(ClientMessage),
+    InboundVideo {
+        peer_id: String,
+        frame: EncodedVideoFrame,
+    },
+    InboundAudio {
+        peer_id: String,
+        frame: EncodedAudioFrame,
+    },
+    InboundStats {
+        peer_id: String,
+        stats: InboundVideoStats,
+    },
+    PeerConnected {
+        peer_id: String,
+        outbound: bool,
+    },
+    PeerDisconnected {
+        peer_id: String,
+        outbound: bool,
+    },
+    KeyframeRequested,
+    Error {
+        peer_id: Option<String>,
+        message: String,
+    },
+}
+
+enum PeerCmd {
+    AcceptAnswer(String),
+    AddRemoteCandidate(IceCandidatePayload),
+    SendVideo(Arc<EncodedVideoFrame>),
+    SendAudio(Arc<EncodedAudioFrame>),
+    SetPaused(bool),
+    Close,
+}
+
+struct OutboundHandle {
+    cmd_tx: mpsc::Sender<PeerCmd>,
+}
+
+struct InboundHandle {
+    cmd_tx: mpsc::Sender<PeerCmd>,
+}
+
+/// Manages symmetric unidirectional WebRTC connections via `str0m`:
+/// - Outbound sessions (`streamPeerId == local_peer_id`) push single-encoded frames to each remote peer.
+/// - Inbound sessions (`streamPeerId == remote_peer_id`) decode/emit media from remote broadcasters.
+pub struct RoomRtcManager {
+    local_peer_id: String,
+    remote_peer_ids: HashSet<String>,
+    paused_outbound_peers: HashSet<String>,
+    outbound_peers: HashMap<String, OutboundHandle>,
+    inbound_peers: HashMap<String, InboundHandle>,
+    is_streaming: bool,
+    event_tx: mpsc::Sender<RtcEvent>,
+}
+
+impl RoomRtcManager {
+    pub fn new(local_peer_id: impl Into<String>) -> (Self, mpsc::Receiver<RtcEvent>) {
+        ensure_crypto_provider();
+        let (event_tx, event_rx) = mpsc::channel(512);
+        let manager = Self {
+            local_peer_id: local_peer_id.into(),
+            remote_peer_ids: HashSet::new(),
+            paused_outbound_peers: HashSet::new(),
+            outbound_peers: HashMap::new(),
+            inbound_peers: HashMap::new(),
+            is_streaming: false,
+            event_tx,
+        };
+        (manager, event_rx)
+    }
+
+    pub fn local_peer_id(&self) -> &str {
+        &self.local_peer_id
+    }
+
+    pub fn outbound_peer_count(&self) -> usize {
+        self.outbound_peers.len()
+    }
+
+    pub fn is_peer_paused(&self, peer_id: &str) -> bool {
+        self.paused_outbound_peers.contains(peer_id)
+    }
+
+    pub fn set_initial_peers(&mut self, peer_ids: impl IntoIterator<Item = String>) {
+        for peer_id in peer_ids {
+            self.handle_peer_joined(peer_id);
+        }
+    }
+
+    pub fn handle_peer_joined(&mut self, peer_id: String) {
+        if peer_id == self.local_peer_id {
+            return;
+        }
+        self.remote_peer_ids.insert(peer_id.clone());
+        if self.is_streaming && !self.outbound_peers.contains_key(&peer_id) {
+            self.spawn_outbound(peer_id);
+        }
+    }
+
+    pub fn handle_peer_left(&mut self, peer_id: &str) {
+        self.remote_peer_ids.remove(peer_id);
+        self.paused_outbound_peers.remove(peer_id);
+        if let Some(handle) = self.outbound_peers.remove(peer_id) {
+            let _ = handle.cmd_tx.try_send(PeerCmd::Close);
+        }
+        if let Some(handle) = self.inbound_peers.remove(peer_id) {
+            let _ = handle.cmd_tx.try_send(PeerCmd::Close);
+        }
+    }
+
+    pub fn set_streaming(&mut self, streaming: bool) {
+        self.is_streaming = streaming;
+        if streaming {
+            let targets: Vec<String> = self.remote_peer_ids.iter().cloned().collect();
+            for target in targets {
+                if !self.outbound_peers.contains_key(&target) {
+                    self.spawn_outbound(target);
+                }
+            }
+        } else {
+            for (_, handle) in self.outbound_peers.drain() {
+                let _ = handle.cmd_tx.try_send(PeerCmd::Close);
+            }
+        }
+    }
+
+    /// Zero-copy fan-out of an already-encoded H.264 frame to all unpaused outbound peers.
+    pub fn broadcast_video_frame(&self, frame: Arc<EncodedVideoFrame>) {
+        for (peer_id, handle) in &self.outbound_peers {
+            if self.paused_outbound_peers.contains(peer_id) {
+                continue;
+            }
+            let _ = handle
+                .cmd_tx
+                .try_send(PeerCmd::SendVideo(Arc::clone(&frame)));
+        }
+    }
+
+    /// Zero-copy fan-out of an already-encoded Opus audio frame to all outbound peers.
+    pub fn broadcast_audio_frame(&self, frame: Arc<EncodedAudioFrame>) {
+        for handle in self.outbound_peers.values() {
+            let _ = handle
+                .cmd_tx
+                .try_send(PeerCmd::SendAudio(Arc::clone(&frame)));
+        }
+    }
+
+    pub fn handle_receiver_state(
+        &mut self,
+        from_peer_id: &str,
+        stream_peer_id: &str,
+        receiving: bool,
+    ) {
+        if stream_peer_id != self.local_peer_id || from_peer_id == self.local_peer_id {
+            return;
+        }
+        if receiving {
+            self.paused_outbound_peers.remove(from_peer_id);
+        } else {
+            self.paused_outbound_peers.insert(from_peer_id.to_owned());
+        }
+        if let Some(handle) = self.outbound_peers.get(from_peer_id) {
+            let _ = handle.cmd_tx.try_send(PeerCmd::SetPaused(!receiving));
+        }
+        if receiving {
+            let _ = self.event_tx.try_send(RtcEvent::KeyframeRequested);
+        }
+    }
+
+    pub fn handle_signaling_message(&mut self, msg: ServerMessage) {
+        match msg {
+            ServerMessage::RoomCreated { peer_id, .. } => {
+                self.local_peer_id = peer_id;
+            }
+            ServerMessage::RoomJoined { peer_id, peers, .. } => {
+                self.local_peer_id = peer_id;
+                let ids: Vec<String> = peers.into_iter().map(|p| p.peer_id).collect();
+                self.set_initial_peers(ids);
+            }
+            ServerMessage::PeerJoined { peer } => {
+                self.handle_peer_joined(peer.peer_id);
+            }
+            ServerMessage::PeerLeft { peer_id } => {
+                self.handle_peer_left(&peer_id);
+            }
+            ServerMessage::PeerStreamState {
+                peer_id,
+                is_streaming,
+            } => {
+                if !is_streaming {
+                    if let Some(handle) = self.inbound_peers.remove(&peer_id) {
+                        let _ = handle.cmd_tx.try_send(PeerCmd::Close);
+                    }
+                }
+            }
+            ServerMessage::ReceiverState {
+                from_peer_id,
+                stream_peer_id,
+                receiving,
+            } => {
+                self.handle_receiver_state(&from_peer_id, &stream_peer_id, receiving);
+            }
+            ServerMessage::Offer {
+                from_peer_id,
+                stream_peer_id,
+                sdp,
+            } => {
+                if stream_peer_id != from_peer_id {
+                    return;
+                }
+                self.spawn_inbound(from_peer_id, stream_peer_id, sdp.sdp);
+            }
+            ServerMessage::Answer {
+                from_peer_id,
+                stream_peer_id,
+                sdp,
+            } => {
+                if stream_peer_id != self.local_peer_id {
+                    return;
+                }
+                if let Some(handle) = self.outbound_peers.get(&from_peer_id) {
+                    let _ = handle.cmd_tx.try_send(PeerCmd::AcceptAnswer(sdp.sdp));
+                }
+            }
+            ServerMessage::IceCandidate {
+                from_peer_id,
+                stream_peer_id,
+                candidate,
+            } => {
+                if stream_peer_id == self.local_peer_id {
+                    if let Some(handle) = self.outbound_peers.get(&from_peer_id) {
+                        let _ = handle
+                            .cmd_tx
+                            .try_send(PeerCmd::AddRemoteCandidate(candidate));
+                    }
+                } else if stream_peer_id == from_peer_id {
+                    if let Some(handle) = self.inbound_peers.get(&stream_peer_id) {
+                        let _ = handle
+                            .cmd_tx
+                            .try_send(PeerCmd::AddRemoteCandidate(candidate));
+                    }
+                }
+            }
+            ServerMessage::Error { .. } => {}
+        }
+    }
+
+    pub fn close_all(&mut self) {
+        self.set_streaming(false);
+        for (_, handle) in self.inbound_peers.drain() {
+            let _ = handle.cmd_tx.try_send(PeerCmd::Close);
+        }
+        self.remote_peer_ids.clear();
+        self.paused_outbound_peers.clear();
+    }
+
+    fn spawn_outbound(&mut self, target_peer_id: String) {
+        if let Some(prev) = self.outbound_peers.remove(&target_peer_id) {
+            let _ = prev.cmd_tx.try_send(PeerCmd::Close);
+        }
+        let initially_paused = self.paused_outbound_peers.contains(&target_peer_id);
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        self.outbound_peers
+            .insert(target_peer_id.clone(), OutboundHandle { cmd_tx });
+
+        let local_peer_id = self.local_peer_id.clone();
+        let event_tx = self.event_tx.clone();
+
+        tokio::spawn(async move {
+            if let Err(err) = run_outbound_session(
+                local_peer_id,
+                target_peer_id.clone(),
+                initially_paused,
+                cmd_rx,
+                event_tx.clone(),
+            )
+            .await
+            {
+                let _ = event_tx
+                    .send(RtcEvent::Error {
+                        peer_id: Some(target_peer_id),
+                        message: format!("Erro na sessão WebRTC outbound: {err}"),
+                    })
+                    .await;
+            }
+        });
+    }
+
+    fn spawn_inbound(&mut self, from_peer_id: String, stream_peer_id: String, offer_sdp: String) {
+        if let Some(prev) = self.inbound_peers.remove(&stream_peer_id) {
+            let _ = prev.cmd_tx.try_send(PeerCmd::Close);
+        }
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        self.inbound_peers
+            .insert(stream_peer_id.clone(), InboundHandle { cmd_tx });
+
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = run_inbound_session(
+                from_peer_id,
+                stream_peer_id.clone(),
+                offer_sdp,
+                cmd_rx,
+                event_tx.clone(),
+            )
+            .await
+            {
+                let _ = event_tx
+                    .send(RtcEvent::Error {
+                        peer_id: Some(stream_peer_id),
+                        message: format!("Erro na sessão WebRTC inbound: {err}"),
+                    })
+                    .await;
+            }
+        });
+    }
+}
+
+impl Drop for RoomRtcManager {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+fn build_rtc_instance(now: Instant) -> Rtc {
+    RtcConfig::new()
+        .clear_codecs()
+        .enable_h264(true)
+        .enable_opus(true, false)
+        .set_stats_interval(Some(Duration::from_secs(1)))
+        .build(now)
+}
+
+async fn bind_and_add_local_candidates(rtc: &mut Rtc) -> Result<UdpSocket, RtcError> {
+    let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?;
+    let port = socket.local_addr()?.port();
+
+    let mut addrs = Vec::new();
+    if let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if probe.connect("1.1.1.1:80").is_ok() {
+            if let Ok(local) = probe.local_addr() {
+                if !local.ip().is_unspecified() && !local.ip().is_loopback() {
+                    addrs.push(SocketAddr::new(local.ip(), port));
+                }
+            }
+        }
+    }
+    addrs.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+
+    for addr in addrs {
+        if let Ok(candidate) = Candidate::host(addr, "udp") {
+            rtc.add_local_candidate(candidate);
+        }
+    }
+
+    Ok(socket)
+}
+
+async fn run_outbound_session(
+    local_peer_id: String,
+    target_peer_id: String,
+    initially_paused: bool,
+    mut cmd_rx: mpsc::Receiver<PeerCmd>,
+    event_tx: mpsc::Sender<RtcEvent>,
+) -> Result<(), RtcError> {
+    let mut rtc = build_rtc_instance(Instant::now());
+    let socket = bind_and_add_local_candidates(&mut rtc).await?;
+    let local_socket_addr = socket.local_addr()?;
+
+    let mut change = rtc.sdp_api();
+    let video_mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+    let audio_mid = change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    let Some((offer, pending)) = change.apply() else {
+        return Err(RtcError::Sdp("Falha ao criar SDP offer".into()));
+    };
+
+    let _ = event_tx
+        .send(RtcEvent::OutboundSignal(ClientMessage::Offer {
+            target_peer_id: target_peer_id.clone(),
+            stream_peer_id: local_peer_id.clone(),
+            sdp: SessionDescriptionPayload {
+                sdp_type: SdpType::Offer,
+                sdp: offer.to_sdp_string(),
+            },
+        }))
+        .await;
+
+    let mut pending_offer: Option<SdpPendingOffer> = Some(pending);
+    let mut paused = initially_paused;
+    let mut connected_emitted = false;
+    let mut video_pt: Option<Pt> = None;
+    let mut audio_pt: Option<Pt> = None;
+    let mut buf = vec![0_u8; 2048];
+
+    loop {
+        let next_timeout = drain_rtc_outputs(
+            &mut rtc,
+            &socket,
+            &target_peer_id,
+            true,
+            &mut connected_emitted,
+            &mut None,
+            &event_tx,
+        )
+        .await?;
+
+        if !rtc.is_alive() {
+            break;
+        }
+
+        let sleep_dur = next_timeout
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        let sleep = tokio::time::sleep(sleep_dur);
+        tokio::pin!(sleep);
+
+        tokio::select! {
+            _ = &mut sleep => {
+                rtc.handle_input(Input::Timeout(Instant::now()))?;
+            }
+            recv = socket.recv_from(&mut buf) => {
+                match recv {
+                    Ok((len, source)) => {
+                        let dest = normalize_local_dest(local_socket_addr, source);
+                        if let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &buf[..len]) {
+                            rtc.handle_input(Input::Receive(Instant::now(), receive))?;
+                        }
+                    }
+                    Err(err) => {
+                        debug!("[rtc-outbound] udp recv error: {err}");
+                    }
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(PeerCmd::AcceptAnswer(sdp_str)) => {
+                        if let Some(pending) = pending_offer.take() {
+                            let answer = SdpAnswer::from_sdp_string(&sdp_str)
+                                .map_err(|e| RtcError::Sdp(format!("{e:?}")))?;
+                            rtc.sdp_api().accept_answer(pending, answer)?;
+                            video_pt = find_first_pt(&mut rtc, video_mid, Codec::H264);
+                            audio_pt = find_first_pt(&mut rtc, audio_mid, Codec::Opus);
+                        }
+                    }
+                    Some(PeerCmd::AddRemoteCandidate(cand)) => {
+                        add_remote_candidate_safe(&mut rtc, &cand);
+                    }
+                    Some(PeerCmd::SetPaused(p)) => {
+                        paused = p;
+                    }
+                    Some(PeerCmd::SendVideo(frame)) => {
+                        if paused || !connected_emitted {
+                            continue;
+                        }
+                        if video_pt.is_none() {
+                            video_pt = find_first_pt(&mut rtc, video_mid, Codec::H264);
+                        }
+                        if let Some(pt) = video_pt {
+                            if let Some(writer) = rtc.writer(video_mid) {
+                                let rtp_time = MediaTime::from_micros(frame.timestamp_us)
+                                    .rebase(Frequency::NINETY_KHZ);
+                                if let Err(err) = writer.write(pt, Instant::now(), rtp_time, Arc::clone(&frame.data)) {
+                                    debug!("[rtc-outbound] video write error: {err:?}");
+                                }
+                            }
+                        }
+                    }
+                    Some(PeerCmd::SendAudio(frame)) => {
+                        if !connected_emitted {
+                            continue;
+                        }
+                        if audio_pt.is_none() {
+                            audio_pt = find_first_pt(&mut rtc, audio_mid, Codec::Opus);
+                        }
+                        if let Some(pt) = audio_pt {
+                            if let Some(writer) = rtc.writer(audio_mid) {
+                                let rtp_time = MediaTime::from_micros(frame.timestamp_us)
+                                    .rebase(Frequency::FORTY_EIGHT_KHZ);
+                                if let Err(err) = writer.write(pt, Instant::now(), rtp_time, Arc::clone(&frame.data)) {
+                                    debug!("[rtc-outbound] audio write error: {err:?}");
+                                }
+                            }
+                        }
+                    }
+                    Some(PeerCmd::Close) | None => {
+                        rtc.disconnect();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if connected_emitted {
+        let _ = event_tx
+            .send(RtcEvent::PeerDisconnected {
+                peer_id: target_peer_id,
+                outbound: true,
+            })
+            .await;
+    }
+
+    Ok(())
+}
+
+async fn run_inbound_session(
+    from_peer_id: String,
+    stream_peer_id: String,
+    offer_sdp: String,
+    mut cmd_rx: mpsc::Receiver<PeerCmd>,
+    event_tx: mpsc::Sender<RtcEvent>,
+) -> Result<(), RtcError> {
+    let mut rtc = build_rtc_instance(Instant::now());
+    let socket = bind_and_add_local_candidates(&mut rtc).await?;
+    let local_socket_addr = socket.local_addr()?;
+
+    let offer =
+        SdpOffer::from_sdp_string(&offer_sdp).map_err(|e| RtcError::Sdp(format!("{e:?}")))?;
+    let answer = rtc.sdp_api().accept_offer(offer)?;
+
+    let _ = event_tx
+        .send(RtcEvent::OutboundSignal(ClientMessage::Answer {
+            target_peer_id: from_peer_id,
+            stream_peer_id: stream_peer_id.clone(),
+            sdp: SessionDescriptionPayload {
+                sdp_type: SdpType::Answer,
+                sdp: answer.to_sdp_string(),
+            },
+        }))
+        .await;
+
+    let mut connected_emitted = false;
+    let mut stats_tracker = Some(InboundStatsTracker::default());
+    let mut buf = vec![0_u8; 2048];
+
+    loop {
+        let next_timeout = drain_rtc_outputs(
+            &mut rtc,
+            &socket,
+            &stream_peer_id,
+            false,
+            &mut connected_emitted,
+            &mut stats_tracker,
+            &event_tx,
+        )
+        .await?;
+
+        if !rtc.is_alive() {
+            break;
+        }
+
+        let sleep_dur = next_timeout
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        let sleep = tokio::time::sleep(sleep_dur);
+        tokio::pin!(sleep);
+
+        tokio::select! {
+            _ = &mut sleep => {
+                rtc.handle_input(Input::Timeout(Instant::now()))?;
+            }
+            recv = socket.recv_from(&mut buf) => {
+                match recv {
+                    Ok((len, source)) => {
+                        let dest = normalize_local_dest(local_socket_addr, source);
+                        if let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &buf[..len]) {
+                            rtc.handle_input(Input::Receive(Instant::now(), receive))?;
+                        }
+                    }
+                    Err(err) => {
+                        debug!("[rtc-inbound] udp recv error: {err}");
+                    }
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(PeerCmd::AddRemoteCandidate(cand)) => {
+                        add_remote_candidate_safe(&mut rtc, &cand);
+                    }
+                    Some(PeerCmd::Close) | None => {
+                        rtc.disconnect();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if connected_emitted {
+        let _ = event_tx
+            .send(RtcEvent::PeerDisconnected {
+                peer_id: stream_peer_id,
+                outbound: false,
+            })
+            .await;
+    }
+
+    Ok(())
+}
+
+#[derive(Default)]
+struct InboundStatsTracker {
+    last_bytes: u64,
+    last_frames: u64,
+    last_at: Option<Instant>,
+    video_frames_since_stats: u64,
+    last_keyframe_req: Option<Instant>,
+    video_mid: Option<Mid>,
+}
+
+async fn drain_rtc_outputs(
+    rtc: &mut Rtc,
+    socket: &UdpSocket,
+    peer_id: &str,
+    outbound: bool,
+    connected_emitted: &mut bool,
+    stats_tracker: &mut Option<InboundStatsTracker>,
+    event_tx: &mpsc::Sender<RtcEvent>,
+) -> Result<Instant, RtcError> {
+    loop {
+        match rtc.poll_output()? {
+            Output::Timeout(t) => return Ok(t),
+            Output::Transmit(transmit) => {
+                if let Err(err) = socket
+                    .send_to(&transmit.contents, transmit.destination)
+                    .await
+                {
+                    debug!("[rtc] udp send_to {} failed: {err}", transmit.destination);
+                }
+            }
+            Output::Event(ev) => match ev {
+                Event::Connected => {
+                    if !*connected_emitted {
+                        *connected_emitted = true;
+                        let _ = event_tx
+                            .send(RtcEvent::PeerConnected {
+                                peer_id: peer_id.to_owned(),
+                                outbound,
+                            })
+                            .await;
+                    }
+                }
+                Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                    rtc.disconnect();
+                }
+                Event::KeyframeRequest(_) => {
+                    let _ = event_tx.try_send(RtcEvent::KeyframeRequested);
+                }
+                Event::MediaAdded(added) => {
+                    if !outbound && added.kind == MediaKind::Video {
+                        if let Some(tracker) = stats_tracker.as_mut() {
+                            tracker.video_mid = Some(added.mid);
+                        }
+                    }
+                }
+                Event::MediaData(data) => {
+                    let is_video = data.params.spec().codec.is_video();
+                    if is_video {
+                        if !data.contiguous {
+                            request_inbound_keyframe_throttled(
+                                rtc,
+                                stats_tracker.as_mut(),
+                                data.mid,
+                                data.rid,
+                            );
+                        }
+                        if let Some(tracker) = stats_tracker.as_mut() {
+                            tracker.video_frames_since_stats += 1;
+                            tracker.video_mid = Some(data.mid);
+                        }
+                        let frame = EncodedVideoFrame {
+                            timestamp_us: data.time.as_micros(),
+                            is_keyframe: data.is_keyframe(),
+                            data: data.data,
+                        };
+                        let _ = event_tx.try_send(RtcEvent::InboundVideo {
+                            peer_id: peer_id.to_owned(),
+                            frame,
+                        });
+                    } else {
+                        let frame = EncodedAudioFrame {
+                            timestamp_us: data.time.as_micros(),
+                            data: data.data,
+                        };
+                        let _ = event_tx.try_send(RtcEvent::InboundAudio {
+                            peer_id: peer_id.to_owned(),
+                            frame,
+                        });
+                    }
+                }
+                Event::MediaIngressStats(ingress) => {
+                    if let Some(tracker) = stats_tracker.as_mut() {
+                        if tracker.video_mid == Some(ingress.mid) {
+                            let now = ingress.timestamp;
+                            let (kbps, fps) = if let Some(prev_at) = tracker.last_at {
+                                let dt = now
+                                    .saturating_duration_since(prev_at)
+                                    .as_secs_f64()
+                                    .max(0.001);
+                                let dbytes = ingress.bytes.saturating_sub(tracker.last_bytes);
+                                let kbps = ((dbytes as f64) * 8.0 / dt / 1000.0).round() as u32;
+                                let fps =
+                                    ((tracker.video_frames_since_stats as f64) / dt).round() as u32;
+                                (kbps, fps)
+                            } else {
+                                (0, 0)
+                            };
+                            tracker.last_bytes = ingress.bytes;
+                            tracker.last_frames += tracker.video_frames_since_stats;
+                            tracker.video_frames_since_stats = 0;
+                            tracker.last_at = Some(now);
+
+                            let _ = event_tx.try_send(RtcEvent::InboundStats {
+                                peer_id: peer_id.to_owned(),
+                                stats: InboundVideoStats {
+                                    kbps,
+                                    fps,
+                                    width: 0,
+                                    height: 0,
+                                    loss_pct: ingress.loss.unwrap_or(0.0) * 100.0,
+                                    jitter_ms: ingress.jitter / 90,
+                                },
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+fn request_inbound_keyframe_throttled(
+    rtc: &mut Rtc,
+    tracker: Option<&mut InboundStatsTracker>,
+    mid: Mid,
+    rid: Option<Rid>,
+) {
+    if let Some(t) = tracker {
+        if t.last_keyframe_req
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        t.last_keyframe_req = Some(Instant::now());
+    }
+    if let Some(mut writer) = rtc.writer(mid) {
+        let _ = writer.request_keyframe(rid, KeyframeRequestKind::Pli);
+    }
+}
+
+fn find_first_pt(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
+    rtc.writer(mid).and_then(|w| {
+        w.payload_params()
+            .find(|p| p.spec().codec == codec)
+            .map(|p| p.pt())
+    })
+}
+
+fn add_remote_candidate_safe(rtc: &mut Rtc, payload: &IceCandidatePayload) {
+    let trimmed = payload.candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match Candidate::from_sdp_string(trimmed) {
+        Ok(candidate) => {
+            rtc.add_remote_candidate(candidate);
+        }
+        Err(err) => {
+            warn!("[rtc] ignoring malformed remote ICE candidate: {err:?}");
+        }
+    }
+}
+
+fn normalize_local_dest(bound: SocketAddr, source: SocketAddr) -> SocketAddr {
+    if bound.ip().is_unspecified() {
+        SocketAddr::new(source.ip(), bound.port())
+    } else {
+        bound
+    }
+}
