@@ -17,8 +17,10 @@ sha2.workspace = true
 str0m.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = "0.26"
 tokio-tungstenite.workspace = true
 tracing.workspace = true
+webpki-roots = "0.26"
 
 [dev-dependencies]
 salinha-signaling = { path = "../salinha-signaling" }

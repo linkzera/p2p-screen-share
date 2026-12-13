@@ -6,7 +6,7 @@ Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquiv
 
 - **Paridade completa do cliente Windows (Rust) com o Electron**: lobby com histórico de servidores/salas, validações (URL `ws://` insegura, senha e código de sala) e fluxos **Criar e Transmitir** / **Entrar e Transmitir**; seletor de tela/janela em modal com abas, busca, miniaturas ao vivo e atalhos de teclado; botão **Transmitir de novo** usando a última fonte/qualidade/áudio; barra de participantes com estado (ao vivo/conectando/oculta), contadores, banner de reconexão da sinalização e diagnósticos também na tela inicial.
 - **Rede mais resiliente no Windows**: conexões P2P de envio agora se recuperam de falhas de ICE (até 3 novas tentativas, como no Electron) em vez de caírem até a próxima transmissão; fechar a janela compartilhada encerra a transmissão com aviso em vez de congelar o estado "ao vivo".
-- **TURN no cliente Rust**: além do `turn:` UDP/IPv4 com MD5, agora negocia MESSAGE-INTEGRITY-SHA256 (`PASSWORD-ALGORITHMS`, RFC 8489) com coturn modernos sem downgrade; `turns:` (TLS/TCP) continua sem transporte e é ignorado com aviso no log.
+- **TURN no cliente Rust**: além do `turn:` UDP/IPv4 com MD5, agora negocia MESSAGE-INTEGRITY-SHA256 (`PASSWORD-ALGORITHMS`, RFC 8489) com coturn modernos sem downgrade, suporta `turns:` sobre TLS/TCP e publica candidatos ICE dual-stack (host/srflx IPv4+IPv6).
 - **Atualização e diagnóstico**: progresso do download da atualização, botão "Verificar atualização" e log em arquivo rotativo local para acompanhar problemas.
 - **Limpeza**: removido o caminho Electron para Windows que não era mais distribuído (`dist:win`, instalador NSIS/portable e helper WASAPI C++); no Windows o app continua o executável portátil único em Rust.
 

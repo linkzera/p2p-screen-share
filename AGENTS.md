@@ -226,7 +226,7 @@ Fórmula operacional:
 
 - Renderer Electron: `contextIsolation`, `sandbox: true`, `nodeIntegration: false`, CSP sincronizada com `navigation.ts`, navegação/window-open negados por padrão.
 - Nunca logar senhas, tokens, credenciais TURN ou SDP completo; diagnóstico copiável não inclui senha. Releases desktop são **sem assinatura de código**.
-- Servidor público deve usar `wss://`; preservar `maxPayload`/rate-limit/tetos. TURN Rust: `turn:` UDP/IPv4 com MD5 ou MESSAGE-INTEGRITY-SHA256 negociado (RFC 8489), sem downgrade; `turns:` TLS/TCP parseado mas transporte ainda não suportado.
+- Servidor público deve usar `wss://`; preservar `maxPayload`/rate-limit/tetos. TURN Rust: `turn:` UDP/IPv4 e `turns:` TLS/TCP (IPv4+IPv6) com MD5 ou MESSAGE-INTEGRITY-SHA256 negociado (RFC 8489), sem downgrade; candidatos ICE dual-stack (host/srflx IPv4+IPv6), relay UDP somente IPv4.
 - Não commitar `dist/`, `release/`, `rust/target/` ou `.env` (ignorados); nunca ler/expor valores de variáveis secretas.
 - Build/runtime desktop: `VITE_SIGNALING_URL` (URL padrão, obrigatória em tags `v*`), `SALINHA_SIGNALING_URL` (override Rust em runtime), `VITE_ICE_SERVERS` e `SALINHA_ICE_SERVERS` (JSON ICE/TURN).
 - Sinalização: `PORT`, `HOST`, `TRUST_PROXY=1` somente atrás de proxy confiável; `RUST_LOG` controla logs Rust no Docker/runtime.

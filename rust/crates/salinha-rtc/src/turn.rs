@@ -6,21 +6,26 @@
 //! roteia os `Transmit`s do `str0m` cuja origem é o endereço relayed via
 //! ChannelData (com Send/Data indications como fallback).
 //!
-//! Suportado: `turn:` sobre UDP com credenciais long-term, incluindo a
-//! negociação RFC 8489 (`PASSWORD-ALGORITHMS`/`PASSWORD-ALGORITHM` com
-//! MESSAGE-INTEGRITY-SHA256 e USERHASH — ver [`negotiate_auth`]).
-//! `turns:` (TLS) e TCP são ignorados com aviso: faltam socket TCP+TLS,
-//! framing sobre stream e roteamento no `peer_manager` (fora da Fase 2).
+//! Suportado: `turn:` sobre UDP e `turns:` sobre TLS/TCP, ambos com
+//! credenciais long-term, incluindo a negociação RFC 8489
+//! (`PASSWORD-ALGORITHMS`/`PASSWORD-ALGORITHM` com MESSAGE-INTEGRITY-SHA256
+//! e USERHASH — ver [`negotiate_auth`]). O transporte sobre stream usa uma
+//! task pump que lê frames (STUN/ChannelData, RFC 8656 §11) para um canal;
+//! o `peer_manager` é acordado via `Notify` para drenar a mídia relayed.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::net::{lookup_host, UdpSocket};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{lookup_host, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tracing::{debug, warn};
 
 use crate::stun::TurnServerConfig;
@@ -924,6 +929,258 @@ struct ChannelState {
 /// pelo loop principal (evita perda de mídia durante refresh/permission).
 pub type BufferedDatagram = (SocketAddr, Vec<u8>);
 
+/// Stream TCP/TLS cru (caixa para unificar TCP puro e TLS sobre TCP).
+type BoxStream = Pin<Box<dyn AsyncReadWriteBoxed + Send>>;
+trait AsyncReadWriteBoxed: AsyncRead + AsyncWrite {}
+impl<T: AsyncRead + AsyncWrite + ?Sized> AsyncReadWriteBoxed for T {}
+
+/// Transporte sobre stream de uma sessão TURN (`turns:`/TCP): leitura roda
+/// numa pump task que entrega frames crus; escrita é serializada por mutex.
+/// Handles são clonáveis para permitir `TurnIo` independente da sessão.
+#[derive(Clone)]
+pub struct TcpParts {
+    writer: Arc<Mutex<tokio::io::WriteHalf<BoxStream>>>,
+    rx: Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
+    notify: Arc<Notify>,
+}
+
+enum TcpFrameParse {
+    Frame(Vec<u8>, usize),
+    Incomplete,
+    Invalid,
+}
+
+/// Próximo frame de um stream TURN (RFC 8656 §11): ChannelData tem primeiro
+/// byte em 64..=127 (length nos bytes 2..4, padding até múltiplo de 4);
+/// qualquer outro frame é STUN (length nos bytes 2..4 sobre o restante).
+/// Devolve os bytes do frame (sem o padding do ChannelData) e o consumido.
+fn next_tcp_frame(buf: &[u8]) -> TcpFrameParse {
+    if buf.len() < 4 {
+        return TcpFrameParse::Incomplete;
+    }
+    let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    if (64..=127).contains(&buf[0]) {
+        let padded = 4 + len.div_ceil(4) * 4;
+        if buf.len() < padded {
+            return TcpFrameParse::Incomplete;
+        }
+        TcpFrameParse::Frame(buf[..4 + len].to_vec(), padded)
+    } else if buf[0] < 0x40 {
+        if buf.len() < 20 {
+            return TcpFrameParse::Incomplete;
+        }
+        let total = 20 + len;
+        if buf.len() < total {
+            return TcpFrameParse::Incomplete;
+        }
+        TcpFrameParse::Frame(buf[..total].to_vec(), total)
+    } else {
+        TcpFrameParse::Invalid
+    }
+}
+
+const TCP_FRAME_CHANNEL_CAPACITY: usize = 512;
+const TCP_FRAME_MAX_BYTES: usize = 64 * 1024;
+
+/// Pump de leitura do stream TURN: acumula bytes, extrai frames e entrega
+/// ao canal da sessão, avisando o loop principal a cada entrega.
+async fn pump_tcp_reader(
+    mut reader: tokio::io::ReadHalf<BoxStream>,
+    tx: mpsc::Sender<Vec<u8>>,
+    notify: Arc<Notify>,
+) {
+    let mut pending: Vec<u8> = Vec::with_capacity(8192);
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&chunk[..n]);
+                if pending.len() > TCP_FRAME_MAX_BYTES * 4 {
+                    warn!("[turn] stream TCP com dados demais sem frame completo; encerrando");
+                    break;
+                }
+                loop {
+                    match next_tcp_frame(&pending) {
+                        TcpFrameParse::Frame(frame, consumed) => {
+                            pending.drain(..consumed);
+                            if tx.send(frame).await.is_err() {
+                                return;
+                            }
+                            notify.notify_one();
+                        }
+                        TcpFrameParse::Incomplete => break,
+                        TcpFrameParse::Invalid => {
+                            warn!("[turn] frame inválido no stream TCP/TURN; encerrando pump");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Monta as partes TCP a partir de um stream já conectado (TCP puro ou TLS)
+/// e dispara a pump de leitura.
+fn tcp_parts_from_stream(stream: BoxStream) -> TcpParts {
+    let (reader, writer) = tokio::io::split(stream);
+    let notify = Arc::new(Notify::new());
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(TCP_FRAME_CHANNEL_CAPACITY);
+    let pump_notify = Arc::clone(&notify);
+    tokio::spawn(async move {
+        pump_tcp_reader(reader, tx, pump_notify).await;
+    });
+    TcpParts {
+        writer: Arc::new(Mutex::new(writer)),
+        rx: Arc::new(Mutex::new(rx)),
+        notify,
+    }
+}
+
+/// E/S de controle de uma sessão TURN: ou o socket UDP compartilhado da
+/// sessão ICE, ou as partes TCP da conexão `turns:`. Unifica
+/// transact/recv_matching/envios dos dois transportes.
+enum TurnIo<'a> {
+    Udp(&'a UdpSocket),
+    Tcp(TcpParts),
+}
+
+impl<'a> TurnIo<'a> {
+    async fn send(&mut self, server: SocketAddr, bytes: &[u8]) -> Result<(), TurnError> {
+        match self {
+            TurnIo::Udp(socket) => socket
+                .send_to(bytes, server)
+                .await
+                .map(|_| ())
+                .map_err(TurnError::Io),
+            TurnIo::Tcp(parts) => {
+                let mut writer = parts.writer.lock().await;
+                writer.write_all(bytes).await.map_err(TurnError::Io)?;
+                writer.flush().await.map_err(TurnError::Io)
+            }
+        }
+    }
+
+    /// Próximo frame cru do transporte (UDP: datagrama com origem; TCP:
+    /// frame do stream, origem = servidor TURN).
+    async fn recv_raw(
+        &mut self,
+        server: SocketAddr,
+        timeout: Duration,
+        buf: &mut [u8],
+    ) -> Option<(SocketAddr, Vec<u8>)> {
+        match self {
+            TurnIo::Udp(socket) => {
+                match tokio::time::timeout(timeout, socket.recv_from(buf)).await {
+                    Ok(Ok((len, from))) => Some((from, buf[..len].to_vec())),
+                    _ => None,
+                }
+            }
+            TurnIo::Tcp(parts) => {
+                let mut rx = parts.rx.lock().await;
+                match tokio::time::timeout(timeout, rx.recv()).await {
+                    Ok(Some(frame)) => Some((server, frame)),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Recebe até o deadline o primeiro frame STUN do servidor com um dos
+    /// tx_ids. Todo o resto vai para `buffered` (mídia).
+    async fn recv_matching(
+        &mut self,
+        server: SocketAddr,
+        tx_ids: &[[u8; 12]],
+        buffered: &mut Vec<BufferedDatagram>,
+    ) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
+        let mut buf = vec![0u8; 2048];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match self.recv_raw(server, remaining, &mut buf).await {
+                Some((from, pkt)) => {
+                    if from == server {
+                        if let Some(msg) = parse_message(&pkt) {
+                            if tx_ids.contains(&msg.tx_id) {
+                                return Some(pkt);
+                            }
+                        }
+                    }
+                    buffered.push((from, pkt));
+                }
+                None => return None,
+            }
+        }
+    }
+
+    /// Envia um request e aguarda a resposta com o tx_id (com retries).
+    async fn transact(
+        &mut self,
+        server: SocketAddr,
+        req: &[u8],
+        tx_id: [u8; 12],
+        buffered: &mut Vec<BufferedDatagram>,
+    ) -> Result<Vec<u8>, TurnError> {
+        let mut last_err = TurnError::Timeout(server);
+        for _ in 0..=CONTROL_RETRIES {
+            self.send(server, req).await?;
+            match self.recv_matching(server, &[tx_id], buffered).await {
+                Some(resp) => return Ok(resp),
+                None => last_err = TurnError::Timeout(server),
+            }
+        }
+        Err(last_err)
+    }
+}
+
+fn ensure_rustls_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// Conecta ao servidor `turns:` (TCP + TLS com verificação webpki) e devolve
+/// as partes TCP prontas para o allocate. `host` é só para o SNI/validação;
+/// `addr` é o destino já resolvido.
+#[allow(deprecated)]
+async fn connect_turn_tls(addr: SocketAddr, host: &str) -> Result<TcpParts, TurnError> {
+    ensure_rustls_provider();
+    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .map_err(|_| {
+            TurnError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect TURN TLS",
+            ))
+        })?
+        .map_err(TurnError::Io)?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|_| TurnError::Protocol("host TLS inválido".into()))?;
+    let tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| {
+            TurnError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "handshake TURN TLS",
+            ))
+        })?
+        .map_err(TurnError::Io)?;
+    Ok(tcp_parts_from_stream(Box::pin(tls)))
+}
+
 pub struct TurnSession {
     server: SocketAddr,
     username: String,
@@ -944,6 +1201,8 @@ pub struct TurnSession {
     channel_by_number: HashMap<u16, SocketAddr>,
     next_channel: u32,
     expired: bool,
+    /// Transporte sobre stream (`turns:`/TCP); `None` = UDP no socket da sessão ICE.
+    tcp_parts: Option<TcpParts>,
 }
 
 fn update_session_auth(
@@ -1032,17 +1291,60 @@ impl TurnSession {
             channel_by_number: HashMap::new(),
             next_channel: 0,
             expired: false,
+            tcp_parts: None,
         }
     }
 
-    /// Aloca um endereço relayed usando o socket da sessão. Tenta os URLs do
-    /// servidor em ordem; o primeiro que alocar vence. Falha é não-fatal para
-    /// o chamador (segue sem relay).
-    /// Limite atual: somente IPv4 (`turn:` sobre UDP, `config.urls`).
-    /// `config.tls_urls` (`turns:`/TCP/TLS) é ignorado aqui — falta o
-    /// transporte sobre stream no integrador; IPv6 de servidor TURN
-    /// também é filtrado (socket da sessão é IPv4). O chamador segue
-    /// com host/srflx nesses casos.
+    /// E/S desta sessão sobre o socket UDP dado (ou sobre o stream TCP/TLS,
+    /// quando a alocação foi feita via `turns:`).
+    fn io<'a>(&self, socket: &'a UdpSocket) -> TurnIo<'a> {
+        match &self.tcp_parts {
+            Some(parts) => TurnIo::Tcp(parts.clone()),
+            None => TurnIo::Udp(socket),
+        }
+    }
+
+    /// `true` quando a alocação vive sobre stream TCP/TLS.
+    pub fn is_tcp(&self) -> bool {
+        self.tcp_parts.is_some()
+    }
+
+    /// Acorda o loop do peer quando a pump TCP entrega um frame novo.
+    pub fn tcp_notify(&self) -> Option<Arc<Notify>> {
+        self.tcp_parts
+            .as_ref()
+            .map(|parts| Arc::clone(&parts.notify))
+    }
+
+    /// Drena (sem esperar) os frames já entregues pela pump TCP. Canal
+    /// fechado (pump encerrada) marca a sessão como expirada.
+    pub fn drain_tcp_messages(&mut self) -> Vec<Vec<u8>> {
+        let Some(parts) = self.tcp_parts.clone() else {
+            return Vec::new();
+        };
+        let Ok(mut rx) = parts.rx.try_lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(frame) => out.push(frame),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.expired = true;
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Aloca um endereço relayed. Tenta os URLs do servidor em ordem
+    /// (`turn:` UDP no socket da sessão; depois `turns:` TLS/TCP com conexão
+    /// própria); o primeiro que alocar vence. Falha é não-fatal para o
+    /// chamador (segue sem relay).
+    /// Limite atual: relay UDP somente sobre IPv4 (socket da sessão é IPv4);
+    /// o caminho TLS aceita IPv4 e IPv6 de servidor.
     pub async fn establish(
         socket: &UdpSocket,
         config: &TurnServerConfig,
@@ -1059,12 +1361,14 @@ impl TurnSession {
                 continue;
             }
             for server in addrs {
+                let mut io = TurnIo::Udp(socket);
                 match allocate_on_server(
-                    socket,
+                    &mut io,
                     server,
                     &config.username,
                     &config.credential,
                     buffered,
+                    None,
                 )
                 .await
                 {
@@ -1074,6 +1378,50 @@ impl TurnSession {
                     }
                     Err(err) => {
                         debug!("[turn] {server} falhou: {err}");
+                        last_err = err;
+                    }
+                }
+            }
+        }
+        for host_port in &config.tls_urls {
+            let addrs: Vec<SocketAddr> = lookup_host(host_port.as_str())
+                .await
+                .map(|it| it.collect())
+                .unwrap_or_default();
+            if addrs.is_empty() {
+                debug!("[turn] sem resolução para turns: {host_port}");
+                continue;
+            }
+            let host = tls_host_for_server_name(host_port);
+            for server in addrs {
+                let parts = match connect_turn_tls(server, &host).await {
+                    Ok(parts) => parts,
+                    Err(err) => {
+                        debug!("[turn] conexão turns: para {server} falhou: {err}");
+                        last_err = err;
+                        continue;
+                    }
+                };
+                let mut io = TurnIo::Tcp(parts.clone());
+                match allocate_on_server(
+                    &mut io,
+                    server,
+                    &config.username,
+                    &config.credential,
+                    buffered,
+                    Some(parts),
+                )
+                .await
+                {
+                    Ok(session) => {
+                        debug!(
+                            "[turn] alocação relayed {} via turns: {server}",
+                            session.relayed
+                        );
+                        return Ok(session);
+                    }
+                    Err(err) => {
+                        debug!("[turn] turns: {server} falhou: {err}");
                         last_err = err;
                     }
                 }
@@ -1102,7 +1450,8 @@ impl TurnSession {
         {
             return Ok(());
         }
-        create_permission(socket, self, peer_ip, buffered).await?;
+        let mut io = self.io(socket);
+        create_permission(&mut io, self, peer_ip, buffered).await?;
         self.permissions.insert(peer_ip, now + PERMISSION_LIFETIME);
         Ok(())
     }
@@ -1133,19 +1482,26 @@ impl TurnSession {
                 Ok(()) => {}
                 Err(err) => {
                     warn!("[turn] channel bind falhou ({err}); usando Send indication");
-                    return send_indication(socket, self, peer, data).await;
+                    let mut io = self.io(socket);
+                    return send_indication(&mut io, self, peer, data).await;
                 }
             }
         }
         if let Some(ch) = self.channels.get(peer) {
-            let pkt = encode_channel_data(ch.number, data);
-            socket
-                .send_to(&pkt, self.server)
-                .await
-                .map_err(TurnError::Io)?;
+            let mut pkt = encode_channel_data(ch.number, data);
+            // RFC 8656 §11: sobre stream, ChannelData é preenchido até
+            // múltiplo de 4 (o padding não entra no campo length).
+            if self.is_tcp() {
+                while !pkt.len().is_multiple_of(4) {
+                    pkt.push(0);
+                }
+            }
+            let mut io = self.io(socket);
+            io.send(self.server, &pkt).await?;
             Ok(())
         } else {
-            send_indication(socket, self, peer, data).await
+            let mut io = self.io(socket);
+            send_indication(&mut io, self, peer, data).await
         }
     }
 
@@ -1166,7 +1522,8 @@ impl TurnSession {
             &self.key,
             self.integrity,
         );
-        let resp = transact(socket, self.server, &req, tx_id, buffered).await?;
+        let mut io = self.io(socket);
+        let resp = io.transact(self.server, &req, tx_id, buffered).await?;
         check_success_with_integrity(&resp, &tx_id, &self.key, self.integrity)?;
         let refresh_at = Instant::now() + CHANNEL_LIFETIME - Duration::from_secs(60);
         self.channels
@@ -1204,7 +1561,8 @@ impl TurnSession {
                 &self.key,
                 self.integrity,
             );
-            match transact(socket, self.server, &req, tx_id, buffered).await {
+            let mut io = self.io(socket);
+            match io.transact(self.server, &req, tx_id, buffered).await {
                 Ok(resp) => {
                     match check_success_with_integrity(&resp, &tx_id, &self.key, self.integrity) {
                         Ok(parsed) => {
@@ -1280,12 +1638,27 @@ impl TurnSession {
     }
 }
 
+fn tls_host_for_server_name(host_port: &str) -> String {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_owned();
+        }
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
+            host.to_owned()
+        }
+        _ => host_port.to_owned(),
+    }
+}
+
 async fn allocate_on_server(
-    socket: &UdpSocket,
+    io: &mut TurnIo<'_>,
     server: SocketAddr,
     username: &str,
     password: &str,
     buffered: &mut Vec<BufferedDatagram>,
+    tcp_parts: Option<TcpParts>,
 ) -> Result<TurnSession, TurnError> {
     // Tentativa sem credenciais para obter REALM + NONCE (espera-se 401).
     let tx1: [u8; 12] = rand::random();
@@ -1299,9 +1672,10 @@ async fn allocate_on_server(
     req.extend_from_slice(&tmp);
     let len = (req.len() - 20) as u16;
     req[2..4].copy_from_slice(&len.to_be_bytes());
-    socket.send_to(&req, server).await.map_err(TurnError::Io)?;
+    io.send(server, &req).await?;
 
-    let resp_raw = recv_matching(socket, server, &[tx1], buffered)
+    let resp_raw = io
+        .recv_matching(server, &[tx1], buffered)
         .await
         .ok_or(TurnError::Timeout(server))?;
     let resp =
@@ -1361,8 +1735,9 @@ async fn allocate_on_server(
         &negotiated.key,
         negotiated.integrity,
     );
-    socket.send_to(&req, server).await.map_err(TurnError::Io)?;
-    let resp_raw = recv_matching(socket, server, &[tx], buffered)
+    io.send(server, &req).await?;
+    let resp_raw = io
+        .recv_matching(server, &[tx], buffered)
         .await
         .ok_or(TurnError::Timeout(server))?;
     let resp = check_authenticated_response_with_integrity(
@@ -1400,6 +1775,7 @@ async fn allocate_on_server(
                 channel_by_number: HashMap::new(),
                 next_channel: 0,
                 expired: false,
+                tcp_parts,
             })
         }
         3 => {
@@ -1420,7 +1796,7 @@ async fn allocate_on_server(
                     )?;
                     debug!("[turn] stale nonce, repetindo allocate");
                     return allocate_with_nonce(
-                        socket,
+                        io,
                         server,
                         username,
                         password,
@@ -1428,6 +1804,7 @@ async fn allocate_on_server(
                         new_nonce,
                         new_negotiated,
                         buffered,
+                        tcp_parts,
                     )
                     .await;
                 }
@@ -1445,7 +1822,7 @@ async fn allocate_on_server(
 /// Continuação do allocate após 438 (stale nonce) com o nonce atualizado.
 #[allow(clippy::too_many_arguments)]
 async fn allocate_with_nonce(
-    socket: &UdpSocket,
+    io: &mut TurnIo<'_>,
     server: SocketAddr,
     username: &str,
     password: &str,
@@ -1453,6 +1830,7 @@ async fn allocate_with_nonce(
     nonce: Vec<u8>,
     negotiated: NegotiatedAuth,
     buffered: &mut Vec<BufferedDatagram>,
+    tcp_parts: Option<TcpParts>,
 ) -> Result<TurnSession, TurnError> {
     let tx: [u8; 12] = rand::random();
     let mut attrs = vec![Attr::RequestedTransportUdp];
@@ -1472,8 +1850,9 @@ async fn allocate_with_nonce(
         &negotiated.key,
         negotiated.integrity,
     );
-    socket.send_to(&req, server).await.map_err(TurnError::Io)?;
-    let resp_raw = recv_matching(socket, server, &[tx], buffered)
+    io.send(server, &req).await?;
+    let resp_raw = io
+        .recv_matching(server, &[tx], buffered)
         .await
         .ok_or(TurnError::Timeout(server))?;
     let resp = check_success_with_integrity(&resp_raw, &tx, &negotiated.key, negotiated.integrity)?;
@@ -1504,11 +1883,12 @@ async fn allocate_with_nonce(
         channel_by_number: HashMap::new(),
         next_channel: 0,
         expired: false,
+        tcp_parts,
     })
 }
 
 async fn create_permission(
-    socket: &UdpSocket,
+    io: &mut TurnIo<'_>,
     session: &mut TurnSession,
     peer_ip: IpAddr,
     buffered: &mut Vec<BufferedDatagram>,
@@ -1526,7 +1906,7 @@ async fn create_permission(
             &session.key,
             session.integrity,
         );
-        let resp_raw = transact(socket, session.server, &req, tx, buffered).await?;
+        let resp_raw = io.transact(session.server, &req, tx, buffered).await?;
         match check_success_with_integrity(&resp_raw, &tx, &session.key, session.integrity) {
             Ok(_) => return Ok(()),
             Err(TurnError::ServerError(438)) | Err(TurnError::AuthFailed) => {
@@ -1544,7 +1924,7 @@ async fn create_permission(
 }
 
 async fn send_indication(
-    socket: &UdpSocket,
+    io: &mut TurnIo<'_>,
     session: &TurnSession,
     peer: &SocketAddr,
     data: &[u8],
@@ -1555,63 +1935,7 @@ async fn send_indication(
         tx,
         &[Attr::XorPeerAddress(*peer), Attr::Data(data)],
     );
-    socket
-        .send_to(&pkt, session.server)
-        .await
-        .map_err(TurnError::Io)?;
-    Ok(())
-}
-
-/// Envia um request e aguarda a resposta com o tx_id. Datagramas que não
-/// casam vão para `buffered` (mídia/diretos) para reprocessamento.
-async fn transact(
-    socket: &UdpSocket,
-    server: SocketAddr,
-    req: &[u8],
-    tx_id: [u8; 12],
-    buffered: &mut Vec<BufferedDatagram>,
-) -> Result<Vec<u8>, TurnError> {
-    let mut last_err = TurnError::Timeout(server);
-    for _ in 0..=CONTROL_RETRIES {
-        socket.send_to(req, server).await.map_err(TurnError::Io)?;
-        match recv_matching(socket, server, &[tx_id], buffered).await {
-            Some(resp) => return Ok(resp),
-            None => last_err = TurnError::Timeout(server),
-        }
-    }
-    Err(last_err)
-}
-
-/// Recebe até o deadline (CONTROL_TIMEOUT) o primeiro datagrama STUN vindo
-/// de `server` com um dos tx_ids. Todo o resto vai para `buffered`.
-async fn recv_matching(
-    socket: &UdpSocket,
-    server: SocketAddr,
-    tx_ids: &[[u8; 12]],
-    buffered: &mut Vec<BufferedDatagram>,
-) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + CONTROL_TIMEOUT;
-    let mut buf = vec![0u8; 2048];
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
-            Ok(Ok((len, from))) => {
-                let pkt = buf[..len].to_vec();
-                if from == server {
-                    if let Some(msg) = parse_message(&pkt) {
-                        if tx_ids.contains(&msg.tx_id) {
-                            return Some(pkt);
-                        }
-                    }
-                }
-                buffered.push((from, pkt));
-            }
-            _ => return None,
-        }
-    }
+    io.send(session.server, &pkt).await
 }
 
 fn check_authenticated_response_with_integrity<'a>(
@@ -2313,5 +2637,203 @@ mod tests {
         session.refresh_if_due(&socket, &mut buffered).await;
         assert!(buffered.is_empty());
         assert!(session.refresh_deadline().is_none());
+    }
+
+    #[test]
+    fn tcp_frame_parser_handles_stun_channeldata_padding_and_splits() {
+        // ChannelData canal 0x4001, payload 3 bytes -> padding até 8 bytes total.
+        let mut buf = encode_channel_data(0x4001, &[9, 8, 7]);
+        buf.push(0); // padding TCP até múltiplo de 4 (RFC 8656 §11)
+        let stun = encode_request(
+            ALLOCATE_REQUEST,
+            [0x11u8; 12],
+            &[Attr::RequestedTransportUdp],
+            &[0x42u8; 16],
+        );
+        buf.extend_from_slice(&stun);
+        match next_tcp_frame(&buf) {
+            TcpFrameParse::Frame(frame, consumed) => {
+                assert_eq!(&frame[..4], &[0x40, 0x01, 0x00, 0x03]);
+                assert_eq!(&frame[4..], &[9, 8, 7]);
+                assert_eq!(consumed, 8);
+                match next_tcp_frame(&buf[consumed..]) {
+                    TcpFrameParse::Frame(frame2, consumed2) => {
+                        assert_eq!(frame2, stun);
+                        assert_eq!(consumed2, stun.len());
+                    }
+                    _ => panic!("segundo frame STUN esperado"),
+                }
+            }
+            _ => panic!("ChannelData esperado"),
+        }
+        // Split no meio do header e do payload: Incomplete, nunca Invalid.
+        assert!(matches!(
+            next_tcp_frame(&buf[..3]),
+            TcpFrameParse::Incomplete
+        ));
+        assert!(matches!(
+            next_tcp_frame(&buf[..6]),
+            TcpFrameParse::Incomplete
+        ));
+        // Primeiro byte reservado (0xC0+) é inválido.
+        assert!(matches!(
+            next_tcp_frame(&[0xC0, 0x00, 0x00, 0x00]),
+            TcpFrameParse::Invalid
+        ));
+    }
+
+    fn build_response_with_integrity(
+        msg_type: u16,
+        tx_id: [u8; 12],
+        raw_attrs: &[u8],
+        key: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&msg_type.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&MAGIC_BYTES);
+        buf.extend_from_slice(&tx_id);
+        buf.extend_from_slice(raw_attrs);
+        let mac = integrity_mac(&buf, key, IntegrityAlgorithm::Sha1);
+        let total_len = (buf.len() - 20 + 4 + mac.len()) as u16;
+        buf[2..4].copy_from_slice(&total_len.to_be_bytes());
+        put_attr(&mut buf, ATTR_MESSAGE_INTEGRITY, &mac);
+        buf
+    }
+
+    #[tokio::test]
+    async fn tcp_turn_allocate_permission_bind_and_relay_echo() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let server_addr = listener.local_addr().expect("addr");
+        let key = md5::digest(b"user:example.org:pass").to_vec();
+        let relayed: SocketAddr = "127.0.0.1:50000".parse().expect("relayed");
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let mut pending: Vec<u8> = Vec::new();
+            let mut chunk = vec![0u8; 4096];
+            loop {
+                let n = match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                pending.extend_from_slice(&chunk[..n]);
+                loop {
+                    let (frame, consumed) = match next_tcp_frame(&pending) {
+                        TcpFrameParse::Frame(f, c) => (f, c),
+                        TcpFrameParse::Incomplete => break,
+                        TcpFrameParse::Invalid => return,
+                    };
+                    pending.drain(..consumed);
+                    if is_channel_data(&frame) {
+                        // Ecoa o ChannelData de volta (simula o peer remoto),
+                        // com o padding de stream até múltiplo de 4.
+                        let mut echo = frame.clone();
+                        while echo.len() % 4 != 0 {
+                            echo.push(0);
+                        }
+                        writer.write_all(&echo).await.expect("eco");
+                        writer.flush().await.expect("flush eco");
+                        continue;
+                    }
+                    let msg = match parse_message(&frame) {
+                        Some(m) => m,
+                        None => continue,
+                    };
+                    let tx_id: [u8; 12] = msg.tx_id.to_vec().try_into().expect("tx");
+                    let has_user = find_attr(&msg, ATTR_USERNAME).is_some();
+                    let resp = match msg.msg_type {
+                        ALLOCATE_REQUEST if !has_user => {
+                            let mut raw = Vec::new();
+                            put_attr(&mut raw, ATTR_ERROR_CODE, &[0, 0, 4, 1]);
+                            put_attr(&mut raw, ATTR_REALM, b"example.org");
+                            put_attr(&mut raw, ATTR_NONCE, b"legacy-nonce");
+                            // 401 sem integridade (não autenticada ainda).
+                            let mut buf = Vec::new();
+                            buf.extend_from_slice(&0x0113u16.to_be_bytes());
+                            let len = raw.len() as u16;
+                            buf.extend_from_slice(&len.to_be_bytes());
+                            buf.extend_from_slice(&MAGIC_BYTES);
+                            buf.extend_from_slice(&tx_id);
+                            buf.extend_from_slice(&raw);
+                            buf
+                        }
+                        ALLOCATE_REQUEST => {
+                            let mut raw = Vec::new();
+                            put_attr(
+                                &mut raw,
+                                ATTR_XOR_RELAYED_ADDRESS,
+                                &encode_xor_address(relayed, &tx_id),
+                            );
+                            put_attr(&mut raw, ATTR_LIFETIME, &600u32.to_be_bytes());
+                            build_response_with_integrity(0x0103, tx_id, &raw, &key)
+                        }
+                        CREATE_PERMISSION_REQUEST => {
+                            build_response_with_integrity(0x0108, tx_id, &[], &key)
+                        }
+                        CHANNEL_BIND_REQUEST => {
+                            build_response_with_integrity(0x0109, tx_id, &[], &key)
+                        }
+                        REFRESH_REQUEST => {
+                            let mut raw = Vec::new();
+                            put_attr(&mut raw, ATTR_LIFETIME, &600u32.to_be_bytes());
+                            build_response_with_integrity(0x0104, tx_id, &raw, &key)
+                        }
+                        _ => continue,
+                    };
+                    writer.write_all(&resp).await.expect("resp");
+                    writer.flush().await.expect("flush resp");
+                }
+            }
+        });
+
+        let stream = TcpStream::connect(server_addr).await.expect("connect");
+        let parts = tcp_parts_from_stream(Box::pin(stream));
+        let mut io = TurnIo::Tcp(parts.clone());
+        let mut buffered: Vec<BufferedDatagram> = Vec::new();
+        let mut session = allocate_on_server(
+            &mut io,
+            server_addr,
+            "user",
+            "pass",
+            &mut buffered,
+            Some(parts),
+        )
+        .await
+        .expect("allocate via TCP");
+        assert!(session.is_tcp());
+        assert_eq!(session.relayed_addr(), relayed);
+
+        let udp_dummy = UdpSocket::bind("127.0.0.1:0").await.expect("udp");
+        let peer: SocketAddr = "127.0.0.1:60000".parse().expect("peer");
+        session
+            .send_to(&udp_dummy, &peer, b"hello-turn", &mut buffered)
+            .await
+            .expect("send_to via TCP relay");
+
+        // O eco do servidor chega pela pump; drena até aparecer.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut media = None;
+        while Instant::now() < deadline && media.is_none() {
+            for frame in session.drain_tcp_messages() {
+                if let Some(m) = session.handle_incoming(server_addr, &frame) {
+                    media = Some(m);
+                }
+            }
+            if media.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let media = media.expect("mídia ecoada via ChannelData TCP");
+        assert_eq!(media.peer, peer);
+        assert_eq!(media.payload, b"hello-turn");
+
+        drop(session);
+        server_task.abort();
     }
 }

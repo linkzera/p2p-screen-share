@@ -422,47 +422,150 @@ fn build_rtc_instance(now: Instant) -> Rtc {
         .build(now)
 }
 
+/// Sockets UDP da sessão ICE: IPv4 sempre; IPv6 quando o sistema permite
+/// bind (dual-stack: candidatos host/srflx nas duas famílias).
+struct PeerSockets {
+    v4: UdpSocket,
+    addr4: SocketAddr,
+    v6: Option<UdpSocket>,
+    addr6: Option<SocketAddr>,
+}
+
+impl PeerSockets {
+    async fn bind() -> Result<Self, RtcError> {
+        let v4 = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?;
+        let addr4 = v4.local_addr()?;
+        let (v6, addr6) = match UdpSocket::bind(SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            0,
+        ))
+        .await
+        {
+            Ok(sock) => {
+                let addr = sock.local_addr().unwrap_or_else(|_| {
+                    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0)
+                });
+                (Some(sock), Some(addr))
+            }
+            Err(err) => {
+                debug!("[rtc] socket IPv6 indisponível ({err}); sessão só IPv4");
+                (None, None)
+            }
+        };
+        Ok(Self {
+            v4,
+            addr4,
+            v6,
+            addr6,
+        })
+    }
+
+    /// Envia para `dest` usando o socket da família correspondente.
+    async fn send_to(&self, dest: &SocketAddr, bytes: &[u8]) -> std::io::Result<usize> {
+        if dest.is_ipv6() {
+            if let Some(sock) = &self.v6 {
+                return sock.send_to(bytes, dest).await;
+            }
+        }
+        self.v4.send_to(bytes, dest).await
+    }
+}
+
+/// Recebe o próximo datagrama de qualquer socket da sessão.
+/// Retorna `(len, origem, endereço local de destino)`.
+async fn recv_peer_datagram(
+    sockets: &PeerSockets,
+    buf: &mut [u8],
+    buf6: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr, SocketAddr)> {
+    match &sockets.v6 {
+        Some(v6) => {
+            tokio::select! {
+                res = sockets.v4.recv_from(buf) => res.map(|(len, from)| (len, from, sockets.addr4)),
+                res = v6.recv_from(buf6) => {
+                    // Move o datagram v6 para o buffer principal do chamador.
+                    let mapped = res.map(|(len, from)| (len, from, sockets.addr6.unwrap_or(sockets.addr4)));
+                    if let Ok((len, _, _)) = mapped {
+                        buf[..len].copy_from_slice(&buf6[..len]);
+                    }
+                    mapped
+                }
+            }
+        }
+        None => sockets
+            .v4
+            .recv_from(buf)
+            .await
+            .map(|(len, from)| (len, from, sockets.addr4)),
+    }
+}
+
 async fn bind_and_add_local_candidates(
     rtc: &mut Rtc,
-) -> Result<(UdpSocket, Option<IpAddr>, Option<TurnSession>), RtcError> {
-    let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?;
-    let port = socket.local_addr()?.port();
+) -> Result<(PeerSockets, Option<IpAddr>, Option<TurnSession>), RtcError> {
+    let sockets = PeerSockets::bind().await?;
+    let socket = &sockets.v4;
+    let port = sockets.addr4.port();
+    let port6 = sockets.addr6.map(|addr| addr.port());
 
-    // IPs locais de saída (primário por família) p/ candidatos host. O socket
-    // é IPv4: só candidatos IPv4 são anunciados por enquanto — srflx/host
-    // IPv6 exigem um segundo socket dual-stack (pendência documentada).
+    // IPs locais de saída (primário por família) p/ candidatos host nas
+    // duas famílias (socket IPv6 quando disponível).
     let probed_ips = stun::probe_local_ips();
     let primary_local_ip = probed_ips
         .iter()
         .find(|ip| ip.is_ipv4() && !ip.is_unspecified() && !ip.is_loopback())
         .copied();
+    let primary_v6_ip = probed_ips
+        .iter()
+        .find(|ip| ip.is_ipv6() && !ip.is_unspecified() && !ip.is_loopback())
+        .copied();
 
     let mut host_ips: Vec<IpAddr> = probed_ips
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|ip| ip.is_ipv4() && !ip.is_unspecified())
         .collect();
     host_ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let host_ips = stun::dedupe_host_ip_candidates(host_ips);
 
-    let mut addrs = Vec::new();
     for ip in host_ips {
-        addrs.push(SocketAddr::new(ip, port));
+        let addr = SocketAddr::new(ip, port);
+        if let Ok(candidate) = Candidate::host(addr, "udp") {
+            rtc.add_local_candidate(candidate);
+        }
     }
-
-    for addr in addrs {
+    if let (Some(ip6), Some(p6)) = (primary_v6_ip, port6) {
+        let addr = SocketAddr::new(ip6, p6);
         if let Ok(candidate) = Candidate::host(addr, "udp") {
             rtc.add_local_candidate(candidate);
         }
     }
 
     let stun_servers = stun::parse_stun_servers_from_env();
-    if let Some(public_addr) =
-        stun::discover_public_addr(&socket, &stun_servers, Duration::from_millis(600)).await
+    for public_addr in
+        stun::discover_public_addrs(socket, &stun_servers, Duration::from_millis(600)).await
     {
-        if !public_addr.ip().is_unspecified() && !public_addr.ip().is_loopback() {
+        if public_addr.ip().is_unspecified() || public_addr.ip().is_loopback() {
+            continue;
+        }
+        let base = SocketAddr::new(
+            primary_local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            port,
+        );
+        if let Ok(candidate) = Candidate::server_reflexive(public_addr, base, "udp") {
+            rtc.add_local_candidate(candidate);
+        }
+    }
+    if let (Some(sock6), Some(p6)) = (&sockets.v6, port6) {
+        for public_addr in
+            stun::discover_public_addrs(sock6, &stun_servers, Duration::from_millis(600)).await
+        {
+            if public_addr.ip().is_unspecified() || public_addr.ip().is_loopback() {
+                continue;
+            }
             let base = SocketAddr::new(
-                primary_local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                port,
+                primary_v6_ip.unwrap_or(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+                p6,
             );
             if let Ok(candidate) = Candidate::server_reflexive(public_addr, base, "udp") {
                 rtc.add_local_candidate(candidate);
@@ -472,24 +575,27 @@ async fn bind_and_add_local_candidates(
 
     // TURN relay (paridade com o Electron via VITE_ICE_SERVERS): tenta alocar
     // um endereço relayed; falha é não-fatal (segue com host/srflx).
-    // Suportado: `turn:` UDP (MD5 ou SHA-256 negociado) e IPv4. `turns:`
-    // TLS/TCP é parseado (tls_urls) mas o transporte ainda não é suportado.
+    // Suportado: `turn:` UDP e `turns:` TLS/TCP (MD5 ou SHA-256 negociado);
+    // relay UDP somente IPv4 (socket da sessão), relay TLS IPv4+IPv6.
     let mut turn = None;
     let turn_servers = stun::parse_turn_servers_from_env();
     if !turn_servers.is_empty() {
         let mut buffered = Vec::new();
         for config in &turn_servers {
-            if !config.tls_urls.is_empty() {
-                warn!("[rtc] servidor turns: (TLS/TCP) ainda não suportado; ignorando");
-                continue;
-            }
-            match TurnSession::establish(&socket, config, &mut buffered).await {
+            match TurnSession::establish(socket, config, &mut buffered).await {
                 Ok(session) => {
                     let relayed = session.relayed_addr();
-                    let base = SocketAddr::new(
-                        primary_local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                        port,
-                    );
+                    let base = if relayed.is_ipv6() {
+                        SocketAddr::new(
+                            primary_v6_ip.unwrap_or(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+                            port6.unwrap_or(port),
+                        )
+                    } else {
+                        SocketAddr::new(
+                            primary_local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                            port,
+                        )
+                    };
                     match Candidate::relayed(relayed, base, "udp") {
                         Ok(candidate) => {
                             rtc.add_local_candidate(candidate);
@@ -530,7 +636,37 @@ async fn bind_and_add_local_candidates(
         }
     }
 
-    Ok((socket, primary_local_ip, turn))
+    Ok((sockets, primary_local_ip, turn))
+}
+
+/// Drena frames já entregues pela pump TCP/TLS (`turns:`) para o str0m,
+/// reusando o mesmo caminho dos datagramas amortecidos do UDP.
+fn drain_turn_tcp(
+    rtc: &mut Rtc,
+    turn: &mut Option<TurnSession>,
+    local_socket_addr: SocketAddr,
+    primary_local_ip: Option<IpAddr>,
+) -> Result<(), RtcError> {
+    let Some(session) = turn.as_mut() else {
+        return Ok(());
+    };
+    if !session.is_tcp() {
+        return Ok(());
+    }
+    let msgs = session.drain_tcp_messages();
+    if msgs.is_empty() {
+        return Ok(());
+    }
+    let server = session.server_addr();
+    let mut buffered: Vec<crate::turn::BufferedDatagram> =
+        msgs.into_iter().map(|bytes| (server, bytes)).collect();
+    feed_buffered(
+        rtc,
+        session,
+        &mut buffered,
+        local_socket_addr,
+        primary_local_ip,
+    )
 }
 
 /// Reprocessa datagramas amortecidos durante operações de controle TURN:
@@ -573,7 +709,7 @@ fn feed_buffered(
 /// task de controle dedicada (exige socket compartilhável entre tasks).
 async fn send_transmit(
     rtc: &mut Rtc,
-    socket: &UdpSocket,
+    sockets: &PeerSockets,
     turn: &mut Option<TurnSession>,
     transmit: &str0m::net::Transmit,
     local_socket_addr: SocketAddr,
@@ -584,7 +720,7 @@ async fn send_transmit(
             let mut buffered = Vec::new();
             if let Err(err) = session
                 .send_to(
-                    socket,
+                    &sockets.v4,
                     &transmit.destination,
                     &transmit.contents,
                     &mut buffered,
@@ -603,8 +739,8 @@ async fn send_transmit(
             return Ok(());
         }
     }
-    if let Err(err) = socket
-        .send_to(&transmit.contents, transmit.destination)
+    if let Err(err) = sockets
+        .send_to(&transmit.destination, &transmit.contents)
         .await
     {
         debug!("[rtc] udp send_to {} failed: {err}", transmit.destination);
@@ -620,8 +756,8 @@ async fn run_outbound_session(
     event_tx: mpsc::Sender<RtcEvent>,
 ) -> Result<(OutboundExit, bool), RtcError> {
     let mut rtc = build_rtc_instance(Instant::now());
-    let (socket, primary_local_ip, mut turn) = bind_and_add_local_candidates(&mut rtc).await?;
-    let local_socket_addr = socket.local_addr()?;
+    let (sockets, primary_local_ip, mut turn) = bind_and_add_local_candidates(&mut rtc).await?;
+    let local_socket_addr = sockets.addr4;
 
     let mut change = rtc.sdp_api();
     let video_mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
@@ -647,6 +783,7 @@ async fn run_outbound_session(
     let mut video_pt: Option<Pt> = None;
     let mut audio_pt: Option<Pt> = None;
     let mut buf = vec![0_u8; 2048];
+    let mut buf6 = vec![0_u8; 2048];
     let mut peer_closed = false;
     let mut disconnected_since: Option<Instant> = None;
 
@@ -654,7 +791,7 @@ async fn run_outbound_session(
         let turn_deadline = turn.as_ref().and_then(|s| s.refresh_deadline());
         let next_timeout = drain_rtc_outputs(
             &mut rtc,
-            &socket,
+            &sockets,
             &mut turn,
             local_socket_addr,
             primary_local_ip,
@@ -666,6 +803,9 @@ async fn run_outbound_session(
             &event_tx,
         )
         .await?;
+
+        drain_turn_tcp(&mut rtc, &mut turn, local_socket_addr, primary_local_ip)?;
+        let tcp_notify = turn.as_ref().and_then(|s| s.tcp_notify());
 
         if !rtc.is_alive() {
             break;
@@ -681,9 +821,15 @@ async fn run_outbound_session(
             _ = &mut sleep => {
                 rtc.handle_input(Input::Timeout(Instant::now()))?;
             }
-            recv = socket.recv_from(&mut buf) => {
+            _ = async {
+                match &tcp_notify {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            recv = recv_peer_datagram(&sockets, &mut buf, &mut buf6) => {
                 match recv {
-                    Ok((len, source)) => {
+                    Ok((len, source, dest_local)) => {
                         if let Some(session) = turn.as_ref() {
                             if source == session.server_addr() {
                                 if let Some(media) = session.handle_incoming(source, &buf[..len]) {
@@ -699,7 +845,11 @@ async fn run_outbound_session(
                                 continue;
                             }
                         }
-                        let dest = normalize_local_dest(local_socket_addr, primary_local_ip, source);
+                        let dest = if dest_local.is_ipv6() {
+                            dest_local
+                        } else {
+                            normalize_local_dest(local_socket_addr, primary_local_ip, source)
+                        };
                         if let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &buf[..len]) {
                             rtc.handle_input(Input::Receive(Instant::now(), receive))?;
                         }
@@ -718,7 +868,7 @@ async fn run_outbound_session(
             } => {
                 if let Some(session) = turn.as_mut() {
                     let mut buffered = Vec::new();
-                    session.refresh_if_due(&socket, &mut buffered).await;
+                    session.refresh_if_due(&sockets.v4, &mut buffered).await;
                     feed_buffered(
                         &mut rtc,
                         session,
@@ -749,7 +899,7 @@ async fn run_outbound_session(
                             {
                                 let mut buffered = Vec::new();
                                 if let Err(err) = session
-                                    .ensure_permission(&socket, parsed.addr().ip(), &mut buffered)
+                                    .ensure_permission(&sockets.v4, parsed.addr().ip(), &mut buffered)
                                     .await
                                 {
                                     debug!("[rtc] permission TURN proativa falhou: {err}");
@@ -829,8 +979,8 @@ async fn run_inbound_session(
     event_tx: mpsc::Sender<RtcEvent>,
 ) -> Result<(), RtcError> {
     let mut rtc = build_rtc_instance(Instant::now());
-    let (socket, primary_local_ip, mut turn) = bind_and_add_local_candidates(&mut rtc).await?;
-    let local_socket_addr = socket.local_addr()?;
+    let (sockets, primary_local_ip, mut turn) = bind_and_add_local_candidates(&mut rtc).await?;
+    let local_socket_addr = sockets.addr4;
 
     let offer =
         SdpOffer::from_sdp_string(&offer_sdp).map_err(|e| RtcError::Sdp(format!("{e:?}")))?;
@@ -850,13 +1000,14 @@ async fn run_inbound_session(
     let mut connected_emitted = false;
     let mut stats_tracker = Some(InboundStatsTracker::default());
     let mut buf = vec![0_u8; 2048];
+    let mut buf6 = vec![0_u8; 2048];
     let mut disconnected_since: Option<Instant> = None;
 
     loop {
         let turn_deadline = turn.as_ref().and_then(|s| s.refresh_deadline());
         let next_timeout = drain_rtc_outputs(
             &mut rtc,
-            &socket,
+            &sockets,
             &mut turn,
             local_socket_addr,
             primary_local_ip,
@@ -868,6 +1019,9 @@ async fn run_inbound_session(
             &event_tx,
         )
         .await?;
+
+        drain_turn_tcp(&mut rtc, &mut turn, local_socket_addr, primary_local_ip)?;
+        let tcp_notify = turn.as_ref().and_then(|s| s.tcp_notify());
 
         if !rtc.is_alive() {
             break;
@@ -883,9 +1037,15 @@ async fn run_inbound_session(
             _ = &mut sleep => {
                 rtc.handle_input(Input::Timeout(Instant::now()))?;
             }
-            recv = socket.recv_from(&mut buf) => {
+            _ = async {
+                match &tcp_notify {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            recv = recv_peer_datagram(&sockets, &mut buf, &mut buf6) => {
                 match recv {
-                    Ok((len, source)) => {
+                    Ok((len, source, dest_local)) => {
                         if let Some(session) = turn.as_ref() {
                             if source == session.server_addr() {
                                 if let Some(media) = session.handle_incoming(source, &buf[..len]) {
@@ -901,7 +1061,11 @@ async fn run_inbound_session(
                                 continue;
                             }
                         }
-                        let dest = normalize_local_dest(local_socket_addr, primary_local_ip, source);
+                        let dest = if dest_local.is_ipv6() {
+                            dest_local
+                        } else {
+                            normalize_local_dest(local_socket_addr, primary_local_ip, source)
+                        };
                         if let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &buf[..len]) {
                             rtc.handle_input(Input::Receive(Instant::now(), receive))?;
                         }
@@ -920,7 +1084,7 @@ async fn run_inbound_session(
             } => {
                 if let Some(session) = turn.as_mut() {
                     let mut buffered = Vec::new();
-                    session.refresh_if_due(&socket, &mut buffered).await;
+                    session.refresh_if_due(&sockets.v4, &mut buffered).await;
                     feed_buffered(
                         &mut rtc,
                         session,
@@ -939,7 +1103,7 @@ async fn run_inbound_session(
                             {
                                 let mut buffered = Vec::new();
                                 if let Err(err) = session
-                                    .ensure_permission(&socket, parsed.addr().ip(), &mut buffered)
+                                    .ensure_permission(&sockets.v4, parsed.addr().ip(), &mut buffered)
                                     .await
                                 {
                                     debug!("[rtc] permission TURN proativa falhou: {err}");
@@ -991,7 +1155,7 @@ struct InboundStatsTracker {
 #[allow(clippy::too_many_arguments)]
 async fn drain_rtc_outputs(
     rtc: &mut Rtc,
-    socket: &UdpSocket,
+    socket: &PeerSockets,
     turn: &mut Option<TurnSession>,
     local_socket_addr: SocketAddr,
     primary_local_ip: Option<IpAddr>,
@@ -1186,5 +1350,60 @@ fn normalize_local_dest(
             primary_local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             bound.port(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn peer_sockets_recv_v6_and_v4_on_loopback() {
+        let sockets = PeerSockets::bind().await.expect("bind");
+        let mut buf = vec![0u8; 64];
+        let mut buf6 = vec![0u8; 64];
+
+        // IPv4: envia de um socket temporário ao addr4 e recebe via recv_peer_datagram.
+        let sender4 = UdpSocket::bind("127.0.0.1:0").await.expect("sender4");
+        sender4
+            .send_to(
+                b"v4-ok",
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sockets.addr4.port()),
+            )
+            .await
+            .expect("send4");
+        let (len, from, dest) = tokio::time::timeout(
+            Duration::from_secs(2),
+            recv_peer_datagram(&sockets, &mut buf, &mut buf6),
+        )
+        .await
+        .expect("recv4 não estourou")
+        .expect("recv4");
+        assert_eq!(&buf[..len], b"v4-ok");
+        assert!(from.is_ipv4());
+        assert!(dest.is_ipv4());
+
+        // IPv6: idem no socket v6, quando disponível.
+        if let Some(addr6) = sockets.addr6 {
+            // Envia ao addr6 escutado a partir de um socket v6 cliente.
+            let client6 = UdpSocket::bind("[::1]:0").await.expect("client6");
+            client6
+                .send_to(
+                    b"v6-ok",
+                    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), addr6.port()),
+                )
+                .await
+                .expect("send6");
+            let (len, from, dest) = tokio::time::timeout(
+                Duration::from_secs(2),
+                recv_peer_datagram(&sockets, &mut buf, &mut buf6),
+            )
+            .await
+            .expect("recv6 não estourou")
+            .expect("recv6");
+            assert_eq!(&buf[..len], b"v6-ok");
+            assert!(from.is_ipv6());
+            assert!(dest.is_ipv6());
+        }
     }
 }
