@@ -44,10 +44,8 @@ const ATTR_REALM: u16 = 0x0014;
 const ATTR_NONCE: u16 = 0x0015;
 const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016;
 const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019;
-const ATTR_PASSWORD_ALGORITHM: u16 = 0x001D;
 const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001C;
 const ATTR_PASSWORD_ALGORITHMS: u16 = 0x8002;
-const PASSWORD_ALGORITHM_MD5: u16 = 0x0001;
 const NONCE_COOKIE_PREFIX: &[u8] = b"obMatJos2";
 
 const FIRST_CHANNEL_NUMBER: u16 = 0x4000;
@@ -186,8 +184,6 @@ enum Attr<'a> {
     Nonce(&'a [u8]),
     RequestedTransportUdp,
     Lifetime(u32),
-    PasswordAlgorithmMd5,
-    PasswordAlgorithms(&'a [u8]),
     XorPeerAddress(SocketAddr),
     ChannelNumber(u16),
     Data(&'a [u8]),
@@ -234,12 +230,6 @@ fn encode_attr(attr: &Attr<'_>, tx_id: &[u8; 12], out: &mut Vec<u8>) {
             put_attr(out, ATTR_REQUESTED_TRANSPORT, &17u32.to_be_bytes())
         }
         Attr::Lifetime(secs) => put_attr(out, ATTR_LIFETIME, &secs.to_be_bytes()),
-        Attr::PasswordAlgorithmMd5 => put_attr(
-            out,
-            ATTR_PASSWORD_ALGORITHM,
-            &[0, PASSWORD_ALGORITHM_MD5 as u8, 0, 0],
-        ),
-        Attr::PasswordAlgorithms(value) => put_attr(out, ATTR_PASSWORD_ALGORITHMS, value),
         Attr::XorPeerAddress(addr) => put_attr(
             out,
             ATTR_XOR_PEER_ADDRESS,
@@ -371,40 +361,10 @@ fn append_auth_attrs<'a>(
     username: &'a [u8],
     realm: &'a [u8],
     nonce: &'a [u8],
-    password_algorithms: Option<&'a [u8]>,
 ) {
     attrs.push(Attr::Username(username));
     attrs.push(Attr::Realm(realm));
     attrs.push(Attr::Nonce(nonce));
-    if let Some(algorithms) = password_algorithms {
-        attrs.push(Attr::PasswordAlgorithms(algorithms));
-        attrs.push(Attr::PasswordAlgorithmMd5);
-    }
-}
-
-/// Returns `None` for malformed lists, otherwise whether MD5 with no
-/// parameters is offered. SHA-256-only deployments are rejected rather than
-/// silently downgraded because this client currently supports legacy MD5.
-fn password_algorithms_support_md5(value: &[u8]) -> Option<bool> {
-    let mut offset = 0;
-    let mut supports_md5 = false;
-    while offset < value.len() {
-        if offset + 4 > value.len() {
-            return None;
-        }
-        let algorithm = u16::from_be_bytes([value[offset], value[offset + 1]]);
-        let parameters_len = u16::from_be_bytes([value[offset + 2], value[offset + 3]]) as usize;
-        let padded_len = (parameters_len + 3) & !3;
-        let parameters_start = offset + 4;
-        if parameters_start + padded_len > value.len() {
-            return None;
-        }
-        if algorithm == PASSWORD_ALGORITHM_MD5 && parameters_len == 0 {
-            supports_md5 = true;
-        }
-        offset = parameters_start + padded_len;
-    }
-    Some(supports_md5)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -453,32 +413,16 @@ fn nonce_security_features(nonce: &[u8]) -> Result<Option<NonceSecurityFeatures>
     }))
 }
 
-fn negotiate_password_algorithms(
-    nonce: &[u8],
-    algorithms: Option<&[u8]>,
-) -> Result<Option<Vec<u8>>, TurnError> {
+fn require_legacy_turn_auth(nonce: &[u8], algorithms: Option<&[u8]>) -> Result<(), TurnError> {
     let features = nonce_security_features(nonce)?;
-    if features.is_some_and(|f| f.username_anonymity) {
+    if algorithms.is_some()
+        || features.is_some_and(|f| f.password_algorithms || f.username_anonymity)
+    {
         return Err(TurnError::Protocol(
-            "TURN exige username anônimo, não suportado".into(),
+            "TURN RFC 8489 com negociação de algoritmos não é suportado; use um servidor legado MD5/HMAC-SHA1".into(),
         ));
     }
-    let feature_enabled = features.is_some_and(|f| f.password_algorithms);
-    if feature_enabled != algorithms.is_some() {
-        return Err(TurnError::Protocol(
-            "PASSWORD-ALGORITHMS não corresponde ao nonce cookie".into(),
-        ));
-    }
-    let Some(algorithms) = algorithms else {
-        return Ok(None);
-    };
-    match password_algorithms_support_md5(algorithms) {
-        Some(true) => Ok(Some(algorithms.to_vec())),
-        Some(false) => Err(TurnError::Protocol(
-            "servidor TURN não oferece o algoritmo de senha MD5 compatível".into(),
-        )),
-        None => Err(TurnError::Protocol("PASSWORD-ALGORITHMS inválido".into())),
-    }
+    Ok(())
 }
 
 /// Verifica a MESSAGE-INTEGRITY com a chave long-term dada.
@@ -586,7 +530,6 @@ pub struct TurnSession {
     key: [u8; 16],
     realm: Vec<u8>,
     nonce: Vec<u8>,
-    password_algorithms: Option<Vec<u8>>,
     relayed: SocketAddr,
     refresh_at: Instant,
     permissions: HashMap<IpAddr, Instant>,
@@ -602,13 +545,11 @@ fn update_session_auth(
 ) -> Result<(), TurnError> {
     let nonce = find_attr(response, ATTR_NONCE)
         .ok_or_else(|| TurnError::Protocol("resposta autenticada sem NONCE".into()))?;
-    let algorithms =
-        negotiate_password_algorithms(nonce, find_attr(response, ATTR_PASSWORD_ALGORITHMS))?;
+    require_legacy_turn_auth(nonce, find_attr(response, ATTR_PASSWORD_ALGORITHMS))?;
     if let Some(realm) = find_attr(response, ATTR_REALM) {
         session.realm = realm.to_vec();
     }
     session.nonce = nonce.to_vec();
-    session.password_algorithms = algorithms;
     session.key = long_term_key(&session.username, &session.realm, &session.password);
     Ok(())
 }
@@ -646,7 +587,6 @@ impl TurnSession {
             key: [0x42u8; 16],
             realm: b"example.org".to_vec(),
             nonce: b"nonce".to_vec(),
-            password_algorithms: None,
             relayed,
             refresh_at: Instant::now() + Duration::from_secs(300),
             permissions: HashMap::new(),
@@ -782,7 +722,6 @@ impl TurnSession {
             self.username.as_bytes(),
             &self.realm,
             &self.nonce,
-            self.password_algorithms.as_deref(),
         );
         let req = encode_request(CHANNEL_BIND_REQUEST, tx_id, &attrs, &self.key);
         let resp = transact(socket, self.server, &req, tx_id, buffered).await?;
@@ -820,7 +759,6 @@ impl TurnSession {
                 self.username.as_bytes(),
                 &self.realm,
                 &self.nonce,
-                self.password_algorithms.as_deref(),
             );
             let req = encode_request(REFRESH_REQUEST, tx_id, &attrs, &self.key);
             match transact(socket, self.server, &req, tx_id, buffered).await {
@@ -923,7 +861,7 @@ async fn allocate_on_server(
     let resp =
         parse_message(&resp_raw).ok_or_else(|| TurnError::Protocol("resposta ilegível".into()))?;
 
-    let (realm, nonce, password_algorithms) = match msg_class(resp.msg_type) {
+    let (realm, nonce) = match msg_class(resp.msg_type) {
         2 => {
             return Err(TurnError::Protocol(
                 "ALLOCATE teve sucesso sem autenticação".into(),
@@ -946,9 +884,8 @@ async fn allocate_on_server(
             let nonce = find_attr(&resp, ATTR_NONCE)
                 .ok_or_else(|| TurnError::Protocol("401 sem NONCE".into()))?
                 .to_vec();
-            let password_algorithms =
-                negotiate_password_algorithms(&nonce, find_attr(&resp, ATTR_PASSWORD_ALGORITHMS))?;
-            (realm, nonce, password_algorithms)
+            require_legacy_turn_auth(&nonce, find_attr(&resp, ATTR_PASSWORD_ALGORITHMS))?;
+            (realm, nonce)
         }
         _ => return Err(TurnError::Protocol("classe inesperada".into())),
     };
@@ -957,13 +894,7 @@ async fn allocate_on_server(
     // Tentativa com credenciais; 438 (stale nonce) delega a allocate_with_nonce.
     let tx: [u8; 12] = rand::random();
     let mut attrs = vec![Attr::RequestedTransportUdp];
-    append_auth_attrs(
-        &mut attrs,
-        username.as_bytes(),
-        &realm,
-        &nonce,
-        password_algorithms.as_deref(),
-    );
+    append_auth_attrs(&mut attrs, username.as_bytes(), &realm, &nonce);
     let req = encode_request(ALLOCATE_REQUEST, tx, &attrs, &key);
     socket.send_to(&req, server).await.map_err(TurnError::Io)?;
     let resp_raw = recv_matching(socket, server, &[tx], buffered)
@@ -986,7 +917,6 @@ async fn allocate_on_server(
                 key,
                 realm,
                 nonce,
-                password_algorithms,
                 relayed,
                 refresh_at: Instant::now()
                     + Duration::from_secs(u64::from(lifetime) / 2).max(Duration::from_secs(60)),
@@ -1006,20 +936,13 @@ async fn allocate_on_server(
                 if let Some(new_nonce) = find_attr(&resp, ATTR_NONCE).map(|n| n.to_vec()) {
                     let new_realm = find_attr(&resp, ATTR_REALM)
                         .map_or_else(|| realm.clone(), |value| value.to_vec());
-                    let new_algorithms = negotiate_password_algorithms(
+                    require_legacy_turn_auth(
                         &new_nonce,
                         find_attr(&resp, ATTR_PASSWORD_ALGORITHMS),
                     )?;
                     debug!("[turn] stale nonce, repetindo allocate");
                     return allocate_with_nonce(
-                        socket,
-                        server,
-                        username,
-                        password,
-                        new_realm,
-                        new_nonce,
-                        new_algorithms,
-                        buffered,
+                        socket, server, username, password, new_realm, new_nonce, buffered,
                     )
                     .await;
                 }
@@ -1043,19 +966,12 @@ async fn allocate_with_nonce(
     password: &str,
     realm: Vec<u8>,
     nonce: Vec<u8>,
-    password_algorithms: Option<Vec<u8>>,
     buffered: &mut Vec<BufferedDatagram>,
 ) -> Result<TurnSession, TurnError> {
     let key = long_term_key(username, &realm, password);
     let tx: [u8; 12] = rand::random();
     let mut attrs = vec![Attr::RequestedTransportUdp];
-    append_auth_attrs(
-        &mut attrs,
-        username.as_bytes(),
-        &realm,
-        &nonce,
-        password_algorithms.as_deref(),
-    );
+    append_auth_attrs(&mut attrs, username.as_bytes(), &realm, &nonce);
     let req = encode_request(ALLOCATE_REQUEST, tx, &attrs, &key);
     socket.send_to(&req, server).await.map_err(TurnError::Io)?;
     let resp_raw = recv_matching(socket, server, &[tx], buffered)
@@ -1076,7 +992,6 @@ async fn allocate_with_nonce(
         key,
         realm,
         nonce,
-        password_algorithms,
         relayed,
         refresh_at: Instant::now()
             + Duration::from_secs(u64::from(lifetime) / 2).max(Duration::from_secs(60)),
@@ -1104,7 +1019,6 @@ async fn create_permission(
             session.username.as_bytes(),
             &session.realm,
             &session.nonce,
-            session.password_algorithms.as_deref(),
         );
         let req = encode_request(CREATE_PERMISSION_REQUEST, tx, &attrs, &session.key);
         let resp_raw = transact(socket, session.server, &req, tx, buffered).await?;
@@ -1347,49 +1261,23 @@ mod tests {
     }
 
     #[test]
-    fn negotiates_only_advertised_legacy_md5_password_algorithm() {
+    fn refuses_rfc8489_password_algorithm_negotiation_until_sha256_is_supported() {
         let legacy_nonce = b"legacy-nonce";
-        assert_eq!(
-            negotiate_password_algorithms(legacy_nonce, None).unwrap(),
-            None
-        );
-
-        let password_feature_nonce = b"obMatJos2gAAA-server-nonce";
-        let algorithms = [0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
-        assert_eq!(
-            negotiate_password_algorithms(password_feature_nonce, Some(&algorithms)).unwrap(),
-            Some(algorithms.to_vec())
-        );
-        assert!(negotiate_password_algorithms(password_feature_nonce, None).is_err());
-        assert!(negotiate_password_algorithms(
-            password_feature_nonce,
-            Some(&[0x00, 0x02, 0x00, 0x00])
-        )
-        .is_err());
-        assert!(negotiate_password_algorithms(b"obMatJos2QAAA-server-nonce", None).is_err());
-        assert!(negotiate_password_algorithms(b"obMatJos2IAAA-server-nonce", None).is_err());
-        assert!(negotiate_password_algorithms(password_feature_nonce, Some(&[0x00])).is_err());
+        assert!(require_legacy_turn_auth(legacy_nonce, None).is_ok());
+        assert!(require_legacy_turn_auth(b"obMatJos2AAAA-server-nonce", None).is_ok());
+        assert!(require_legacy_turn_auth(b"obMatJos2gAAA-server-nonce", None).is_err());
+        assert!(require_legacy_turn_auth(b"obMatJos2QAAA-server-nonce", None).is_err());
+        assert!(require_legacy_turn_auth(b"obMatJos2IAAA-server-nonce", None).is_err());
+        assert!(require_legacy_turn_auth(legacy_nonce, Some(&[0x00])).is_err());
+        assert!(require_legacy_turn_auth(b"obMatJos2gAA-server-nonce", None).is_err());
 
         let key = long_term_key("alice", b"example.org", "s3cr3t");
         let tx_id = [0x22u8; 12];
         let mut attrs = Vec::new();
-        append_auth_attrs(
-            &mut attrs,
-            b"alice",
-            b"example.org",
-            b"nonce",
-            Some(&algorithms),
-        );
+        append_auth_attrs(&mut attrs, b"alice", b"example.org", b"nonce");
         let request = encode_request(ALLOCATE_REQUEST, tx_id, &attrs, &key);
-        let parsed = parse_message(&request).expect("parse request com algoritmo");
-        assert_eq!(
-            find_attr(&parsed, ATTR_PASSWORD_ALGORITHMS),
-            Some(algorithms.as_slice())
-        );
-        assert_eq!(
-            find_attr(&parsed, ATTR_PASSWORD_ALGORITHM),
-            Some([0x00, PASSWORD_ALGORITHM_MD5 as u8, 0x00, 0x00].as_slice())
-        );
+        let parsed = parse_message(&request).expect("parse legacy request");
+        assert_eq!(find_attr(&parsed, ATTR_PASSWORD_ALGORITHMS), None);
         assert!(verify_integrity(&parsed, &key));
     }
 
