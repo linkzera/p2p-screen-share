@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.7.0
+
+- **Aceleração de vídeo H.264 por hardware no Windows**: codificação e decodificação H.264 via Windows Media Foundation (MFT de hardware) com fallback automático para OpenH264 e opção persistente na interface (no lobby e no seletor de fontes) para desativar a aceleração de hardware em máquinas mais fracas ou GPUs instáveis.
+- **TURN UDP sobre IPv6**: suporte a `REQUESTED-ADDRESS-FAMILY` (RFC 8656) em alocações TURN UDP com fallback gracioso para IPv4 quando o servidor não suporta IPv6.
+- **Base de captura nativa Linux**: conversão de formato de pixels/stride e mapeamento de erros de portal para a futura captura PipeWire no Linux.
+- **Organização interna**: modularização de `app.rs`, `session.rs` e `app_audio.rs` em submódulos coesos sem alteração de comportamento.
+
 ## v0.6.1
 
 - **Layout do cliente Windows (Rust) em janelas estreitas**: a grade de transmissões não sobrepõe mais nome/estatísticas com o slider de volume e os botões do tile (as ações quebram para a segunda linha em larguras menores, com estatísticas compactas e nome truncado); o cabeçalho do preview local ocupa toda a largura do tile; e a barra de controles e a topbar envolvem o conteúdo em vez de cortar botões ao redimensionar a janela.
