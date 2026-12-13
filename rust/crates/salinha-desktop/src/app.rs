@@ -608,6 +608,194 @@ impl SalinhaApp {
         }
     }
 
+    fn render_topbar_left(&mut self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
+        // Brand dot + title + version badge
+        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(11.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot_rect.center(), 5.0, ACCENT);
+
+        ui.label(
+            RichText::new("Salinha P2P")
+                .size(16.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        theme::pill_badge(
+            ui,
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            BG_TERTIARY,
+            BORDER,
+            TEXT_MUTED,
+        );
+
+        if let Some(code) = snap.room_code.as_deref() {
+            ui.add_space(6.0);
+            theme::pill_badge(ui, &format!("Sala {code}"), ACCENT_BG, ACCENT, ACCENT_TEXT);
+            if ui.add(theme::secondary_button("Copiar")).clicked() {
+                ui.ctx().copy_text(code.to_owned());
+                self.show_toast("Código da sala copiado!", ui.ctx());
+            }
+        }
+    }
+
+    fn render_topbar_actions(&mut self, ui: &mut egui::Ui, snap: &SessionSnapshot, reverse: bool) {
+        #[derive(Clone, Copy)]
+        enum Action {
+            Status,
+            CheckUpdate,
+            Live,
+            Connecting,
+            Hidden,
+            Participants,
+            Diagnostics,
+            Exit,
+        }
+        // `reverse` is used inside a right-to-left layout on wide windows:
+        // the first item added ends up rightmost.
+        let order = if reverse {
+            [
+                Action::Exit,
+                Action::Diagnostics,
+                Action::Participants,
+                Action::Hidden,
+                Action::Connecting,
+                Action::Live,
+                Action::CheckUpdate,
+                Action::Status,
+            ]
+        } else {
+            [
+                Action::Status,
+                Action::CheckUpdate,
+                Action::Live,
+                Action::Connecting,
+                Action::Hidden,
+                Action::Participants,
+                Action::Diagnostics,
+                Action::Exit,
+            ]
+        };
+        let in_room = snap.room_code.is_some();
+        for action in order {
+            match action {
+                Action::Exit => {
+                    if in_room && ui.add(theme::danger_button("Sair")).clicked() {
+                        self.focused_peer_id = None;
+                        self.pip_peer_id = None;
+                        self.pip_was_open = false;
+                        self.pending_auto_stream = None;
+                        self.close_picker();
+                        self.exit_fullscreen(ui.ctx());
+                        self.toast = None;
+                        self.textures.clear();
+                        self.session.send(SessionCommand::LeaveRoom);
+                    }
+                }
+                Action::Diagnostics => {
+                    if in_room && ui.add(theme::secondary_button("Diagnóstico")).clicked() {
+                        let report = snap.diagnostics.format_report(
+                            &self.prefs.signaling_url,
+                            snap.room_code.as_deref(),
+                            snap.local_peer_id.as_deref(),
+                            snap.quality,
+                            snap.peers.len() + 1,
+                        );
+                        ui.ctx().copy_text(report);
+                        self.show_toast("Diagnóstico copiado!", ui.ctx());
+                    }
+                }
+                Action::Participants => {
+                    if in_room {
+                        let peer_names: Vec<String> =
+                            snap.peers.iter().map(|p| p.display_name.clone()).collect();
+                        let participants_tooltip =
+                            room_participants_tooltip(&snap.display_name, &peer_names);
+                        theme::pill_badge(
+                            ui,
+                            &format!("{} na sala", snap.peers.len() + 1),
+                            BG_TERTIARY,
+                            BORDER,
+                            TEXT_SECONDARY,
+                        )
+                        .on_hover_text(participants_tooltip);
+                    }
+                }
+                Action::Hidden => {
+                    if in_room {
+                        let hidden_count = snap.peers.iter().filter(|p| p.hidden).count();
+                        let visible_count = snap.peers.len() - hidden_count;
+                        if hidden_count > 0 {
+                            theme::pill_badge(
+                                ui,
+                                &format!("{visible_count} visíveis · {hidden_count} ocultas"),
+                                BG_TERTIARY,
+                                BORDER,
+                                TEXT_SECONDARY,
+                            );
+                        }
+                    }
+                }
+                Action::Connecting => {
+                    if in_room {
+                        let connecting_count =
+                            snap.peers.iter().filter(|p| !p.is_streaming).count();
+                        if connecting_count > 0 {
+                            theme::pill_badge(
+                                ui,
+                                &format!("{connecting_count} conectando"),
+                                WARNING_BG,
+                                WARNING_TEXT,
+                                WARNING_TEXT,
+                            );
+                        }
+                    }
+                }
+                Action::Live => {
+                    if in_room {
+                        let live_count = snap.peers.iter().filter(|p| p.is_streaming).count();
+                        theme::pill_badge(
+                            ui,
+                            &format!("{live_count} ao vivo"),
+                            SUCCESS_BG,
+                            SUCCESS,
+                            SUCCESS_TEXT,
+                        );
+                    }
+                }
+                Action::CheckUpdate => {
+                    let check_label = if self.update_checking {
+                        "Verificando…"
+                    } else {
+                        "Verificar atualização"
+                    };
+                    if ui
+                        .add_enabled(!self.update_checking, theme::secondary_button(check_label))
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.start_manual_update_check(&ctx);
+                    }
+                }
+                Action::Status => {
+                    let (status_text, bg, border, fg) = match &snap.connection {
+                        ConnectionStatus::Connected => {
+                            ("Conectado", SUCCESS_BG, SUCCESS, SUCCESS_TEXT)
+                        }
+                        ConnectionStatus::Connecting => {
+                            ("Conectando…", WARNING_BG, WARNING_TEXT, WARNING_TEXT)
+                        }
+                        ConnectionStatus::Reconnecting { .. } => {
+                            ("Reconectando…", WARNING_BG, WARNING_TEXT, WARNING_TEXT)
+                        }
+                        ConnectionStatus::Disconnected => {
+                            ("Desconectado", BG_TERTIARY, BORDER, TEXT_MUTED)
+                        }
+                    };
+                    theme::pill_badge(ui, status_text, bg, border, fg);
+                }
+            }
+        }
+    }
+
     fn render_topbar(&mut self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
         egui::Panel::top("salinha_topbar")
             .frame(
@@ -617,145 +805,23 @@ impl SalinhaApp {
                     .inner_margin(Margin::symmetric(18, 10)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Brand dot + title + version badge
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(11.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 5.0, ACCENT);
-
-                    ui.label(
-                        RichText::new("Salinha P2P")
-                            .size(16.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    theme::pill_badge(
-                        ui,
-                        concat!("v", env!("CARGO_PKG_VERSION")),
-                        BG_TERTIARY,
-                        BORDER,
-                        TEXT_MUTED,
-                    );
-
-                    if let Some(code) = snap.room_code.as_deref() {
-                        ui.add_space(6.0);
-                        theme::pill_badge(
-                            ui,
-                            &format!("Sala {code}"),
-                            ACCENT_BG,
-                            ACCENT,
-                            ACCENT_TEXT,
-                        );
-                        if ui.add(theme::secondary_button("Copiar")).clicked() {
-                            ui.ctx().copy_text(code.to_owned());
-                            self.show_toast("Código da sala copiado!", ui.ctx());
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if snap.room_code.is_some() {
-                            if ui.add(theme::danger_button("Sair")).clicked() {
-                                self.focused_peer_id = None;
-                                self.pip_peer_id = None;
-                                self.pip_was_open = false;
-                                self.pending_auto_stream = None;
-                                self.close_picker();
-                                self.exit_fullscreen(ui.ctx());
-                                self.toast = None;
-                                self.textures.clear();
-                                self.session.send(SessionCommand::LeaveRoom);
-                            }
-
-                            if ui.add(theme::secondary_button("Diagnóstico")).clicked() {
-                                let report = snap.diagnostics.format_report(
-                                    &self.prefs.signaling_url,
-                                    snap.room_code.as_deref(),
-                                    snap.local_peer_id.as_deref(),
-                                    snap.quality,
-                                    snap.peers.len() + 1,
-                                );
-                                ui.ctx().copy_text(report);
-                                self.show_toast("Diagnóstico copiado!", ui.ctx());
-                            }
-
-                            let peer_names: Vec<String> =
-                                snap.peers.iter().map(|p| p.display_name.clone()).collect();
-                            let participants_tooltip =
-                                room_participants_tooltip(&snap.display_name, &peer_names);
-                            theme::pill_badge(
-                                ui,
-                                &format!("{} na sala", snap.peers.len() + 1),
-                                BG_TERTIARY,
-                                BORDER,
-                                TEXT_SECONDARY,
-                            )
-                            .on_hover_text(participants_tooltip);
-
-                            let live_count = snap.peers.iter().filter(|p| p.is_streaming).count();
-                            let connecting_count =
-                                snap.peers.iter().filter(|p| !p.is_streaming).count();
-                            let hidden_count = snap.peers.iter().filter(|p| p.hidden).count();
-                            let visible_count = snap.peers.len() - hidden_count;
-                            theme::pill_badge(
-                                ui,
-                                &format!("{live_count} ao vivo"),
-                                SUCCESS_BG,
-                                SUCCESS,
-                                SUCCESS_TEXT,
-                            );
-                            if connecting_count > 0 {
-                                theme::pill_badge(
-                                    ui,
-                                    &format!("{connecting_count} conectando"),
-                                    WARNING_BG,
-                                    WARNING_TEXT,
-                                    WARNING_TEXT,
-                                );
-                            }
-                            if hidden_count > 0 {
-                                theme::pill_badge(
-                                    ui,
-                                    &format!("{visible_count} visíveis · {hidden_count} ocultas"),
-                                    BG_TERTIARY,
-                                    BORDER,
-                                    TEXT_SECONDARY,
-                                );
-                            }
-                        }
-
-                        let check_label = if self.update_checking {
-                            "Verificando…"
-                        } else {
-                            "Verificar atualização"
-                        };
-                        if ui
-                            .add_enabled(
-                                !self.update_checking,
-                                theme::secondary_button(check_label),
-                            )
-                            .clicked()
-                        {
-                            let ctx = ui.ctx().clone();
-                            self.start_manual_update_check(&ctx);
-                        }
-
-                        let (status_text, bg, border, fg) = match &snap.connection {
-                            ConnectionStatus::Connected => {
-                                ("Conectado", SUCCESS_BG, SUCCESS, SUCCESS_TEXT)
-                            }
-                            ConnectionStatus::Connecting => {
-                                ("Conectando…", WARNING_BG, WARNING_TEXT, WARNING_TEXT)
-                            }
-                            ConnectionStatus::Reconnecting { .. } => {
-                                ("Reconectando…", WARNING_BG, WARNING_TEXT, WARNING_TEXT)
-                            }
-                            ConnectionStatus::Disconnected => {
-                                ("Desconectado", BG_TERTIARY, BORDER, TEXT_MUTED)
-                            }
-                        };
-                        theme::pill_badge(ui, status_text, bg, border, fg);
+                // Right-aligned actions only fit on wide windows; below that
+                // they flow inline and wrap instead of colliding with the
+                // brand/room info on the left.
+                let wide = ui.available_width() >= 1030.0;
+                if wide {
+                    ui.horizontal(|ui| {
+                        self.render_topbar_left(ui, snap);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.render_topbar_actions(ui, snap, true);
+                        });
                     });
-                });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        self.render_topbar_left(ui, snap);
+                        self.render_topbar_actions(ui, snap, false);
+                    });
+                }
             });
     }
 
@@ -1493,7 +1559,11 @@ impl SalinhaApp {
                             });
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Right-aligned buttons only fit on very wide windows;
+                    // otherwise they flow inline and wrap instead of
+                    // overlapping the source/audio controls on the left.
+                    let dock_wide = ui.available_width() >= 1500.0;
+                    let mut render_stream_buttons = |ui: &mut egui::Ui| {
                         if snap.is_streaming {
                             if ui
                                 .add(
@@ -1569,7 +1639,14 @@ impl SalinhaApp {
                                 }
                             }
                         }
-                    });
+                    };
+                    if dock_wide {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            render_stream_buttons(ui);
+                        });
+                    } else {
+                        render_stream_buttons(ui);
+                    }
                 });
 
                 if let Some(err) = &snap.status_error {
@@ -1688,6 +1765,190 @@ impl SalinhaApp {
             });
     }
 
+    fn render_peer_header_info(ui: &mut egui::Ui, peer: &RemotePeerView, compact: bool) {
+        let (state_label, state_bg, state_border, state_color, dot_color) = match peer.rtc_state {
+            PeerRtcState::Connecting => (
+                "Conectando",
+                WARNING_BG,
+                WARNING_TEXT,
+                WARNING_TEXT,
+                WARNING_TEXT,
+            ),
+            PeerRtcState::Connected => ("Conectado", SUCCESS_BG, SUCCESS, SUCCESS_TEXT, SUCCESS),
+            PeerRtcState::Failed => ("Falha", DANGER_BG, DANGER, DANGER_TEXT, DANGER),
+        };
+        let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(dot_rect.center(), 4.0, dot_color);
+        if peer.is_streaming {
+            theme::pill_badge(ui, "AO VIVO", DANGER_BG, DANGER, DANGER_TEXT);
+        }
+        theme::pill_badge(ui, state_label, state_bg, state_border, state_color);
+        let display_name = truncate_for_header(&peer.display_name, 20);
+        let name_resp = ui.label(
+            RichText::new(&display_name)
+                .size(14.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        if display_name != peer.display_name {
+            name_resp.on_hover_text(peer.display_name.clone());
+        }
+        if let Some(full_badge) = format_stats_badge(&peer.stats) {
+            if compact {
+                let short_badge =
+                    format_stats_badge_short(&peer.stats).unwrap_or_else(|| full_badge.clone());
+                let badge_resp =
+                    theme::pill_badge(ui, &short_badge, BG_TERTIARY, BORDER, TEXT_SECONDARY);
+                if short_badge != full_badge {
+                    badge_resp.on_hover_text(full_badge);
+                }
+            } else {
+                theme::pill_badge(ui, &full_badge, BG_TERTIARY, BORDER, TEXT_SECONDARY);
+            }
+        }
+    }
+
+    fn render_peer_header_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        peer: &RemotePeerView,
+        is_focused: bool,
+        reverse: bool,
+    ) {
+        #[derive(Clone, Copy)]
+        enum Action {
+            Volume,
+            Mute,
+            Pip,
+            Fullscreen,
+            Focus,
+            Hide,
+        }
+        // `reverse` is used inside a right-to-left layout on wide tiles:
+        // the first item added ends up rightmost.
+        let order = if reverse {
+            [
+                Action::Hide,
+                Action::Focus,
+                Action::Fullscreen,
+                Action::Pip,
+                Action::Mute,
+                Action::Volume,
+            ]
+        } else {
+            [
+                Action::Volume,
+                Action::Mute,
+                Action::Pip,
+                Action::Fullscreen,
+                Action::Focus,
+                Action::Hide,
+            ]
+        };
+        for action in order {
+            match action {
+                Action::Volume => self.render_peer_volume(ui, peer),
+                Action::Mute => {
+                    let mute_label = if peer.muted { "Desmutar" } else { "Mutar" };
+                    if ui.add(theme::secondary_button(mute_label)).clicked() {
+                        self.session.send(SessionCommand::SetPeerAudio {
+                            peer_id: peer.peer_id.clone(),
+                            muted: !peer.muted,
+                            volume: peer.volume,
+                        });
+                    }
+                }
+                Action::Pip => {
+                    let pip_label = if self.pip_peer_id.as_deref() == Some(peer.peer_id.as_str()) {
+                        "Fechar PiP"
+                    } else {
+                        "PiP"
+                    };
+                    if ui.add(theme::secondary_button(pip_label)).clicked() {
+                        if self.pip_peer_id.as_deref() == Some(peer.peer_id.as_str()) {
+                            self.pip_peer_id = None;
+                        } else {
+                            self.pip_peer_id = Some(peer.peer_id.clone());
+                        }
+                    }
+                }
+                Action::Fullscreen => {
+                    let fs_label = if self.window_fullscreen
+                        && self.focused_peer_id.as_deref() == Some(peer.peer_id.as_str())
+                    {
+                        "Sair da tela cheia"
+                    } else {
+                        "Tela cheia"
+                    };
+                    if ui.add(theme::secondary_button(fs_label)).clicked() {
+                        self.toggle_fullscreen_for_peer(&peer.peer_id, ui.ctx());
+                    }
+                }
+                Action::Focus => {
+                    let focus_label = if is_focused { "Grade" } else { "Focar" };
+                    if ui.add(theme::secondary_button(focus_label)).clicked() {
+                        self.focused_peer_id = if is_focused {
+                            None
+                        } else {
+                            Some(peer.peer_id.clone())
+                        };
+                    }
+                }
+                Action::Hide => {
+                    let hide_label = if peer.hidden { "Mostrar" } else { "Ocultar" };
+                    if ui.add(theme::secondary_button(hide_label)).clicked() {
+                        self.session.send(SessionCommand::SetPeerHidden {
+                            peer_id: peer.peer_id.clone(),
+                            hidden: !peer.hidden,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_peer_volume(&mut self, ui: &mut egui::Ui, peer: &RemotePeerView) {
+        // Fixed-width allocation so the slider never gets squeezed to a
+        // sliver when the header runs out of horizontal space.
+        ui.allocate_ui_with_layout(
+            Vec2::new(132.0, 32.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(format!(
+                        "{}%",
+                        (peer.volume.clamp(0.0, 1.0) * 100.0).round() as u32
+                    ))
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+                );
+                let mut vol = peer.volume.clamp(0.0, 1.0);
+                ui.spacing_mut().slider_width = 84.0;
+                let slider_resp = ui.add(
+                    egui::Slider::new(&mut vol, 0.0..=1.0)
+                        .step_by(0.05)
+                        .show_value(false),
+                );
+                if slider_resp.changed() {
+                    self.session.send(SessionCommand::SetPeerAudioPreview {
+                        peer_id: peer.peer_id.clone(),
+                        muted: peer.muted,
+                        volume: vol,
+                    });
+                }
+                if slider_resp.drag_stopped() {
+                    self.session.send(SessionCommand::SetPeerAudio {
+                        peer_id: peer.peer_id.clone(),
+                        muted: peer.muted,
+                        volume: vol,
+                    });
+                }
+            },
+        );
+    }
+
     fn render_remote_tile(&mut self, ui: &mut egui::Ui, peer: &RemotePeerView, is_focused: bool) {
         let avail = ui.available_size();
         egui::Frame::new()
@@ -1698,7 +1959,11 @@ impl SalinhaApp {
                 ui.set_min_size(avail);
                 ui.set_max_size(avail);
 
-                // Tile header bar
+                // Tile header bar. Wide tiles fit everything on one line
+                // (actions right-aligned); narrower tiles (e.g. the 2-up
+                // grid) move the actions to a second row instead of letting
+                // them collide with the name/stats and squeeze the slider.
+                let compact_header = avail.x < 1400.0;
                 egui::Frame::new()
                     .fill(BG_SECONDARY)
                     .corner_radius(CornerRadius {
@@ -1709,130 +1974,28 @@ impl SalinhaApp {
                     })
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (state_label, state_bg, state_border, state_color, dot_color) =
-                                match peer.rtc_state {
-                                    PeerRtcState::Connecting => (
-                                        "Conectando",
-                                        WARNING_BG,
-                                        WARNING_TEXT,
-                                        WARNING_TEXT,
-                                        WARNING_TEXT,
-                                    ),
-                                    PeerRtcState::Connected => {
-                                        ("Conectado", SUCCESS_BG, SUCCESS, SUCCESS_TEXT, SUCCESS)
-                                    }
-                                    PeerRtcState::Failed => {
-                                        ("Falha", DANGER_BG, DANGER, DANGER_TEXT, DANGER)
-                                    }
-                                };
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
-                            ui.painter()
-                                .circle_filled(dot_rect.center(), 4.0, dot_color);
-                            if peer.is_streaming {
-                                theme::pill_badge(ui, "AO VIVO", DANGER_BG, DANGER, DANGER_TEXT);
-                            }
-                            theme::pill_badge(ui, state_label, state_bg, state_border, state_color);
-                            ui.label(
-                                RichText::new(&peer.display_name)
-                                    .size(14.0)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            if let Some(badge) = format_stats_badge(&peer.stats) {
-                                theme::pill_badge(ui, &badge, BG_TERTIARY, BORDER, TEXT_SECONDARY);
-                            }
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let hide_label =
-                                        if peer.hidden { "Mostrar" } else { "Ocultar" };
-                                    if ui.add(theme::secondary_button(hide_label)).clicked() {
-                                        self.session.send(SessionCommand::SetPeerHidden {
-                                            peer_id: peer.peer_id.clone(),
-                                            hidden: !peer.hidden,
-                                        });
-                                    }
-
-                                    let focus_label = if is_focused { "Grade" } else { "Focar" };
-                                    if ui.add(theme::secondary_button(focus_label)).clicked() {
-                                        self.focused_peer_id = if is_focused {
-                                            None
-                                        } else {
-                                            Some(peer.peer_id.clone())
-                                        };
-                                    }
-
-                                    let fs_label = if self.window_fullscreen
-                                        && self.focused_peer_id.as_deref()
-                                            == Some(peer.peer_id.as_str())
-                                    {
-                                        "Sair da tela cheia"
-                                    } else {
-                                        "Tela cheia"
-                                    };
-                                    if ui.add(theme::secondary_button(fs_label)).clicked() {
-                                        self.toggle_fullscreen_for_peer(&peer.peer_id, ui.ctx());
-                                    }
-
-                                    let pip_label = if self.pip_peer_id.as_deref()
-                                        == Some(peer.peer_id.as_str())
-                                    {
-                                        "Fechar PiP"
-                                    } else {
-                                        "PiP"
-                                    };
-                                    if ui.add(theme::secondary_button(pip_label)).clicked() {
-                                        if self.pip_peer_id.as_deref()
-                                            == Some(peer.peer_id.as_str())
-                                        {
-                                            self.pip_peer_id = None;
-                                        } else {
-                                            self.pip_peer_id = Some(peer.peer_id.clone());
-                                        }
-                                    }
-
-                                    let mute_label = if peer.muted { "Desmutar" } else { "Mutar" };
-                                    if ui.add(theme::secondary_button(mute_label)).clicked() {
-                                        self.session.send(SessionCommand::SetPeerAudio {
-                                            peer_id: peer.peer_id.clone(),
-                                            muted: !peer.muted,
-                                            volume: peer.volume,
-                                        });
-                                    }
-
-                                    let mut vol = peer.volume.clamp(0.0, 1.0);
-                                    let slider = egui::Slider::new(&mut vol, 0.0..=1.0)
-                                        .step_by(0.05)
-                                        .show_value(false);
-                                    let slider_resp = ui.add(slider);
-                                    if slider_resp.changed() {
-                                        self.session.send(SessionCommand::SetPeerAudioPreview {
-                                            peer_id: peer.peer_id.clone(),
-                                            muted: peer.muted,
-                                            volume: vol,
-                                        });
-                                    }
-                                    if slider_resp.drag_stopped() {
-                                        self.session.send(SessionCommand::SetPeerAudio {
-                                            peer_id: peer.peer_id.clone(),
-                                            muted: peer.muted,
-                                            volume: vol,
-                                        });
-                                    }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}%",
-                                            (peer.volume.clamp(0.0, 1.0) * 100.0).round() as u32
-                                        ))
-                                        .size(12.0)
-                                        .color(TEXT_MUTED),
-                                    );
-                                },
-                            );
-                        });
+                        ui.set_min_width((avail.x - 24.0).max(0.0));
+                        if compact_header {
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    Self::render_peer_header_info(ui, peer, true);
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    self.render_peer_header_actions(ui, peer, is_focused, false);
+                                });
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                Self::render_peer_header_info(ui, peer, false);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        self.render_peer_header_actions(ui, peer, is_focused, true);
+                                    },
+                                );
+                            });
+                        }
                     });
 
                 // Video canvas
@@ -1897,7 +2060,8 @@ impl SalinhaApp {
                     })
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.set_min_width((avail.x - 24.0).max(0.0));
+                        ui.horizontal_wrapped(|ui| {
                             theme::pill_badge(ui, "VOCÊ", ACCENT_BG, ACCENT, ACCENT_TEXT);
                             ui.label(
                                 RichText::new("Sua transmissão (preview local)")
@@ -2456,7 +2620,34 @@ fn compute_grid_layout(count: usize, avail: Vec2) -> (usize, usize) {
     (3, 3)
 }
 
+/// Truncates a display name to at most `max_chars` characters (counted in
+/// chars, not bytes), appending an ellipsis when something was cut off.
+fn truncate_for_header(name: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if name.chars().count() <= max_chars {
+        return name.to_owned();
+    }
+    let mut out: String = name.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
 fn format_stats_badge(stats: &InboundVideoStats) -> Option<String> {
+    format_stats_badge_inner(stats, true)
+}
+
+/// Compact variant (height · fps · bitrate) for narrow tile headers; the
+/// full badge (with loss/jitter) stays available in the tooltip.
+fn format_stats_badge_short(stats: &InboundVideoStats) -> Option<String> {
+    format_stats_badge_inner(stats, false)
+}
+
+fn format_stats_badge_inner(
+    stats: &InboundVideoStats,
+    include_loss_and_jitter: bool,
+) -> Option<String> {
     if stats.kbps == 0 && stats.fps == 0 && stats.height == 0 {
         return None;
     }
@@ -2476,11 +2667,13 @@ fn format_stats_badge(stats: &InboundVideoStats) -> Option<String> {
     } else if stats.kbps > 0 {
         parts.push(format!("{} kb/s", stats.kbps));
     }
-    if stats.loss_pct > 0.0 {
-        parts.push(format!("{:.1}% perda", stats.loss_pct));
-    }
-    if stats.jitter_ms > 0 {
-        parts.push(format!("{} ms jitter", stats.jitter_ms));
+    if include_loss_and_jitter {
+        if stats.loss_pct > 0.0 {
+            parts.push(format!("{:.1}% perda", stats.loss_pct));
+        }
+        if stats.jitter_ms > 0 {
+            parts.push(format!("{} ms jitter", stats.jitter_ms));
+        }
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -2687,6 +2880,35 @@ mod tests {
         let badge = format_stats_badge(&stats).expect("badge");
         assert!(badge.contains("2.5% perda"), "badge: {badge}");
         assert!(badge.contains("7 ms jitter"), "badge: {badge}");
+    }
+
+    #[test]
+    fn format_stats_badge_short_excludes_loss_and_jitter() {
+        let stats = InboundVideoStats {
+            kbps: 3600,
+            fps: 54,
+            width: 1920,
+            height: 1080,
+            loss_pct: 2.5,
+            jitter_ms: 7,
+        };
+        let badge = format_stats_badge_short(&stats).expect("short badge");
+        assert_eq!(badge, "1080p · 54 fps · 3.6 Mb/s");
+    }
+
+    #[test]
+    fn truncate_for_header_keeps_short_names_and_truncates_by_chars() {
+        assert_eq!(truncate_for_header("Peraltah", 20), "Peraltah");
+        assert_eq!(truncate_for_header("Ana", 0), "");
+
+        let truncated = truncate_for_header("12345678901234567890X", 20);
+        assert_eq!(truncated, "1234567890123456789…");
+        assert_eq!(truncated.chars().count(), 20);
+
+        // Multi-byte chars are counted as chars, not bytes.
+        let accented = truncate_for_header("ÁÉÍÓÚÁÉÍÓÚÁÉÍÓÚÁÉÍÓÚX", 20);
+        assert_eq!(accented.chars().count(), 20);
+        assert!(accented.ends_with('…'));
     }
 
     #[test]
