@@ -66,8 +66,8 @@ describe('stream tile focus styling', () => {
       /\.btn:focus-visible,[\s\S]*?\.source-tile:focus-visible\s*\{[^}]*box-shadow:\s*var\(--focus-ring\)/,
     );
     expect(ruleFor('.source-tile.selected')).toMatch(/border-color:\s*var\(--accent\)/);
-    expect(ruleFor('.input:focus-visible,\n.select:focus-visible')).toMatch(
-      /box-shadow:\s*var\(--focus-ring\)/,
+    expect(css).toMatch(
+      /\.input:focus-visible,\s*\.select:focus-visible\s*\{[^}]*box-shadow:\s*var\(--focus-ring\)/,
     );
   });
 });
