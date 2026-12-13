@@ -1,5 +1,7 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tracing::warn;
@@ -47,6 +49,7 @@ impl std::error::Error for CaptureError {}
 pub struct CaptureFlags {
     frame_tx: SyncSender<RawRgbaFrame>,
     min_frame_interval: Duration,
+    closed: Arc<AtomicBool>,
 }
 
 pub struct FrameForwarder {
@@ -55,6 +58,7 @@ pub struct FrameForwarder {
     started_at: Instant,
     last_sent_at: Option<Instant>,
     scratch: Vec<u8>,
+    closed: Arc<AtomicBool>,
 }
 
 impl GraphicsCaptureApiHandler for FrameForwarder {
@@ -68,6 +72,7 @@ impl GraphicsCaptureApiHandler for FrameForwarder {
             started_at: Instant::now(),
             last_sent_at: None,
             scratch: Vec::new(),
+            closed: ctx.flags.closed,
         })
     }
 
@@ -108,6 +113,7 @@ impl GraphicsCaptureApiHandler for FrameForwarder {
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
         warn!("[wgc] capture target closed");
+        self.closed.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -167,13 +173,15 @@ pub fn start_capture(
     source_id: &str,
     target_fps: u32,
     frame_tx: SyncSender<RawRgbaFrame>,
-) -> Result<WindowsCaptureControl, MediaError> {
+) -> Result<(WindowsCaptureControl, Arc<AtomicBool>), MediaError> {
     let fps = target_fps.max(1);
     // Use 0.85x frame interval so slight compositor jitter never drops 60Hz frames down to 30fps.
     let min_interval = Duration::from_secs_f64(0.85 / (fps as f64));
+    let closed = Arc::new(AtomicBool::new(false));
     let flags = CaptureFlags {
         frame_tx,
         min_frame_interval: min_interval,
+        closed: Arc::clone(&closed),
     };
 
     if let Some(idx_str) = source_id.strip_prefix("screen:") {
@@ -198,7 +206,7 @@ pub fn start_capture(
         let ctrl = FrameForwarder::start_free_threaded(settings).map_err(|e| {
             MediaError::Capture(format!("Falha ao iniciar captura do monitor: {e}"))
         })?;
-        return Ok(WindowsCaptureControl::Monitor(ctrl));
+        return Ok((WindowsCaptureControl::Monitor(ctrl), closed));
     }
 
     if let Some(hwnd_str) = source_id.strip_prefix("window:") {
@@ -224,7 +232,7 @@ pub fn start_capture(
 
         let ctrl = FrameForwarder::start_free_threaded(settings)
             .map_err(|e| MediaError::Capture(format!("Falha ao iniciar captura da janela: {e}")))?;
-        return Ok(WindowsCaptureControl::Window(ctrl));
+        return Ok((WindowsCaptureControl::Window(ctrl), closed));
     }
 
     Err(MediaError::SourceNotFound(source_id.to_owned()))

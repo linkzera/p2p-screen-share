@@ -472,7 +472,7 @@ export function App() {
             (a) => last.binary && a.binary === last.binary && a.appName === last.appName,
           ) ??
           (() => {
-            const idx = findMatchingAppIndex(source.name, audio, source.id);
+            const idx = findMatchingAppIndex(source.name, audio);
             return idx !== undefined ? audio.apps.find((a) => a.index === idx) : undefined;
           })();
         if (matchedApp) {

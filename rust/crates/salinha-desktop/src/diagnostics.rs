@@ -1,9 +1,105 @@
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use salinha_rtc::{QualityPreset, PROTOCOL_VERSION};
+use tracing_subscriber::fmt::MakeWriter;
+
+use crate::config::parse_signaling_url;
 
 const MAX_LOG_LINES: usize = 200;
+pub const LOG_MAX_BYTES: u64 = 1024 * 1024;
+
+pub fn log_file_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("salinha-p2p").join("logs").join("salinha.log"))
+}
+
+fn rotate_log_if_needed(path: &Path) {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    if metadata.len() < LOG_MAX_BYTES {
+        return;
+    }
+    let rotated = path.with_extension("log.1");
+    let _ = std::fs::remove_file(&rotated);
+    let _ = std::fs::rename(path, rotated);
+}
+
+fn open_log_append(path: &Path) -> Option<File> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    rotate_log_if_needed(path);
+    OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
+fn append_to_log_file(bytes: &[u8]) {
+    let Some(path) = log_file_path() else {
+        return;
+    };
+    if let Some(mut file) = open_log_append(&path) {
+        let _ = file.write_all(bytes);
+    }
+}
+
+/// `MakeWriter` do `tracing-subscriber` que anexa tudo no mesmo
+/// `salinha.log` (com rotação de 1 MB), best-effort e sem pânico.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FileLogMakeWriter;
+
+pub struct FileLogWriter {
+    path: Option<PathBuf>,
+    file: Option<File>,
+}
+
+impl FileLogWriter {
+    fn new() -> Self {
+        let path = log_file_path();
+        let file = path.as_deref().and_then(open_log_append);
+        Self { path, file }
+    }
+
+    fn reopen(&mut self) {
+        self.file = self.path.as_deref().and_then(open_log_append);
+    }
+}
+
+impl Write for FileLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(file) = self.file.as_ref() {
+            let current = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if current.saturating_add(buf.len() as u64) >= LOG_MAX_BYTES {
+                self.file = None;
+                if let Some(path) = self.path.as_deref() {
+                    // Rotação fora do handle aberto (rename com destino já removido).
+                    rotate_log_if_needed(path);
+                }
+                self.reopen();
+            }
+        } else {
+            self.reopen();
+        }
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for FileLogMakeWriter {
+    type Writer = FileLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        FileLogWriter::new()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DiagnosticsLog {
@@ -28,6 +124,7 @@ impl DiagnosticsLog {
         if self.lines.len() >= MAX_LOG_LINES {
             self.lines.pop_front();
         }
+        append_to_log_file(format!("{line}\n").as_bytes());
         self.lines.push_back(line);
     }
 
@@ -48,7 +145,11 @@ impl DiagnosticsLog {
             std::env::consts::OS,
             std::env::consts::ARCH
         ));
-        out.push_str(&format!("Sinalização: {signaling_url}\n"));
+        // Só o host (nunca userinfo/credenciais embutidas na URL digitada).
+        let signaling_host = parse_signaling_url(signaling_url)
+            .map(|parsed| parsed.host)
+            .unwrap_or_else(|| signaling_url.to_owned());
+        out.push_str(&format!("Sinalização: {signaling_host}\n"));
         out.push_str(&format!(
             "Sala: {} | PeerId: {} | Peers: {} | Qualidade: {}\n",
             room_code.unwrap_or("-"),

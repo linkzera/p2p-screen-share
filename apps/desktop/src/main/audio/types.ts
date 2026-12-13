@@ -13,7 +13,6 @@ export interface AppAudioSource {
   mediaName: string;
   pid: string | null;
   binary: string | null;
-  hwnds?: string[];
 }
 
 export interface AudioSourcesInfo {

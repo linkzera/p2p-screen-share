@@ -4283,7 +4283,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "salinha-desktop"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "dirs",
  "eframe",
@@ -4303,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "salinha-media"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "cpal",
  "openh264",
@@ -4319,7 +4319,7 @@ dependencies = [
 
 [[package]]
 name = "salinha-protocol"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -4327,7 +4327,7 @@ dependencies = [
 
 [[package]]
 name = "salinha-rtc"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "futures-util",
  "hmac",
@@ -4338,6 +4338,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
+ "sha2 0.10.9",
  "str0m",
  "thiserror 2.0.21",
  "tokio",
@@ -4347,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "salinha-signaling"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "axum",
  "futures-util",

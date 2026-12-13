@@ -5,18 +5,18 @@
 ## 1. Stack e Runtime
 
 - Monorepo npm workspaces: `packages/shared`, `apps/signaling`, `apps/desktop`.
-- Node >= 20 (CI/Docker: Node 24). Electron + React 19 + Vite (renderer); servidor de sinalização `ws` sobre `node:http`.
-- Áudio nativo: Linux via PipeWire/PulseAudio (`pw-record`/`parecord`/`pactl`/`pw-dump`/`pw-link`); Windows via helper C++ WASAPI (`apps/desktop/native/win-audio-capture/`); macOS = fallback somente vídeo.
+- Node >= 20 (CI/Docker: Node 24). Electron + React 19 + Vite (renderer; desktop Electron = Linux/macOS — no Windows o release é o cliente Rust portátil único em `rust/`); servidor de sinalização `ws` sobre `node:http`.
+- Áudio nativo: Linux via PipeWire/PulseAudio (`pw-record`/`parecord`/`pactl`/`pw-dump`/`pw-link`); Windows via Rust em `rust/crates/salinha-media` (cliente Rust, fora do Electron); macOS = fallback somente vídeo.
 - Versão dos pacotes sincronizada a partir de `apps/desktop/package.json` (`npm run version:sync` / `version:check`).
 
 ## 2. Mapa do Repositório
 
 - `packages/shared/src/protocol.ts` — protocolo de sinalização: tipos, `PROTOCOL_VERSION`, limites de tamanho, parsers validadores (`parseClientMessage`/`parseServerMessage`), códigos de sala/senha.
 - `apps/signaling/src/server.ts` — salas em memória (máx. 7 participantes), relay offer/answer/ICE/`receiver-state` por `streamPeerId`, heartbeat ping/pong, rate-limit por token bucket + tentativas de sala por IP, tetos (`maxRooms`/`maxPeers`/`maxPayload`), senha de sala com hash SHA-256, `GET /healthz`. `src/index.ts` é só o entrypoint + shutdown gracioso (SIGTERM/SIGINT).
-- `apps/desktop/src/main/` — processo main Electron: `index.ts` (janela, IPC, display-media), `ipcValidation.ts` (validação de payloads IPC), `navigation.ts` (CSP, guarda de navegação, resolução de fonte sem fallback), `logger.ts` (arquivo rotativo), `updater.ts` (electron-updater), `hardwareAccel.ts`, `audio/` (adapters Linux/Windows/fallback, `captureWatchdog.ts`, parsers).
+- `apps/desktop/src/main/` — processo main Electron: `index.ts` (janela, IPC, display-media), `ipcValidation.ts` (validação de payloads IPC), `navigation.ts` (CSP, guarda de navegação, resolução de fonte sem fallback), `logger.ts` (arquivo rotativo), `updater.ts` (electron-updater), `hardwareAccel.ts`, `audio/` (adapters Linux/fallback, `captureWatchdog.ts`, parsers).
 - `apps/desktop/src/preload/index.ts` — única ponte `contextBridge` (`window.electronAPI`).
 - `apps/desktop/src/renderer/src/` — UI React: `App.tsx` (lobby/stage), `hooks/useRoomSession.ts` (sessão de sala/sinalização/WebRTC), `hooks/useUpdateStatus.ts`, `webrtc/` (`signalingClient.ts` com backoff+jitter, `peerManager.ts` com TURN via `VITE_ICE_SERVERS`, recuperação ICE e pausa por receiver via sender), `audio/`, `components/`, `storage/` (histórico/preferências/`localStorage`).
-- `scripts/` e `apps/desktop/scripts/` — `sync-version.mjs`, `generate-release-notes.mjs`, `build-win-audio.mjs` (helper C++ WASAPI). Releases publicados em `linkzera/salinha-p2p-releases` (`apps/desktop/package.json > build.publish`).
+- `scripts/` — `sync-version.mjs`, `generate-release-notes.mjs`. Releases publicados em `linkzera/salinha-p2p-releases` (`apps/desktop/package.json > build.publish`).
 - `vitest.config.ts` — configuração e thresholds de cobertura por workspace (`packages/shared`, `apps/signaling`, `apps/desktop`).
 
 ## 3. Comandos Oficiais de Validação

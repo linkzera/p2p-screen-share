@@ -11,8 +11,6 @@ interface DesktopPackageJson {
     productName?: string;
     electronVersion?: string;
     linux?: { artifactName?: string };
-    nsis?: { artifactName?: string };
-    portable?: { artifactName?: string };
     mac?: { artifactName?: string };
   };
 }
@@ -33,8 +31,6 @@ const GITHUB_SAFE_PATTERN = /^[A-Za-z0-9._\-${}]+$/;
 describe('electron-builder artifactName configuration', () => {
   const targets = [
     ['linux', pkg.build.linux?.artifactName],
-    ['nsis', pkg.build.nsis?.artifactName],
-    ['portable', pkg.build.portable?.artifactName],
     ['mac', pkg.build.mac?.artifactName],
   ] as const;
 
@@ -48,10 +44,6 @@ describe('electron-builder artifactName configuration', () => {
       expect(artifactName).toMatch(/\.\$\{ext\}$/);
     },
   );
-
-  it('uses distinct artifactName templates for nsis and portable Windows targets', () => {
-    expect(pkg.build.nsis?.artifactName).not.toBe(pkg.build.portable?.artifactName);
-  });
 });
 
 describe('package version synchronization', () => {
