@@ -21,7 +21,7 @@ use salinha_rtc::{
 };
 use tokio::sync::mpsc;
 
-use crate::config::{load_peer_audio_map, save_peer_audio_map};
+use crate::config::{load_peer_audio_map, parse_signaling_url, save_peer_audio_map};
 use crate::diagnostics::DiagnosticsLog;
 use crate::peer_audio::{
     clamp_volume, resolve_peer_audio_setting, set_peer_volume, toggle_peer_mute,
@@ -34,6 +34,14 @@ pub enum ConnectionStatus {
     Connecting,
     Connected,
     Reconnecting { attempt: u32, delay_ms: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PeerRtcState {
+    #[default]
+    Connecting,
+    Connected,
+    Failed,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +60,7 @@ pub struct RemotePeerView {
     pub hidden: bool,
     pub muted: bool,
     pub volume: f32,
+    pub rtc_state: PeerRtcState,
     pub stats: InboundVideoStats,
     pub frame_slot: Arc<Mutex<Option<SharedVideoFrame>>>,
 }
@@ -111,6 +120,13 @@ pub enum SessionCommand {
         muted: bool,
         volume: f32,
     },
+    /// Aplica volume/mute no player e no snapshot durante o drag do slider,
+    /// sem persistir no mapa salvo nem no override da sessão.
+    SetPeerAudioPreview {
+        peer_id: String,
+        muted: bool,
+        volume: f32,
+    },
     Shutdown,
 }
 
@@ -118,6 +134,7 @@ enum InternalMediaMsg {
     Video(Arc<EncodedVideoFrame>),
     Audio(Arc<EncodedAudioFrame>),
     StreamStopped(Option<String>),
+    Error(String),
 }
 
 pub struct SessionController {
@@ -403,7 +420,11 @@ async fn run_session_loop(
                             s.peers.clear();
                             s.room_code = None;
                             s.is_streaming = false;
-                            s.diagnostics.push(format!("Conectando em {signaling_url}"));
+                            let signaling_host = parse_signaling_url(&signaling_url)
+                                .map(|parsed| parsed.host)
+                                .unwrap_or_else(|| signaling_url.clone());
+                            s.diagnostics
+                                .push(format!("Conectando em {signaling_host}"));
                         }
                         egui_ctx.request_repaint();
 
@@ -536,58 +557,34 @@ async fn run_session_loop(
                         egui_ctx.request_repaint();
                     }
                     Some(SessionCommand::SetPeerAudio { peer_id, muted, volume }) => {
-                        // Estado autoritativo: resolve o atual e distingue a intenção.
-                        // Volume diferente do atual = movimento do slider (volume > 0 desmuta);
-                        // volume igual = botão de mute (aplica regra 0 -> 50% ao desmutar).
-                        let display_name = snapshot
-                            .lock()
-                            .ok()
-                            .and_then(|s| {
-                                s.peers
-                                    .iter()
-                                    .find(|p| p.peer_id == peer_id)
-                                    .map(|p| p.display_name.clone())
-                            })
-                            .unwrap_or_default();
-                        let current = resolve_peer_audio_setting(
-                            &session_audio,
-                            &saved_audio,
+                        apply_peer_audio(
+                            &snapshot,
+                            audio_player.as_ref(),
+                            &mut session_audio,
+                            &mut saved_audio,
                             &peer_id,
-                            &display_name,
+                            muted,
+                            volume,
+                            true,
+                            &egui_ctx,
                         );
-                        let next = if (clamp_volume(volume) - current.volume).abs()
-                            > f32::EPSILON
-                        {
-                            set_peer_volume(current, volume)
-                        } else if muted == current.muted {
-                            current
-                        } else {
-                            // Botão de mute: equivale ao toggle (inclui regra 0 -> 50%).
-                            toggle_peer_mute(current)
-                        };
-                        if next != current || !session_audio.contains_key(&peer_id) {
-                            session_audio.insert(peer_id.clone(), next);
-                            if !display_name.is_empty() {
-                                upsert_saved_peer_audio_setting(
-                                    &mut saved_audio,
-                                    &display_name,
-                                    next,
-                                );
-                                save_peer_audio_map(&saved_audio);
-                            }
-                        }
-                        if let Some(player) = audio_player.as_ref() {
-                            player.set_peer_muted(&peer_id, next.muted);
-                            player.set_peer_volume(&peer_id, next.volume);
-                        }
-                        {
-                            let mut s = snapshot.lock().unwrap();
-                            if let Some(p) = s.peers.iter_mut().find(|p| p.peer_id == peer_id) {
-                                p.muted = next.muted;
-                                p.volume = next.volume;
-                            }
-                        }
-                        egui_ctx.request_repaint();
+                    }
+                    Some(SessionCommand::SetPeerAudioPreview {
+                        peer_id,
+                        muted,
+                        volume,
+                    }) => {
+                        apply_peer_audio(
+                            &snapshot,
+                            audio_player.as_ref(),
+                            &mut session_audio,
+                            &mut saved_audio,
+                            &peer_id,
+                            muted,
+                            volume,
+                            false,
+                            &egui_ctx,
+                        );
                     }
                     Some(SessionCommand::Shutdown) | None => {
                         if let Some(worker) = stream_worker.take() {
@@ -719,6 +716,7 @@ async fn run_session_loop(
                                         hidden: hidden_peers.contains(&p.peer_id),
                                         muted: setting.muted,
                                         volume: setting.volume,
+                                        rtc_state: PeerRtcState::default(),
                                         stats: InboundVideoStats::default(),
                                         frame_slot: slot,
                                     });
@@ -759,6 +757,7 @@ async fn run_session_loop(
                                             hidden: hidden_peers.contains(&peer.peer_id),
                                             muted: setting.muted,
                                             volume: setting.volume,
+                                            rtc_state: PeerRtcState::default(),
                                             stats: InboundVideoStats::default(),
                                             frame_slot: slot,
                                         });
@@ -907,6 +906,11 @@ async fn run_session_loop(
                             "RTC [{}]: {message}",
                             peer_id.as_deref().unwrap_or("local")
                         ));
+                        if let Some(peer_id) = peer_id.as_deref() {
+                            if let Some(p) = s.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+                                p.rtc_state = PeerRtcState::Failed;
+                            }
+                        }
                     }
                     Some(RtcEvent::PeerConnected { peer_id, outbound }) => {
                         let mut s = snapshot.lock().unwrap();
@@ -914,6 +918,9 @@ async fn run_session_loop(
                             "P2P conectado ({}): {peer_id}",
                             if outbound { "envio" } else { "recepção" }
                         ));
+                        if let Some(p) = s.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+                            p.rtc_state = PeerRtcState::Connected;
+                        }
                         if outbound {
                             if let Some(worker) = stream_worker.as_ref() {
                                 worker.force_keyframe.store(true, Ordering::Relaxed);
@@ -926,6 +933,13 @@ async fn run_session_loop(
                             "P2P desconectado ({}): {peer_id}",
                             if outbound { "envio" } else { "recepção" }
                         ));
+                        if let Some(p) = s.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+                            p.rtc_state = if outbound {
+                                PeerRtcState::Connecting
+                            } else {
+                                PeerRtcState::Failed
+                            };
+                        }
                     }
                     None => {
                         rtc_rx = None;
@@ -944,6 +958,11 @@ async fn run_session_loop(
                         if let Some(mgr) = rtc_mgr.as_ref() {
                             mgr.broadcast_audio_frame(frame);
                         }
+                    }
+                    Some(InternalMediaMsg::Error(msg)) => {
+                        let mut s = snapshot.lock().unwrap();
+                        s.status_error = Some(msg.clone());
+                        s.diagnostics.push(format!("Erro de mídia: {msg}"));
                     }
                     Some(InternalMediaMsg::StreamStopped(err_msg)) => {
                         stop_local_stream(
@@ -965,6 +984,60 @@ async fn run_session_loop(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_peer_audio(
+    snapshot: &Arc<Mutex<SessionSnapshot>>,
+    audio_player: Option<&AudioPlayer>,
+    session_audio: &mut HashMap<String, PeerAudioSetting>,
+    saved_audio: &mut PeerAudioSettingsMap,
+    peer_id: &str,
+    muted: bool,
+    volume: f32,
+    persist: bool,
+    egui_ctx: &egui::Context,
+) {
+    // Estado autoritativo: resolve o atual e distingue a intenção.
+    // Volume diferente do atual = movimento do slider (volume > 0 desmuta);
+    // volume igual = botão de mute (aplica regra 0 -> 50% ao desmutar).
+    let display_name = snapshot
+        .lock()
+        .ok()
+        .and_then(|s| {
+            s.peers
+                .iter()
+                .find(|p| p.peer_id == peer_id)
+                .map(|p| p.display_name.clone())
+        })
+        .unwrap_or_default();
+    let current = resolve_peer_audio_setting(session_audio, saved_audio, peer_id, &display_name);
+    let next = if (clamp_volume(volume) - current.volume).abs() > f32::EPSILON {
+        set_peer_volume(current, volume)
+    } else if muted == current.muted {
+        current
+    } else {
+        // Botão de mute: equivale ao toggle (inclui regra 0 -> 50%).
+        toggle_peer_mute(current)
+    };
+    if persist && (next != current || !session_audio.contains_key(peer_id)) {
+        session_audio.insert(peer_id.to_owned(), next);
+        if !display_name.is_empty() {
+            upsert_saved_peer_audio_setting(saved_audio, &display_name, next);
+            save_peer_audio_map(saved_audio);
+        }
+    }
+    if let Some(player) = audio_player {
+        player.set_peer_muted(peer_id, next.muted);
+        player.set_peer_volume(peer_id, next.volume);
+    }
+    if let Ok(mut s) = snapshot.lock() {
+        if let Some(p) = s.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+            p.muted = next.muted;
+            p.volume = next.volume;
+        }
+    }
+    egui_ctx.request_repaint();
 }
 
 fn stop_local_stream(
@@ -1052,6 +1125,9 @@ fn spawn_media_capture_worker(
                                     tracing::warn!(
                                         "Falha ao iniciar captura de áudio ({audio_mode:?}): {err}"
                                     );
+                                    let _ = audio_tx.try_send(InternalMediaMsg::Error(format!(
+                                        "Falha ao iniciar a captura de áudio: {err}"
+                                    )));
                                     return;
                                 }
                             };
@@ -1088,6 +1164,9 @@ fn spawn_media_capture_worker(
             let mut last_preview_at = Instant::now();
 
             while !stop_clone.load(Ordering::Relaxed) {
+                if capture.is_capture_closed() {
+                    break;
+                }
                 match raw_rx.recv_timeout(Duration::from_millis(40)) {
                     Ok(mut frame) => {
                         // Drain to newest frame if a second frame queued up while encoding.
@@ -1149,6 +1228,27 @@ fn spawn_media_capture_worker(
             }
 
             capture.stop();
+            if !stop_clone.load(Ordering::SeqCst) {
+                // Envia antes do join do áudio (a sessão libera a thread de
+                // áudio ao processar este aviso); tenta de novo se o canal
+                // estiver cheio, abandonando se a sessão já pediu a parada.
+                let mut msg = InternalMediaMsg::StreamStopped(Some(
+                    "A janela ou tela compartilhada foi fechada.".to_owned(),
+                ));
+                loop {
+                    match media_tx.try_send(msg) {
+                        Ok(()) => break,
+                        Err(mpsc::error::TrySendError::Full(returned)) => {
+                            if stop_clone.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            msg = returned;
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+            }
             if let Some(at) = audio_thread {
                 let _ = at.join();
             }

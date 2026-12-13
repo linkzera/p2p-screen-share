@@ -6,13 +6,13 @@ Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema 
 
 - `packages/shared`: protocolo e validadores de sinalização WebRTC.
 - `apps/signaling`: servidor WebSocket leve para pareamento de salas multi-transmissão (até 7 participantes simultâneos, onde qualquer participante pode transmitir e assistir aos demais com controle de volume individual).
-- `apps/desktop`: app Electron + React + Vite com captura de vídeo (`desktopCapturer`) e áudio (`pactl`/`parecord` + `AudioWorklet` no Linux).
+- `apps/desktop`: app Electron + React + Vite (Linux/macOS) com captura de vídeo (`desktopCapturer`) e áudio (`pactl`/`parecord` + `AudioWorklet` no Linux). No Windows, o release é o cliente Rust portátil único (`rust/`), sem Electron.
 
 ## Requisitos
 
 - **Node.js >= 20** e npm (o CI e o Docker usam Node 24).
 - Linux: PipeWire (`pw-record`, `pw-dump`, `pw-link`) ou PulseAudio (`pactl`, `parecord`) instalados para captura de áudio — veja Troubleshooting.
-- Windows 10 build 19041+ / 11 para áudio isolado por aplicativo (WASAPI); builds anteriores usam o fallback de áudio do sistema via `display-media`.
+- Windows: use o cliente Rust portátil único (exe) do release; o desktop Electron não é distribuído para Windows.
 
 ## Como rodar
 
@@ -38,7 +38,7 @@ Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema 
 ## Notas sobre Áudio por Sistema Operacional
 
 - **Linux (PipeWire / PulseAudio)**: suporta **áudio do sistema inteiro** (`<default-sink>.monitor`) e **áudio isolado por aplicativo** (`parecord --monitor-stream <index>` listado via `pactl --format=json list sink-inputs`).
-- **Windows (10 build 19041+ / 11)**: suporta **áudio isolado por janela/aplicativo** e **áudio do sistema** (excluindo o próprio app para evitar eco) via WASAPI Process Loopback (`win-audio-capture.exe`), com fallback automático para `display-media` em builds anteriores.
+- **Windows**: release é o cliente Rust portátil único (`salinha-desktop.exe`), **sem assinatura de código**; o áudio nativo do Windows é responsabilidade do cliente Rust (`rust/crates/salinha-media`), não do Electron.
 - **macOS**: fallback multiplataforma (`none`); isolamento por aplicativo não é habilitado no adaptador atual.
 
 ## Scripts
@@ -50,8 +50,7 @@ Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema 
 - `npm run format` / `npm run format:check` — Prettier (escrita / verificação).
 - `npm run version:check` — falha se as versões dos pacotes saírem de sincronia (fonte: `apps/desktop/package.json`; sincronize com `npm run version:sync`).
 - `npm run build` — compila `shared`, `signaling` e `desktop`.
-- `npm run dist:linux` — gera o `.AppImage` em `apps/desktop/release/`.
-- `npm run dist:win` — gera o instalador `.exe` (NSIS) e executável portátil em `apps/desktop/release/`.
+- `npm run dist:linux` — gera o `.AppImage` em `apps/desktop/release/`. (Não há `dist:win` do Electron: no Windows o release é o exe Rust portátil único, sem assinatura.)
 
 O CI (`.github/workflows/ci.yml`) roda todos esses gates em push/PR; o workflow de release exige os mesmos gates antes de empacotar.
 
@@ -90,7 +89,7 @@ Sem elas, a captura de áudio fica indisponível (só vídeo). Se você instalou
 
 **Sala sumiu após reiniciar o servidor.** As salas vivem apenas em memória: reiniciar o servidor as zera. Os clientes reconectam automaticamente e recriam a sala pelo código (com a senha, se houver).
 
-**Windows: áudio isolado indisponível.** Requer Windows 10 build 19041+ / 11. Em builds anteriores, o app cai para o áudio do sistema inteiro via loopback do endpoint (sem exclusão automática de eco).
+**Windows: áudio isolado indisponível no Electron.** O release Windows é o cliente Rust portátil único (`rust/crates/salinha-media`); o desktop Electron (Linux/macOS) não é o alvo de distribuição para Windows.
 
 **AppImage não acha ferramentas de áudio do host.** O app limpa `LD_LIBRARY_PATH` injetado pelo AppImage antes de chamar `pactl`/`pw-record`; se mesmo assim falhar, rode com `SALINHA_DISABLE_HW_ACCEL=1` e use “Copiar diagnóstico” na tela inicial para anexar os logs recentes ao reportar o problema.
 
@@ -113,8 +112,7 @@ Defina `VITE_SIGNALING_URL` antes de empacotar para que seus amigos não precise
 
 ```bash
 VITE_SIGNALING_URL=wss://seu-app.onrender.com npm run dist:linux
-# ou para Windows:
-VITE_SIGNALING_URL=wss://seu-app.onrender.com npm run dist:win
+# Windows: baixe o exe Rust portátil único do release (sem assinatura); não há dist:win do Electron.
 ```
 
-Os arquivos prontos ficarão em `apps/desktop/release/`.
+O artefato Linux ficará em `apps/desktop/release/`.

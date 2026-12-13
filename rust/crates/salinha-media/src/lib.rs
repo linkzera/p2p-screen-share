@@ -15,10 +15,13 @@ pub use audio_codec::{
     OPUS_SAMPLE_RATE,
 };
 pub use audio_io::{AudioPlayer, SystemAudioCapture};
-pub use capture::{list_video_sources, start_screen_capture, CaptureHandle};
+pub use capture::{
+    capture_thumbnail, downscale_rgba_nearest, list_video_sources, spawn_thumbnail_workers,
+    start_screen_capture, CaptureHandle,
+};
 pub use selective_system::SelectiveSystemCapture;
 pub use types::{
     fit_even_dimensions, rgba_to_i420_scaled, AppAudioSource, AudioCaptureMode, I420Buffer,
-    MediaError, RawRgbaFrame, SourceKind, VideoSource,
+    MediaError, RawRgbaFrame, SourceKind, SourceThumbnail, VideoSource,
 };
 pub use video_codec::{EncodedH264Frame, H264Decoder, H264Encoder};

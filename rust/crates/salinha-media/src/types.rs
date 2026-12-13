@@ -59,6 +59,15 @@ pub struct RawRgbaFrame {
     pub data: Vec<u8>,
 }
 
+/// Miniatura RGBA reduzida de uma fonte de vídeo (picker), no máximo do tamanho pedido.
+#[derive(Debug, Clone)]
+pub struct SourceThumbnail {
+    pub source_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// Reusable planar I420 buffer implementing [`openh264::formats::YUVSource`] with zero
 /// per-frame allocations once sized.
 #[derive(Debug, Default, Clone)]

@@ -75,6 +75,24 @@ enum PeerCmd {
     Close,
 }
 
+/// Como uma sessão outbound terminou: fechamento intencional (peer saiu,
+/// stream parou) ou falha (ICE/DTLS morreu) — falhas são reiniciadas pelo
+/// wrapper com novas tentativas, igual ao `restartOutboundAfterFailure`
+/// do Electron.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboundExit {
+    Closed,
+    Failed,
+}
+
+/// Tentativas de recuperação de uma conexão outbound após falha
+/// (paridade com `MAX_OUTBOUND_RESTART_ATTEMPTS` do Electron).
+pub const MAX_OUTBOUND_RESTART_ATTEMPTS: u32 = 3;
+
+/// Graça após `IceConnectionState::Disconnected` antes de declarar a sessão
+/// morta: desconexões transitórias de consentimento se recuperam sozinhas.
+const ICE_DISCONNECTED_GRACE: Duration = Duration::from_secs(10);
+
 struct OutboundHandle {
     cmd_tx: mpsc::Sender<PeerCmd>,
 }
@@ -310,19 +328,49 @@ impl RoomRtcManager {
         let event_tx = self.event_tx.clone();
 
         tokio::spawn(async move {
-            if let Err(err) = run_outbound_session(
-                local_peer_id,
-                target_peer_id.clone(),
-                initially_paused,
-                cmd_rx,
-                event_tx.clone(),
-            )
-            .await
-            {
+            let mut cmd_rx = cmd_rx;
+            let mut attempts = 0u32;
+            let mut ever_connected = false;
+            loop {
+                let result = run_outbound_session(
+                    local_peer_id.clone(),
+                    target_peer_id.clone(),
+                    initially_paused && attempts == 0,
+                    &mut cmd_rx,
+                    event_tx.clone(),
+                )
+                .await;
+                let (exit, connected) = match result {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        warn!("[rtc] sessão outbound falhou para {target_peer_id}: {err}");
+                        (OutboundExit::Failed, false)
+                    }
+                };
+                ever_connected |= connected;
+                if exit == OutboundExit::Closed {
+                    break;
+                }
+                if attempts >= MAX_OUTBOUND_RESTART_ATTEMPTS {
+                    let _ = event_tx
+                        .send(RtcEvent::Error {
+                            peer_id: Some(target_peer_id.clone()),
+                            message: "Conexão P2P falhou após tentativas de recuperação".to_owned(),
+                        })
+                        .await;
+                    break;
+                }
+                attempts += 1;
+                debug!(
+                    "[rtc] reiniciando outbound para {target_peer_id} (tentativa {attempts}/{MAX_OUTBOUND_RESTART_ATTEMPTS})"
+                );
+                tokio::time::sleep(Duration::from_millis(300 * attempts as u64)).await;
+            }
+            if ever_connected {
                 let _ = event_tx
-                    .send(RtcEvent::Error {
-                        peer_id: Some(target_peer_id),
-                        message: format!("Erro na sessão WebRTC outbound: {err}"),
+                    .send(RtcEvent::PeerDisconnected {
+                        peer_id: target_peer_id,
+                        outbound: true,
                     })
                     .await;
             }
@@ -380,22 +428,26 @@ async fn bind_and_add_local_candidates(
     let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?;
     let port = socket.local_addr()?.port();
 
-    let mut primary_local_ip = None;
-    if let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if probe.connect("1.1.1.1:80").is_ok() {
-            if let Ok(local) = probe.local_addr() {
-                if !local.ip().is_unspecified() && !local.ip().is_loopback() {
-                    primary_local_ip = Some(local.ip());
-                }
-            }
-        }
-    }
+    // IPs locais de saída (primário por família) p/ candidatos host. O socket
+    // é IPv4: só candidatos IPv4 são anunciados por enquanto — srflx/host
+    // IPv6 exigem um segundo socket dual-stack (pendência documentada).
+    let probed_ips = stun::probe_local_ips();
+    let primary_local_ip = probed_ips
+        .iter()
+        .find(|ip| ip.is_ipv4() && !ip.is_unspecified() && !ip.is_loopback())
+        .copied();
+
+    let mut host_ips: Vec<IpAddr> = probed_ips
+        .into_iter()
+        .filter(|ip| ip.is_ipv4() && !ip.is_unspecified())
+        .collect();
+    host_ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let host_ips = stun::dedupe_host_ip_candidates(host_ips);
 
     let mut addrs = Vec::new();
-    if let Some(ip) = primary_local_ip {
+    for ip in host_ips {
         addrs.push(SocketAddr::new(ip, port));
     }
-    addrs.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
 
     for addr in addrs {
         if let Ok(candidate) = Candidate::host(addr, "udp") {
@@ -420,12 +472,17 @@ async fn bind_and_add_local_candidates(
 
     // TURN relay (paridade com o Electron via VITE_ICE_SERVERS): tenta alocar
     // um endereço relayed; falha é não-fatal (segue com host/srflx).
-    // Suportado: `turn:` sobre UDP. `turns:` (TLS) e TCP são ignorados.
+    // Suportado: `turn:` UDP (MD5 ou SHA-256 negociado) e IPv4. `turns:`
+    // TLS/TCP é parseado (tls_urls) mas o transporte ainda não é suportado.
     let mut turn = None;
     let turn_servers = stun::parse_turn_servers_from_env();
     if !turn_servers.is_empty() {
         let mut buffered = Vec::new();
         for config in &turn_servers {
+            if !config.tls_urls.is_empty() {
+                warn!("[rtc] servidor turns: (TLS/TCP) ainda não suportado; ignorando");
+                continue;
+            }
             match TurnSession::establish(&socket, config, &mut buffered).await {
                 Ok(session) => {
                     let relayed = session.relayed_addr();
@@ -559,9 +616,9 @@ async fn run_outbound_session(
     local_peer_id: String,
     target_peer_id: String,
     initially_paused: bool,
-    mut cmd_rx: mpsc::Receiver<PeerCmd>,
+    cmd_rx: &mut mpsc::Receiver<PeerCmd>,
     event_tx: mpsc::Sender<RtcEvent>,
-) -> Result<(), RtcError> {
+) -> Result<(OutboundExit, bool), RtcError> {
     let mut rtc = build_rtc_instance(Instant::now());
     let (socket, primary_local_ip, mut turn) = bind_and_add_local_candidates(&mut rtc).await?;
     let local_socket_addr = socket.local_addr()?;
@@ -590,6 +647,8 @@ async fn run_outbound_session(
     let mut video_pt: Option<Pt> = None;
     let mut audio_pt: Option<Pt> = None;
     let mut buf = vec![0_u8; 2048];
+    let mut peer_closed = false;
+    let mut disconnected_since: Option<Instant> = None;
 
     loop {
         let turn_deadline = turn.as_ref().and_then(|s| s.refresh_deadline());
@@ -603,6 +662,7 @@ async fn run_outbound_session(
             true,
             &mut connected_emitted,
             &mut None,
+            &mut disconnected_since,
             &event_tx,
         )
         .await?;
@@ -744,6 +804,7 @@ async fn run_outbound_session(
                         }
                     }
                     Some(PeerCmd::Close) | None => {
+                        peer_closed = true;
                         rtc.disconnect();
                         break;
                     }
@@ -752,16 +813,12 @@ async fn run_outbound_session(
         }
     }
 
-    if connected_emitted {
-        let _ = event_tx
-            .send(RtcEvent::PeerDisconnected {
-                peer_id: target_peer_id,
-                outbound: true,
-            })
-            .await;
-    }
-
-    Ok(())
+    let exit = if peer_closed {
+        OutboundExit::Closed
+    } else {
+        OutboundExit::Failed
+    };
+    Ok((exit, connected_emitted))
 }
 
 async fn run_inbound_session(
@@ -793,6 +850,7 @@ async fn run_inbound_session(
     let mut connected_emitted = false;
     let mut stats_tracker = Some(InboundStatsTracker::default());
     let mut buf = vec![0_u8; 2048];
+    let mut disconnected_since: Option<Instant> = None;
 
     loop {
         let turn_deadline = turn.as_ref().and_then(|s| s.refresh_deadline());
@@ -806,6 +864,7 @@ async fn run_inbound_session(
             false,
             &mut connected_emitted,
             &mut stats_tracker,
+            &mut disconnected_since,
             &event_tx,
         )
         .await?;
@@ -940,6 +999,7 @@ async fn drain_rtc_outputs(
     outbound: bool,
     connected_emitted: &mut bool,
     stats_tracker: &mut Option<InboundStatsTracker>,
+    disconnected_since: &mut Option<Instant>,
     event_tx: &mpsc::Sender<RtcEvent>,
 ) -> Result<Instant, RtcError> {
     loop {
@@ -958,6 +1018,7 @@ async fn drain_rtc_outputs(
             }
             Output::Event(ev) => match ev {
                 Event::Connected => {
+                    *disconnected_since = None;
                     if !*connected_emitted {
                         *connected_emitted = true;
                         let _ = event_tx
@@ -969,7 +1030,18 @@ async fn drain_rtc_outputs(
                     }
                 }
                 Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                    rtc.disconnect();
+                    // Transitório no str0m/Chromium: só declara a sessão morta
+                    // após a graça, senão um consentimento expirado mataria uma
+                    // conexão recuperável. O wrapper outbound reinicia daqui.
+                    if disconnected_since.is_none() {
+                        *disconnected_since = Some(Instant::now());
+                    } else if disconnected_since
+                        .is_some_and(|since| since.elapsed() >= ICE_DISCONNECTED_GRACE)
+                    {
+                        debug!("[rtc] ICE desconectado além da graça para {peer_id}; encerrando sessão");
+                        rtc.disconnect();
+                        return Ok(Instant::now());
+                    }
                 }
                 Event::KeyframeRequest(_) => {
                     let _ = event_tx.try_send(RtcEvent::KeyframeRequested);

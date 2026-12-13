@@ -169,8 +169,8 @@ Fórmula operacional:
 - Monorepo com npm workspaces (`packages/*`, `apps/*`) e workspace Cargo (`rust/crates/*`); lockfiles: `package-lock.json` e `rust/Cargo.lock`.
 - Node.js >= 20 e npm; CI/release Node 24. TypeScript estrito, Electron 45.7.0, React 19, Vite 6, Vitest 5 e sinalização `ws` sobre `node:http`.
 - Rust edition 2021 com toolchain stable no CI; desktop nativo `eframe`/`egui`, WebRTC `str0m`, sinalização `axum`, mídia H.264/Opus.
-- Windows atual: desktop Rust; Linux: AppImage Electron. Electron também mantém fallback multiplataforma e build macOS manual.
-- Áudio Linux via PipeWire/PulseAudio (`pw-record`/`parecord`/`pactl`/`pw-dump`/`pw-link`); Windows via WASAPI nativo Rust ou helper C++ Electron; macOS = fallback somente vídeo.
+- Windows atual: desktop Rust portátil único; Linux: AppImage Electron; macOS: build Electron manual. Electron não é mais distribuído no Windows.
+- Áudio Linux via PipeWire/PulseAudio (`pw-record`/`parecord`/`pactl`/`pw-dump`/`pw-link`); Windows via WASAPI nativo Rust (`rust/crates/salinha-media`); macOS = fallback somente vídeo.
 - Versão sincronizada de `apps/desktop/package.json` para pacotes npm e `rust/Cargo.toml` (`npm run version:sync` / `version:check`).
 
 ### Mapa do Repositório
@@ -178,11 +178,11 @@ Fórmula operacional:
 - `packages/shared/src/protocol.ts` e `rust/crates/salinha-protocol/src/lib.rs`: protocolo, `PROTOCOL_VERSION`, limites, mensagens e parsers/serialização; mudanças exigem paridade TS/Rust.
 - `apps/signaling/src/server.ts`: servidor TS com salas em memória, relay por `streamPeerId`, heartbeat, rate-limit, tetos e senha SHA-256; `src/index.ts`: entrypoint/shutdown.
 - `rust/crates/salinha-signaling/`: servidor Rust equivalente (`main.rs`, `lib.rs`, `handler.rs`, `state.rs`) usado pelo `Dockerfile`; testes em `tests/signaling_integration.rs`.
-- `apps/desktop/src/main/`: main Electron (janela/IPC/display-media, validação, CSP/navegação, logger, updater e áudio); `src/preload/index.ts`: única ponte `window.electronAPI`.
+- `apps/desktop/src/main/`: main Electron Linux/macOS (janela/IPC/display-media, validação, CSP/navegação, logger, updater e áudio Linux/fallback); `src/preload/index.ts`: única ponte `window.electronAPI`.
 - `apps/desktop/src/renderer/src/`: React, `hooks/useRoomSession.ts`, `webrtc/`, `audio/`, componentes e storage local; renderer CSP em `src/renderer/index.html`.
 - `rust/crates/salinha-desktop/src/`: app nativo (`main.rs`, `app.rs`, `session.rs`, config, diagnóstico e update); `salinha-rtc`: sinalização/STUN/TURN/peers; `salinha-media`: captura, codecs e áudio.
 - Testes TS colocalizados como `*.test.ts(x)`; testes Rust unitários nos módulos e integração adicional em `salinha-rtc/tests/rtc_loopback.rs`.
-- `scripts/`, `apps/desktop/scripts/`: sync de versão, notas de release e build do helper WASAPI; releases em `linkzera/salinha-p2p-releases`.
+- `scripts/`: sync de versão e notas de release; releases em `linkzera/salinha-p2p-releases`.
 - CI: `.github/workflows/ci.yml` (npm), `ci-rust.yml` (Cargo) e `release.yml` (gates + Windows Rust + Linux Electron).
 
 ### Comandos Oficiais de Validação
@@ -210,7 +210,7 @@ Fórmula operacional:
   - Execute o conjunto npm, Rust ou ambos conforme os arquivos/contratos afetados; os comandos acima são os definidos nos manifests/workflows, não uma afirmação de execução local permanente.
 - **Crítica (protocolo, signaling, RTC, IPC, CSP, auth, dependências ou release):**
   - Gates Padrão aplicáveis + regressão ampliada, compatibilidade TS/Rust (`PROTOCOL_VERSION`, limites/parsers nos dois lados), CSP `renderer/index.html` ↔ `navigation.ts` e revisor independente `.opencode/agents/reviewer.md`.
-  - Release Rust Windows: `cargo build --release --locked -p salinha-desktop` em `rust/`; Electron: `npm run dist:linux`, `dist:win` ou `dist:mac`; tags exigem `VITE_SIGNALING_URL`.
+  - Release Rust Windows: `cargo build --release --locked -p salinha-desktop` em `rust/`; Electron: `npm run dist:linux` ou `dist:mac`; tags exigem `VITE_SIGNALING_URL`.
 
 ### Arquitetura, Contratos e Regras de Negócio
 
@@ -226,7 +226,7 @@ Fórmula operacional:
 
 - Renderer Electron: `contextIsolation`, `sandbox: true`, `nodeIntegration: false`, CSP sincronizada com `navigation.ts`, navegação/window-open negados por padrão.
 - Nunca logar senhas, tokens, credenciais TURN ou SDP completo; diagnóstico copiável não inclui senha. Releases desktop são **sem assinatura de código**.
-- Servidor público deve usar `wss://`; preservar `maxPayload`/rate-limit/tetos. TURN Rust aceita apenas o fluxo legado `turn:` UDP/IPv4 documentado no README, sem downgrade criptográfico.
+- Servidor público deve usar `wss://`; preservar `maxPayload`/rate-limit/tetos. TURN Rust: `turn:` UDP/IPv4 com MD5 ou MESSAGE-INTEGRITY-SHA256 negociado (RFC 8489), sem downgrade; `turns:` TLS/TCP parseado mas transporte ainda não suportado.
 - Não commitar `dist/`, `release/`, `rust/target/` ou `.env` (ignorados); nunca ler/expor valores de variáveis secretas.
 - Build/runtime desktop: `VITE_SIGNALING_URL` (URL padrão, obrigatória em tags `v*`), `SALINHA_SIGNALING_URL` (override Rust em runtime), `VITE_ICE_SERVERS` e `SALINHA_ICE_SERVERS` (JSON ICE/TURN).
 - Sinalização: `PORT`, `HOST`, `TRUST_PROXY=1` somente atrás de proxy confiável; `RUST_LOG` controla logs Rust no Docker/runtime.
@@ -240,5 +240,5 @@ Fórmula operacional:
 - **Revisor independente:** `.opencode/agents/reviewer.md`, subagent isolado e somente leitura para risco médio/alto; modelo `opencode-go/kimi-k3.1-pro#high`; shell limitado a `git diff`/`git status`.
   - Saída obrigatória: `fatos`, `evidências`, `blocking_issues`, `non_blocking_issues`, `verdict` (`approved` | `changes_requested`) e `próximo_passo`.
 - **Delegação e tiers:** `explore` nativo para pesquisas independentes, escolhendo modelo rápido/barato por chamada quando extenso; implementação herda o modelo principal; revisão crítica usa o reviewer acima. Não delegar leituras pontuais.
-- **Scripts determinísticos:** `scripts/sync-version.mjs`, `scripts/generate-release-notes.mjs` e `apps/desktop/scripts/build-win-audio.mjs`; gates permanecem nos manifests/CI, sem hooks de suíte completa por edição.
+- **Scripts determinísticos:** `scripts/sync-version.mjs` e `scripts/generate-release-notes.mjs`; gates permanecem nos manifests/CI, sem hooks de suíte completa por edição.
 - Não há skills ou evals de LLM específicos do repositório; criar somente de forma reativa, com necessidade recorrente comprovada.

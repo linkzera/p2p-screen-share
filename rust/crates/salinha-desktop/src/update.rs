@@ -46,43 +46,64 @@ struct ReleaseAsset {
 }
 
 pub fn check_for_update() -> Option<UpdateNotice> {
+    check_for_update_detailed().ok().flatten()
+}
+
+/// Como [`check_for_update`], mas distingue "já atualizado" (`Ok(None)`)
+/// de falha de rede/validação (`Err`) — usado pelo botão manual da topbar.
+pub fn check_for_update_detailed() -> Result<Option<UpdateNotice>, String> {
     #[cfg(not(target_os = "windows"))]
-    return None;
+    {
+        Err("A verificação de atualização está disponível somente no Windows.".to_owned())
+    }
 
     #[cfg(target_os = "windows")]
     {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .ok()?;
+            .map_err(|_| "Não foi possível iniciar a verificação de atualização.".to_owned())?;
 
         runtime.block_on(async {
             let client = reqwest::Client::builder()
                 .user_agent(concat!("Salinha-P2P/", env!("CARGO_PKG_VERSION")))
                 .timeout(REQUEST_TIMEOUT)
                 .build()
-                .ok()?;
-            let release = client
+                .map_err(|_| {
+                    "Não foi possível preparar a verificação de atualização.".to_owned()
+                })?;
+            let response = client
                 .get(LATEST_RELEASE_API)
                 .header("Accept", "application/vnd.github+json")
                 .send()
                 .await
-                .ok()?
+                .map_err(|_| "Falha ao contatar o servidor de atualizações.".to_owned())?;
+            let response = response
                 .error_for_status()
-                .ok()?
+                .map_err(|_| "O servidor de atualizações respondeu com erro.".to_owned())?;
+            let release = response
                 .json::<LatestRelease>()
                 .await
-                .ok()?;
+                .map_err(|_| "Resposta de atualização inválida.".to_owned())?;
 
-            let mut notice = update_notice_if_newer(env!("CARGO_PKG_VERSION"), &release.tag_name)?;
+            let Some(mut notice) =
+                update_notice_if_newer(env!("CARGO_PKG_VERSION"), &release.tag_name)
+            else {
+                return Ok(None);
+            };
             let asset_name = format!("Salinha-P2P-{}-windows-x86_64.exe", notice.version);
             let asset = release
                 .assets
                 .iter()
-                .find(|asset| asset.name == asset_name)?;
-            let digest = asset.digest.as_deref()?.strip_prefix("sha256:")?;
+                .find(|asset| asset.name == asset_name)
+                .ok_or_else(|| "O instalador da nova versão não foi encontrado.".to_owned())?;
+            let digest = asset
+                .digest
+                .as_deref()
+                .and_then(|digest| digest.strip_prefix("sha256:"))
+                .ok_or_else(|| "O instalador da nova versão não tem checksum.".to_owned())?;
             if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return None;
+                return Err("O checksum da atualização é inválido.".to_owned());
             }
 
             notice.download_url = format!(
@@ -90,7 +111,7 @@ pub fn check_for_update() -> Option<UpdateNotice> {
                 notice.version, asset_name
             );
             notice.sha256 = digest.to_ascii_lowercase();
-            Some(notice)
+            Ok(Some(notice))
         })
     }
 }
@@ -107,10 +128,18 @@ fn update_notice_if_newer(current: &str, latest_tag: &str) -> Option<UpdateNotic
     })
 }
 
+#[allow(dead_code)]
 pub fn download_and_schedule_update(notice: &UpdateNotice) -> Result<(), String> {
+    download_and_schedule_update_with_progress(notice, None)
+}
+
+pub fn download_and_schedule_update_with_progress(
+    notice: &UpdateNotice,
+    progress: Option<&(dyn Fn(u8) + Send + Sync)>,
+) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = notice;
+        let _ = (notice, progress);
         return Err("A atualização automática está disponível somente no Windows.".to_owned());
     }
 
@@ -138,6 +167,10 @@ pub fn download_and_schedule_update(notice: &UpdateNotice) -> Result<(), String>
             {
                 return Err("O arquivo de atualização excede o tamanho permitido.".to_owned());
             }
+            let total = response.content_length();
+            if let Some(callback) = progress {
+                callback(0);
+            }
             let mut stream = response.bytes_stream();
             let mut bytes = Vec::new();
             while let Some(chunk) = stream.next().await {
@@ -147,9 +180,19 @@ pub fn download_and_schedule_update(notice: &UpdateNotice) -> Result<(), String>
                     return Err("O arquivo de atualização excede o tamanho permitido.".to_owned());
                 }
                 bytes.extend_from_slice(&chunk);
+                if let (Some(callback), Some(total)) = (progress, total) {
+                    if let Some(percent) =
+                        (bytes.len() as u64).saturating_mul(100).checked_div(total)
+                    {
+                        callback(percent.min(100) as u8);
+                    }
+                }
             }
             if bytes.is_empty() {
                 return Err("O arquivo de atualização tem um tamanho inválido.".to_owned());
+            }
+            if let Some(callback) = progress {
+                callback(100);
             }
             Ok::<Vec<u8>, String>(bytes)
         })?;
