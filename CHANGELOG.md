@@ -2,7 +2,7 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
-## v0.5.4
+## v0.6.0
 
 - **Paridade completa do cliente Windows (Rust) com o Electron**: lobby com histórico de servidores/salas, validações (URL `ws://` insegura, senha e código de sala) e fluxos **Criar e Transmitir** / **Entrar e Transmitir**; seletor de tela/janela em modal com abas, busca, miniaturas ao vivo e atalhos de teclado; botão **Transmitir de novo** usando a última fonte/qualidade/áudio; barra de participantes com estado (ao vivo/conectando/oculta), contadores, banner de reconexão da sinalização e diagnósticos também na tela inicial.
 - **Rede mais resiliente no Windows**: conexões P2P de envio agora se recuperam de falhas de ICE (até 3 novas tentativas, como no Electron) em vez de caírem até a próxima transmissão; fechar a janela compartilhada encerra a transmissão com aviso em vez de congelar o estado "ao vivo".
