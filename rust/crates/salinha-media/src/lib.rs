@@ -3,6 +3,7 @@ pub mod audio_codec;
 pub mod audio_io;
 pub mod capture;
 pub mod excluded_apps;
+pub mod selective_system;
 pub mod types;
 pub mod video_codec;
 
@@ -15,6 +16,7 @@ pub use audio_codec::{
 };
 pub use audio_io::{AudioPlayer, SystemAudioCapture};
 pub use capture::{list_video_sources, start_screen_capture, CaptureHandle};
+pub use selective_system::SelectiveSystemCapture;
 pub use types::{
     fit_even_dimensions, rgba_to_i420_scaled, AppAudioSource, AudioCaptureMode, I420Buffer,
     MediaError, RawRgbaFrame, SourceKind, VideoSource,

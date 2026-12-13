@@ -3,6 +3,7 @@ use std::sync::mpsc::SyncSender;
 
 use crate::audio_io::SystemAudioCapture;
 use crate::excluded_apps::{is_echo_excluded_app, ExcludedAppCandidate};
+use crate::selective_system::SelectiveSystemCapture;
 use crate::types::{AppAudioSource, AudioCaptureMode, MediaError};
 
 #[cfg(target_os = "windows")]
@@ -30,6 +31,8 @@ pub fn list_audio_apps() -> Vec<AppAudioSource> {
 /// Unified audio capture handle supporting system-wide loopback or per-process loopback.
 pub enum AudioCapture {
     System(SystemAudioCapture),
+    /// Áudio do sistema com exclusão automática de eco (Windows, paridade Electron).
+    SystemSelective(SelectiveSystemCapture),
     App(ProcessAudioCapture),
 }
 
@@ -39,7 +42,24 @@ impl AudioCapture {
         frame_tx: SyncSender<Vec<f32>>,
     ) -> Result<Self, MediaError> {
         match mode {
-            AudioCaptureMode::System => SystemAudioCapture::start(frame_tx).map(Self::System),
+            AudioCaptureMode::System => {
+                #[cfg(target_os = "windows")]
+                {
+                    match SelectiveSystemCapture::start(frame_tx.clone()) {
+                        Ok(cap) => Ok(Self::SystemSelective(cap)),
+                        Err(err) => {
+                            tracing::warn!(
+                                "[audio] captura seletiva indisponível ({err}); usando loopback de endpoint"
+                            );
+                            SystemAudioCapture::start(frame_tx).map(Self::System)
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    SystemAudioCapture::start(frame_tx).map(Self::System)
+                }
+            }
             AudioCaptureMode::App(0) => Err(MediaError::AudioIo(
                 "PID inválido (0) para captura de áudio por aplicativo".into(),
             )),
@@ -54,12 +74,30 @@ impl AudioCapture {
 #[cfg(target_os = "windows")]
 pub use win::ProcessAudioCapture;
 
+#[cfg(target_os = "windows")]
+pub(crate) use win::{build_process_snapshot_map, list_active_audio_session_pids, ComInitGuard};
+
 #[cfg(not(target_os = "windows"))]
 pub struct ProcessAudioCapture;
 
 #[cfg(not(target_os = "windows"))]
 impl ProcessAudioCapture {
     pub fn start(target_pid: u32, _frame_tx: SyncSender<Vec<f32>>) -> Result<Self, MediaError> {
+        if target_pid == 0 {
+            return Err(MediaError::AudioIo(
+                "PID inválido (0) para captura de áudio por aplicativo".into(),
+            ));
+        }
+        Err(MediaError::UnsupportedPlatform(
+            "Captura de áudio isolada por aplicativo só é suportada no Windows".into(),
+        ))
+    }
+
+    pub fn start_with_mode(
+        target_pid: u32,
+        _include_tree: bool,
+        _frame_tx: SyncSender<Vec<f32>>,
+    ) -> Result<Self, MediaError> {
         if target_pid == 0 {
             return Err(MediaError::AudioIo(
                 "PID inválido (0) para captura de áudio por aplicativo".into(),
@@ -302,8 +340,9 @@ mod win {
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
         AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVE_FORMAT_PCM,
+        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        WAVEFORMATEX, WAVE_FORMAT_PCM,
     };
     use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
     use windows::Win32::System::Com::StructuredStorage::{
@@ -332,12 +371,12 @@ mod win {
     use crate::audio_codec::{OPUS_CHANNELS, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE};
     use crate::audio_io::push_captured_samples;
 
-    struct ComInitGuard {
+    pub(crate) struct ComInitGuard {
         should_uninit: bool,
     }
 
     impl ComInitGuard {
-        fn init_multithreaded() -> Self {
+        pub(crate) fn init_multithreaded() -> Self {
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             Self {
                 should_uninit: hr == S_OK || hr == S_FALSE,
@@ -396,7 +435,7 @@ mod win {
         }
     }
 
-    fn build_process_snapshot_map() -> HashMap<u32, (u32, String)> {
+    pub(crate) fn build_process_snapshot_map() -> HashMap<u32, (u32, String)> {
         let mut map = HashMap::new();
         let Ok(raw_snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
             return map;
@@ -455,7 +494,7 @@ mod win {
         (!file_name.is_empty()).then(|| file_name.to_owned())
     }
 
-    fn list_active_audio_session_pids() -> Vec<u32> {
+    pub(crate) fn list_active_audio_session_pids() -> Vec<u32> {
         let mut pids = Vec::new();
         let Ok(enumerator): windows_core::Result<IMMDeviceEnumerator> =
             (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
@@ -739,6 +778,17 @@ mod win {
 
     impl ProcessAudioCapture {
         pub fn start(target_pid: u32, frame_tx: SyncSender<Vec<f32>>) -> Result<Self, MediaError> {
+            Self::start_with_mode(target_pid, true, frame_tx)
+        }
+
+        /// Inicia loopback WASAPI por processo. `include_tree = true` captura a
+        /// árvore do PID alvo (modo app isolado); `false` captura tudo EXCETO a
+        /// árvore do PID (fast path do áudio de sistema seletivo).
+        pub fn start_with_mode(
+            target_pid: u32,
+            include_tree: bool,
+            frame_tx: SyncSender<Vec<f32>>,
+        ) -> Result<Self, MediaError> {
             if target_pid == 0 {
                 return Err(MediaError::AudioIo(
                     "PID inválido (0) para captura de áudio por aplicativo".into(),
@@ -757,6 +807,7 @@ mod win {
                 .spawn(move || {
                     run_process_loopback_worker(
                         target_pid,
+                        include_tree,
                         frame_tx,
                         worker_stop_flag,
                         worker_stop_event,
@@ -801,6 +852,7 @@ mod win {
 
     fn run_process_loopback_worker(
         target_pid: u32,
+        include_tree: bool,
         frame_tx: SyncSender<Vec<f32>>,
         stop_flag: Arc<AtomicBool>,
         stop_event: Arc<SafeEventHandle>,
@@ -834,7 +886,11 @@ mod win {
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                     TargetProcessId: target_pid,
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                    ProcessLoopbackMode: if include_tree {
+                        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                    } else {
+                        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                    },
                 },
             },
         };

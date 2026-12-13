@@ -115,8 +115,9 @@ impl AudioPlayer {
             .peers
             .entry(peer_id.to_owned())
             .or_insert_with(|| PeerPlaybackState {
-                volume: 1.0,
-                muted: false,
+                // Paridade com o Electron: peers novos começam mutados a 50%.
+                volume: 0.5,
+                muted: true,
                 samples: VecDeque::with_capacity(MAX_PLAYBACK_QUEUE_SAMPLES),
             });
 
@@ -143,10 +144,11 @@ impl AudioPlayer {
                     .peers
                     .entry(peer_id.to_owned())
                     .or_insert_with(|| PeerPlaybackState {
-                        volume: 1.0,
-                        muted: false,
+                        volume: 0.5,
+                        muted: true,
                         samples: VecDeque::new(),
                     });
+            // Headroom até 1.5 (boost); a UI limita o slider a 1.0.
             entry.volume = volume.clamp(0.0, 1.5);
         }
     }
@@ -158,8 +160,8 @@ impl AudioPlayer {
                     .peers
                     .entry(peer_id.to_owned())
                     .or_insert_with(|| PeerPlaybackState {
-                        volume: 1.0,
-                        muted: false,
+                        volume: 0.5,
+                        muted: true,
                         samples: VecDeque::new(),
                     });
             entry.muted = muted;

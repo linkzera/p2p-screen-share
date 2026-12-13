@@ -2,6 +2,7 @@ pub mod encoding;
 pub mod peer_manager;
 pub mod signaling;
 pub mod stun;
+pub mod turn;
 
 use std::sync::Arc;
 
@@ -15,6 +16,8 @@ pub use signaling::{
     compute_reconnect_delay_ms, SignalingClient, SignalingClientConfig, SignalingClientHandle,
     SignalingEvent,
 };
+pub use stun::{parse_stun_servers_from_env, parse_turn_servers_from_env};
+pub use turn::{BufferedDatagram, TurnError, TurnMedia, TurnSession};
 
 /// H.264 Annex-B encoded video frame ready for zero-copy fan-out across peers.
 #[derive(Debug, Clone)]

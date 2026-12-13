@@ -21,7 +21,12 @@ use salinha_rtc::{
 };
 use tokio::sync::mpsc;
 
+use crate::config::{load_peer_audio_map, save_peer_audio_map};
 use crate::diagnostics::DiagnosticsLog;
+use crate::peer_audio::{
+    clamp_volume, resolve_peer_audio_setting, set_peer_volume, toggle_peer_mute,
+    upsert_saved_peer_audio_setting, PeerAudioSetting, PeerAudioSettingsMap,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -147,6 +152,10 @@ impl SessionController {
 
     pub fn send(&self, cmd: SessionCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn command_sender(&self) -> mpsc::UnboundedSender<SessionCommand> {
+        self.cmd_tx.clone()
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
@@ -334,6 +343,10 @@ async fn run_session_loop(
     let mut audio_decoders: HashMap<String, OpusAudioDecoder> = HashMap::new();
     let mut hidden_peers: HashSet<String> = HashSet::new();
     let mut peer_frames: HashMap<String, Arc<Mutex<Option<SharedVideoFrame>>>> = HashMap::new();
+    // Override de áudio da sessão atual (por peer_id). Precedência sobre o mapa
+    // salvo por nome; peers novos sempre começam mutados (paridade Electron).
+    let mut session_audio: HashMap<String, PeerAudioSetting> = HashMap::new();
+    let mut saved_audio: PeerAudioSettingsMap = load_peer_audio_map();
 
     let local_preview_slot = {
         let guard = snapshot.lock().unwrap();
@@ -361,6 +374,7 @@ async fn run_session_loop(
                         audio_decoders.clear();
                         hidden_peers.clear();
                         peer_frames.clear();
+                        session_audio.clear();
 
                         if let Some(prev) = sig_handle.take() {
                             prev.disconnect();
@@ -415,6 +429,7 @@ async fn run_session_loop(
                         audio_decoders.clear();
                         hidden_peers.clear();
                         peer_frames.clear();
+                        session_audio.clear();
                         if let Ok(mut preview) = local_preview_slot.lock() {
                             *preview = None;
                         }
@@ -521,17 +536,58 @@ async fn run_session_loop(
                         egui_ctx.request_repaint();
                     }
                     Some(SessionCommand::SetPeerAudio { peer_id, muted, volume }) => {
+                        // Estado autoritativo: resolve o atual e distingue a intenção.
+                        // Volume diferente do atual = movimento do slider (volume > 0 desmuta);
+                        // volume igual = botão de mute (aplica regra 0 -> 50% ao desmutar).
+                        let display_name = snapshot
+                            .lock()
+                            .ok()
+                            .and_then(|s| {
+                                s.peers
+                                    .iter()
+                                    .find(|p| p.peer_id == peer_id)
+                                    .map(|p| p.display_name.clone())
+                            })
+                            .unwrap_or_default();
+                        let current = resolve_peer_audio_setting(
+                            &session_audio,
+                            &saved_audio,
+                            &peer_id,
+                            &display_name,
+                        );
+                        let next = if (clamp_volume(volume) - current.volume).abs()
+                            > f32::EPSILON
+                        {
+                            set_peer_volume(current, volume)
+                        } else if muted == current.muted {
+                            current
+                        } else {
+                            // Botão de mute: equivale ao toggle (inclui regra 0 -> 50%).
+                            toggle_peer_mute(current)
+                        };
+                        if next != current || !session_audio.contains_key(&peer_id) {
+                            session_audio.insert(peer_id.clone(), next);
+                            if !display_name.is_empty() {
+                                upsert_saved_peer_audio_setting(
+                                    &mut saved_audio,
+                                    &display_name,
+                                    next,
+                                );
+                                save_peer_audio_map(&saved_audio);
+                            }
+                        }
                         if let Some(player) = audio_player.as_ref() {
-                            player.set_peer_muted(&peer_id, muted);
-                            player.set_peer_volume(&peer_id, volume);
+                            player.set_peer_muted(&peer_id, next.muted);
+                            player.set_peer_volume(&peer_id, next.volume);
                         }
                         {
                             let mut s = snapshot.lock().unwrap();
                             if let Some(p) = s.peers.iter_mut().find(|p| p.peer_id == peer_id) {
-                                p.muted = muted;
-                                p.volume = volume;
+                                p.muted = next.muted;
+                                p.volume = next.volume;
                             }
                         }
+                        egui_ctx.request_repaint();
                     }
                     Some(SessionCommand::Shutdown) | None => {
                         if let Some(worker) = stream_worker.take() {
@@ -645,13 +701,24 @@ async fn run_session_loop(
                                         .entry(p.peer_id.clone())
                                         .or_insert_with(|| Arc::new(Mutex::new(None)))
                                         .clone();
+                                    let setting = resolve_peer_audio_setting(
+                                        &session_audio,
+                                        &saved_audio,
+                                        &p.peer_id,
+                                        &p.display_name,
+                                    );
+                                    session_audio.insert(p.peer_id.clone(), setting);
+                                    if let Some(player) = audio_player.as_ref() {
+                                        player.set_peer_muted(&p.peer_id, setting.muted);
+                                        player.set_peer_volume(&p.peer_id, setting.volume);
+                                    }
                                     views.push(RemotePeerView {
                                         peer_id: p.peer_id.clone(),
                                         display_name: p.display_name.clone(),
                                         is_streaming: p.is_streaming,
                                         hidden: hidden_peers.contains(&p.peer_id),
-                                        muted: false,
-                                        volume: 1.0,
+                                        muted: setting.muted,
+                                        volume: setting.volume,
                                         stats: InboundVideoStats::default(),
                                         frame_slot: slot,
                                     });
@@ -674,13 +741,24 @@ async fn run_session_loop(
                                 {
                                     let mut s = snapshot.lock().unwrap();
                                     if !s.peers.iter().any(|p| p.peer_id == peer.peer_id) {
+                                        let setting = resolve_peer_audio_setting(
+                                            &session_audio,
+                                            &saved_audio,
+                                            &peer.peer_id,
+                                            &peer.display_name,
+                                        );
+                                        session_audio.insert(peer.peer_id.clone(), setting);
+                                        if let Some(player) = audio_player.as_ref() {
+                                            player.set_peer_muted(&peer.peer_id, setting.muted);
+                                            player.set_peer_volume(&peer.peer_id, setting.volume);
+                                        }
                                         s.peers.push(RemotePeerView {
                                             peer_id: peer.peer_id.clone(),
                                             display_name: peer.display_name.clone(),
                                             is_streaming: peer.is_streaming,
                                             hidden: hidden_peers.contains(&peer.peer_id),
-                                            muted: false,
-                                            volume: 1.0,
+                                            muted: setting.muted,
+                                            volume: setting.volume,
                                             stats: InboundVideoStats::default(),
                                             frame_slot: slot,
                                         });
@@ -698,6 +776,7 @@ async fn run_session_loop(
                                 audio_decoders.remove(peer_id);
                                 hidden_peers.remove(peer_id);
                                 peer_frames.remove(peer_id);
+                                session_audio.remove(peer_id);
                                 if let Some(player) = audio_player.as_ref() {
                                     player.remove_peer(peer_id);
                                 }

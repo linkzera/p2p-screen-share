@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod diagnostics;
+mod peer_audio;
 mod session;
 mod theme;
 

@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## Unreleased (v0.5.2)
+
+- **Paridade Electron no cliente Windows (Rust)**: lives remotas voltam a abrir mutadas (50% ao desmutar), com preferência de volume/mute lembrada por participante; botão de tela cheia por tile e mini-janela PiP flutuante sempre no topo; áudio do sistema com exclusão automática de eco (Discord/Vesktop/BetterDiscord/Salinha) via fast path/mixer mode WASAPI.
+- **TURN relay no cliente Rust**: suporte a `turn:` sobre UDP/IPv4 com credenciais long-term (`SALINHA_ICE_SERVERS`/`VITE_ICE_SERVERS` em runtime, mesmo JSON do Electron), com permission/channel-bind, refresh de alocação e fallback gracioso sem relay. `turns:` (TLS/TCP) e TURN só-IPv6 permanecem sem suporte.
+- _Nota:_ sem `VITE_ICE_SERVERS` com TURN, NAT simétrico/CGNAT continua sem travessia no cliente nativo (igual ao Electron sem TURN).
+
 ## v0.5.1
 
 - **Correção de conexão `wss://` no cliente Rust**: habilitado o provedor criptográfico `ring` (+ `tls12`) no `rustls` antes de abrir o WebSocket de sinalização, corrigindo o travamento em *"Conectando ao servidor…"* ao conectar em servidores públicos HTTPS/WSS (ex.: Render/Cloudflare).

@@ -1,7 +1,13 @@
 use std::collections::HashSet;
 
-pub const ECHO_EXCLUDED_APP_TOKENS: &[&str] =
-    &["discord", "vesktop", "salinha", "vesalinha", "@p2pdesktop"];
+pub const ECHO_EXCLUDED_APP_TOKENS: &[&str] = &[
+    "discord",
+    "betterdiscord",
+    "vesktop",
+    "salinha",
+    "vesalinha",
+    "@p2pdesktop",
+];
 
 const GENERIC_BINARIES: &[&str] = &["electron", "chromium", "chrome", "exe"];
 
@@ -193,6 +199,18 @@ mod tests {
         }));
         assert!(is_echo_excluded_app(&ExcludedAppCandidate {
             binary: Some("/usr/bin/salinha-p2p"),
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn excludes_betterdiscord_installer_and_runtime_names() {
+        assert!(is_echo_excluded_app(&ExcludedAppCandidate {
+            binary: Some(r"C:\Users\user\AppData\Local\BetterDiscord\BetterDiscord.exe"),
+            ..Default::default()
+        }));
+        assert!(is_echo_excluded_app(&ExcludedAppCandidate {
+            app_name: Some("BetterDiscord"),
             ..Default::default()
         }));
     }

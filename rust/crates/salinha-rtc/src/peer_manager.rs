@@ -16,7 +16,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::{stun, EncodedAudioFrame, EncodedVideoFrame, InboundVideoStats};
+use crate::{stun, turn::TurnSession, EncodedAudioFrame, EncodedVideoFrame, InboundVideoStats};
 
 static CRYPTO_INIT: Once = Once::new();
 
@@ -376,7 +376,7 @@ fn build_rtc_instance(now: Instant) -> Rtc {
 
 async fn bind_and_add_local_candidates(
     rtc: &mut Rtc,
-) -> Result<(UdpSocket, Option<IpAddr>), RtcError> {
+) -> Result<(UdpSocket, Option<IpAddr>, Option<TurnSession>), RtcError> {
     let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?;
     let port = socket.local_addr()?.port();
 
@@ -418,7 +418,137 @@ async fn bind_and_add_local_candidates(
         }
     }
 
-    Ok((socket, primary_local_ip))
+    // TURN relay (paridade com o Electron via VITE_ICE_SERVERS): tenta alocar
+    // um endereço relayed; falha é não-fatal (segue com host/srflx).
+    // Suportado: `turn:` sobre UDP. `turns:` (TLS) e TCP são ignorados.
+    let mut turn = None;
+    if let Some(config) = stun::parse_turn_servers_from_env().first() {
+        let mut buffered = Vec::new();
+        match TurnSession::establish(&socket, config, &mut buffered).await {
+            Ok(session) => {
+                let relayed = session.relayed_addr();
+                let base = SocketAddr::new(
+                    primary_local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    port,
+                );
+                match Candidate::relayed(relayed, base, "udp") {
+                    Ok(candidate) => {
+                        rtc.add_local_candidate(candidate);
+                        debug!("[rtc] candidato relayed {relayed} adicionado");
+                        turn = Some(session);
+                    }
+                    Err(err) => {
+                        warn!("[rtc] candidato relayed inválido: {err:?}");
+                    }
+                }
+            }
+            Err(err) => {
+                warn!("[rtc] TURN indisponível, seguindo sem relay: {err}");
+            }
+        }
+        // Reprocessa o que chegou durante o handshake (normalmente nada, pois
+        // nenhum candidato foi trocado ainda; por segurança, não descarta).
+        if !buffered.is_empty() {
+            let local_socket_addr = socket.local_addr()?;
+            if let Some(session) = turn.as_ref() {
+                let _ = feed_buffered(
+                    &mut *rtc,
+                    session,
+                    &mut buffered,
+                    local_socket_addr,
+                    primary_local_ip,
+                );
+            } else {
+                for (from, bytes) in buffered.drain(..) {
+                    let dest = normalize_local_dest(local_socket_addr, primary_local_ip, from);
+                    if let Ok(receive) = Receive::new(Protocol::Udp, from, dest, &bytes) {
+                        let _ = rtc.handle_input(Input::Receive(Instant::now(), receive));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((socket, primary_local_ip, turn))
+}
+
+/// Reprocessa datagramas amortecidos durante operações de controle TURN:
+/// mídia relayed vai ao str0m com destino no endereço relayed; o resto segue
+/// o caminho direto normal.
+fn feed_buffered(
+    rtc: &mut Rtc,
+    turn: &TurnSession,
+    buffered: &mut Vec<crate::turn::BufferedDatagram>,
+    local_socket_addr: SocketAddr,
+    primary_local_ip: Option<IpAddr>,
+) -> Result<(), RtcError> {
+    for (from, bytes) in buffered.drain(..) {
+        if from == turn.server_addr() {
+            if let Some(media) = turn.handle_incoming(from, &bytes) {
+                if let Ok(receive) = Receive::new(
+                    Protocol::Udp,
+                    media.peer,
+                    turn.relayed_addr(),
+                    &media.payload,
+                ) {
+                    rtc.handle_input(Input::Receive(Instant::now(), receive))?;
+                }
+            }
+            continue;
+        }
+        let dest = normalize_local_dest(local_socket_addr, primary_local_ip, from);
+        if let Ok(receive) = Receive::new(Protocol::Udp, from, dest, &bytes) {
+            rtc.handle_input(Input::Receive(Instant::now(), receive))?;
+        }
+    }
+    Ok(())
+}
+
+/// Envia um `Transmit` do str0m: via TURN quando a origem é o endereço
+/// relayed, direto via UDP caso contrário.
+/// Nota: as operações de controle (permission/bind/refresh) rodam inline na
+/// task da sessão e podem estolá-la por até ~1,5 s em rede adversa; o buffer
+/// evita perda de mídia, à custa de picos de latência. Alternativa futura:
+/// task de controle dedicada (exige socket compartilhável entre tasks).
+async fn send_transmit(
+    rtc: &mut Rtc,
+    socket: &UdpSocket,
+    turn: &mut Option<TurnSession>,
+    transmit: &str0m::net::Transmit,
+    local_socket_addr: SocketAddr,
+    primary_local_ip: Option<IpAddr>,
+) -> Result<(), RtcError> {
+    if let Some(session) = turn.as_mut() {
+        if session.is_relayed_source(&transmit.source) {
+            let mut buffered = Vec::new();
+            if let Err(err) = session
+                .send_to(
+                    socket,
+                    &transmit.destination,
+                    &transmit.contents,
+                    &mut buffered,
+                )
+                .await
+            {
+                warn!("[rtc] envio via TURN falhou: {err}");
+            }
+            feed_buffered(
+                rtc,
+                session,
+                &mut buffered,
+                local_socket_addr,
+                primary_local_ip,
+            )?;
+            return Ok(());
+        }
+    }
+    if let Err(err) = socket
+        .send_to(&transmit.contents, transmit.destination)
+        .await
+    {
+        debug!("[rtc] udp send_to {} failed: {err}", transmit.destination);
+    }
+    Ok(())
 }
 
 async fn run_outbound_session(
@@ -429,7 +559,7 @@ async fn run_outbound_session(
     event_tx: mpsc::Sender<RtcEvent>,
 ) -> Result<(), RtcError> {
     let mut rtc = build_rtc_instance(Instant::now());
-    let (socket, primary_local_ip) = bind_and_add_local_candidates(&mut rtc).await?;
+    let (socket, primary_local_ip, mut turn) = bind_and_add_local_candidates(&mut rtc).await?;
     let local_socket_addr = socket.local_addr()?;
 
     let mut change = rtc.sdp_api();
@@ -458,9 +588,13 @@ async fn run_outbound_session(
     let mut buf = vec![0_u8; 2048];
 
     loop {
+        let turn_deadline = turn.as_ref().and_then(|s| s.refresh_deadline());
         let next_timeout = drain_rtc_outputs(
             &mut rtc,
             &socket,
+            &mut turn,
+            local_socket_addr,
+            primary_local_ip,
             &target_peer_id,
             true,
             &mut connected_emitted,
@@ -486,6 +620,21 @@ async fn run_outbound_session(
             recv = socket.recv_from(&mut buf) => {
                 match recv {
                     Ok((len, source)) => {
+                        if let Some(session) = turn.as_ref() {
+                            if source == session.server_addr() {
+                                if let Some(media) = session.handle_incoming(source, &buf[..len]) {
+                                    if let Ok(receive) = Receive::new(
+                                        Protocol::Udp,
+                                        media.peer,
+                                        session.relayed_addr(),
+                                        &media.payload,
+                                    ) {
+                                        rtc.handle_input(Input::Receive(Instant::now(), receive))?;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                         let dest = normalize_local_dest(local_socket_addr, primary_local_ip, source);
                         if let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &buf[..len]) {
                             rtc.handle_input(Input::Receive(Instant::now(), receive))?;
@@ -494,6 +643,25 @@ async fn run_outbound_session(
                     Err(err) => {
                         debug!("[rtc-outbound] udp recv error: {err}");
                     }
+                }
+            }
+            _ = async {
+                if let Some(deadline) = turn_deadline {
+                    tokio::time::sleep_until(deadline.into()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if let Some(session) = turn.as_mut() {
+                    let mut buffered = Vec::new();
+                    session.refresh_if_due(&socket, &mut buffered).await;
+                    feed_buffered(
+                        &mut rtc,
+                        session,
+                        &mut buffered,
+                        local_socket_addr,
+                        primary_local_ip,
+                    )?;
                 }
             }
             cmd = cmd_rx.recv() => {
@@ -509,6 +677,30 @@ async fn run_outbound_session(
                     }
                     Some(PeerCmd::AddRemoteCandidate(cand)) => {
                         add_remote_candidate_safe(&mut rtc, &cand);
+                        // TURN: instala permission proativa para o IP do candidato
+                        // remoto, senão o servidor descarta checks/mídia de entrada
+                        // até o nosso primeiro envio via relay.
+                        if let Some(session) = turn.as_mut() {
+                            if let Ok(parsed) = Candidate::from_sdp_string(cand.candidate.trim())
+                            {
+                                let mut buffered = Vec::new();
+                                if let Err(err) = session
+                                    .ensure_permission(&socket, parsed.addr().ip(), &mut buffered)
+                                    .await
+                                {
+                                    debug!("[rtc] permission TURN proativa falhou: {err}");
+                                }
+                                if let Err(err) = feed_buffered(
+                                    &mut rtc,
+                                    session,
+                                    &mut buffered,
+                                    local_socket_addr,
+                                    primary_local_ip,
+                                ) {
+                                    debug!("[rtc] feed buffered TURN falhou: {err:?}");
+                                }
+                            }
+                        }
                     }
                     Some(PeerCmd::SetPaused(p)) => {
                         paused = p;
@@ -576,7 +768,7 @@ async fn run_inbound_session(
     event_tx: mpsc::Sender<RtcEvent>,
 ) -> Result<(), RtcError> {
     let mut rtc = build_rtc_instance(Instant::now());
-    let (socket, primary_local_ip) = bind_and_add_local_candidates(&mut rtc).await?;
+    let (socket, primary_local_ip, mut turn) = bind_and_add_local_candidates(&mut rtc).await?;
     let local_socket_addr = socket.local_addr()?;
 
     let offer =
@@ -599,9 +791,13 @@ async fn run_inbound_session(
     let mut buf = vec![0_u8; 2048];
 
     loop {
+        let turn_deadline = turn.as_ref().and_then(|s| s.refresh_deadline());
         let next_timeout = drain_rtc_outputs(
             &mut rtc,
             &socket,
+            &mut turn,
+            local_socket_addr,
+            primary_local_ip,
             &stream_peer_id,
             false,
             &mut connected_emitted,
@@ -627,6 +823,21 @@ async fn run_inbound_session(
             recv = socket.recv_from(&mut buf) => {
                 match recv {
                     Ok((len, source)) => {
+                        if let Some(session) = turn.as_ref() {
+                            if source == session.server_addr() {
+                                if let Some(media) = session.handle_incoming(source, &buf[..len]) {
+                                    if let Ok(receive) = Receive::new(
+                                        Protocol::Udp,
+                                        media.peer,
+                                        session.relayed_addr(),
+                                        &media.payload,
+                                    ) {
+                                        rtc.handle_input(Input::Receive(Instant::now(), receive))?;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                         let dest = normalize_local_dest(local_socket_addr, primary_local_ip, source);
                         if let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &buf[..len]) {
                             rtc.handle_input(Input::Receive(Instant::now(), receive))?;
@@ -637,10 +848,50 @@ async fn run_inbound_session(
                     }
                 }
             }
+            _ = async {
+                if let Some(deadline) = turn_deadline {
+                    tokio::time::sleep_until(deadline.into()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if let Some(session) = turn.as_mut() {
+                    let mut buffered = Vec::new();
+                    session.refresh_if_due(&socket, &mut buffered).await;
+                    feed_buffered(
+                        &mut rtc,
+                        session,
+                        &mut buffered,
+                        local_socket_addr,
+                        primary_local_ip,
+                    )?;
+                }
+            }
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(PeerCmd::AddRemoteCandidate(cand)) => {
                         add_remote_candidate_safe(&mut rtc, &cand);
+                        if let Some(session) = turn.as_mut() {
+                            if let Ok(parsed) = Candidate::from_sdp_string(cand.candidate.trim())
+                            {
+                                let mut buffered = Vec::new();
+                                if let Err(err) = session
+                                    .ensure_permission(&socket, parsed.addr().ip(), &mut buffered)
+                                    .await
+                                {
+                                    debug!("[rtc] permission TURN proativa falhou: {err}");
+                                }
+                                if let Err(err) = feed_buffered(
+                                    &mut rtc,
+                                    session,
+                                    &mut buffered,
+                                    local_socket_addr,
+                                    primary_local_ip,
+                                ) {
+                                    debug!("[rtc] feed buffered TURN falhou: {err:?}");
+                                }
+                            }
+                        }
                     }
                     Some(PeerCmd::Close) | None => {
                         rtc.disconnect();
@@ -674,9 +925,13 @@ struct InboundStatsTracker {
     video_mid: Option<Mid>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drain_rtc_outputs(
     rtc: &mut Rtc,
     socket: &UdpSocket,
+    turn: &mut Option<TurnSession>,
+    local_socket_addr: SocketAddr,
+    primary_local_ip: Option<IpAddr>,
     peer_id: &str,
     outbound: bool,
     connected_emitted: &mut bool,
@@ -687,12 +942,15 @@ async fn drain_rtc_outputs(
         match rtc.poll_output()? {
             Output::Timeout(t) => return Ok(t),
             Output::Transmit(transmit) => {
-                if let Err(err) = socket
-                    .send_to(&transmit.contents, transmit.destination)
-                    .await
-                {
-                    debug!("[rtc] udp send_to {} failed: {err}", transmit.destination);
-                }
+                send_transmit(
+                    &mut *rtc,
+                    socket,
+                    &mut *turn,
+                    &transmit,
+                    local_socket_addr,
+                    primary_local_ip,
+                )
+                .await?;
             }
             Output::Event(ev) => match ev {
                 Event::Connected => {

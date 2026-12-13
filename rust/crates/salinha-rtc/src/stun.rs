@@ -26,11 +26,6 @@ enum IceUrls {
     Many(Vec<String>),
 }
 
-#[derive(Deserialize)]
-struct IceServerEntry {
-    urls: IceUrls,
-}
-
 fn normalize_stun_url(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
     let rest = trimmed
@@ -85,6 +80,112 @@ pub fn parse_stun_servers_from_json(raw: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[derive(Deserialize)]
+struct IceServerEntry {
+    urls: IceUrls,
+    username: Option<String>,
+    credential: Option<String>,
+}
+
+/// Configuração de servidor TURN extraída do mesmo JSON de ICE Servers
+/// usado pelo Electron (`[{ urls, username, credential }]`).
+/// `turns:` (TLS/TCP) não é suportado pelo cliente nativo e é ignorado
+/// com log — somente `turn:` sobre UDP é utilizado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnServerConfig {
+    pub urls: Vec<String>,
+    pub username: String,
+    pub credential: String,
+}
+
+fn normalize_turn_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    let rest = trimmed
+        .strip_prefix("turn:")?
+        .trim_start_matches('/')
+        .trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let host_port = rest.split('?').next().unwrap_or(rest).trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    if host_port.starts_with('[') {
+        if host_port.contains("]:") {
+            Some(host_port.to_owned())
+        } else {
+            Some(format!("{host_port}:3478"))
+        }
+    } else if host_port.contains(':') {
+        Some(host_port.to_owned())
+    } else {
+        Some(format!("{host_port}:3478"))
+    }
+}
+
+/// Extrai somente entradas TURN com credenciais do JSON de ICE Servers.
+/// URLs `stun:`/`stuns:`/`turns:` são ignoradas aqui (stun é tratado à parte).
+pub fn parse_turn_servers_from_json(raw: &str) -> Vec<TurnServerConfig> {
+    let Ok(entries) = serde_json::from_str::<Vec<IceServerEntry>>(raw.trim()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let username = entry.username.unwrap_or_default().trim().to_owned();
+        let credential = entry.credential.unwrap_or_default();
+        if username.is_empty() || credential.is_empty() {
+            continue;
+        }
+        let mut urls = Vec::new();
+        let push_url = |list: &mut Vec<String>, u: &str| {
+            if let Some(norm) = normalize_turn_url(u) {
+                if !list.contains(&norm) {
+                    list.push(norm);
+                }
+            }
+        };
+        match entry.urls {
+            IceUrls::One(u) => push_url(&mut urls, &u),
+            IceUrls::Many(list) => {
+                for u in &list {
+                    push_url(&mut urls, u);
+                }
+            }
+        }
+        if urls.is_empty() {
+            continue;
+        }
+        out.push(TurnServerConfig {
+            urls,
+            username,
+            credential,
+        });
+    }
+    out
+}
+
+pub fn parse_turn_servers_from_env() -> Vec<TurnServerConfig> {
+    let mut servers = Vec::new();
+    for var in ["SALINHA_ICE_SERVERS", "VITE_ICE_SERVERS"] {
+        if let Ok(raw) = std::env::var(var) {
+            for s in parse_turn_servers_from_json(&raw) {
+                if !servers.contains(&s) {
+                    servers.push(s);
+                }
+            }
+        }
+    }
+    if let Some(compile_time) = option_env!("VITE_ICE_SERVERS") {
+        for s in parse_turn_servers_from_json(compile_time) {
+            if !servers.contains(&s) {
+                servers.push(s);
+            }
+        }
+    }
+    servers
 }
 
 pub fn parse_stun_servers_from_env() -> Vec<String> {
@@ -364,5 +465,28 @@ mod tests {
             ]
         );
         assert!(parse_stun_servers_from_json("not-json").is_empty());
+    }
+
+    #[test]
+    fn parses_turn_servers_with_credentials_and_skips_incomplete_entries() {
+        let json = r#"[
+            {"urls": "stun:stun.example.com"},
+            {"urls": ["turn:relay.example.com", "turns:relay.example.com:5349", "turn:relay2.example.com:3478?transport=udp"],
+             "username": "user1", "credential": "pass1"},
+            {"urls": "turn:nocreds.example.com:3478"},
+            {"urls": "turn:nouser.example.com:3478", "credential": "x"}
+        ]"#;
+        assert_eq!(
+            parse_turn_servers_from_json(json),
+            vec![TurnServerConfig {
+                urls: vec![
+                    "relay.example.com:3478".to_owned(),
+                    "relay2.example.com:3478".to_owned(),
+                ],
+                username: "user1".to_owned(),
+                credential: "pass1".to_owned(),
+            }]
+        );
+        assert!(parse_turn_servers_from_json("not-json").is_empty());
     }
 }

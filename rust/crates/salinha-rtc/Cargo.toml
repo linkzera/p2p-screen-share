@@ -6,11 +6,13 @@ license.workspace = true
 
 [dependencies]
 futures-util.workspace = true
+hmac = "0.13"
 rand.workspace = true
 rustls.workspace = true
 salinha-protocol = { path = "../salinha-protocol" }
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.11"
 str0m.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -90,7 +90,7 @@ Sem elas, a captura de áudio fica indisponível (só vídeo). Se você instalou
 
 **Sala sumiu após reiniciar o servidor.** As salas vivem apenas em memória: reiniciar o servidor as zera. Os clientes reconectam automaticamente e recriam a sala pelo código (com a senha, se houver).
 
-**Windows: áudio isolado indisponível.** Requer Windows 10 build 19041+ / 11. Em builds anteriores, o app cai para o áudio do sistema inteiro via loopback do Electron.
+**Windows: áudio isolado indisponível.** Requer Windows 10 build 19041+ / 11. Em builds anteriores, o app cai para o áudio do sistema inteiro via loopback do endpoint (sem exclusão automática de eco).
 
 **AppImage não acha ferramentas de áudio do host.** O app limpa `LD_LIBRARY_PATH` injetado pelo AppImage antes de chamar `pactl`/`pw-record`; se mesmo assim falhar, rode com `SALINHA_DISABLE_HW_ACCEL=1` e use “Copiar diagnóstico” na tela inicial para anexar os logs recentes ao reportar o problema.
 

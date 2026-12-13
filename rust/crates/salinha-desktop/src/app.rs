@@ -47,6 +47,9 @@ pub struct SalinhaApp {
     audio_mode_touched: bool,
     show_local_preview: bool,
     focused_peer_id: Option<String>,
+    pip_peer_id: Option<String>,
+    pip_was_open: bool,
+    window_fullscreen: bool,
     toast: Option<ToastMessage>,
     session: SessionController,
     textures: HashMap<String, TextureSlot>,
@@ -85,6 +88,9 @@ impl SalinhaApp {
             audio_mode_touched: false,
             show_local_preview: true,
             focused_peer_id: None,
+            pip_peer_id: None,
+            pip_was_open: false,
+            window_fullscreen: false,
             toast: None,
             session,
             textures: HashMap::new(),
@@ -205,6 +211,9 @@ impl SalinhaApp {
                         if snap.room_code.is_some() {
                             if ui.add(theme::danger_button("Sair")).clicked() {
                                 self.focused_peer_id = None;
+                                self.pip_peer_id = None;
+                                self.pip_was_open = false;
+                                self.exit_fullscreen(ui.ctx());
                                 self.toast = None;
                                 self.textures.clear();
                                 self.session.send(SessionCommand::LeaveRoom);
@@ -740,6 +749,35 @@ impl SalinhaApp {
                                         };
                                     }
 
+                                    let fs_label = if self.window_fullscreen
+                                        && self.focused_peer_id.as_deref()
+                                            == Some(peer.peer_id.as_str())
+                                    {
+                                        "Sair da tela cheia"
+                                    } else {
+                                        "Tela cheia"
+                                    };
+                                    if ui.add(theme::secondary_button(fs_label)).clicked() {
+                                        self.toggle_fullscreen_for_peer(&peer.peer_id, ui.ctx());
+                                    }
+
+                                    let pip_label = if self.pip_peer_id.as_deref()
+                                        == Some(peer.peer_id.as_str())
+                                    {
+                                        "Fechar PiP"
+                                    } else {
+                                        "PiP"
+                                    };
+                                    if ui.add(theme::secondary_button(pip_label)).clicked() {
+                                        if self.pip_peer_id.as_deref()
+                                            == Some(peer.peer_id.as_str())
+                                        {
+                                            self.pip_peer_id = None;
+                                        } else {
+                                            self.pip_peer_id = Some(peer.peer_id.clone());
+                                        }
+                                    }
+
                                     let mute_label = if peer.muted { "Desmutar" } else { "Mutar" };
                                     if ui.add(theme::secondary_button(mute_label)).clicked() {
                                         self.session.send(SessionCommand::SetPeerAudio {
@@ -749,20 +787,25 @@ impl SalinhaApp {
                                         });
                                     }
 
-                                    let mut vol = peer.volume;
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut vol, 0.0..=1.5)
-                                                .show_value(false),
-                                        )
-                                        .changed()
-                                    {
+                                    let mut vol = peer.volume.clamp(0.0, 1.0);
+                                    let slider = egui::Slider::new(&mut vol, 0.0..=1.0)
+                                        .step_by(0.05)
+                                        .show_value(false);
+                                    if ui.add(slider).changed() {
                                         self.session.send(SessionCommand::SetPeerAudio {
                                             peer_id: peer.peer_id.clone(),
                                             muted: peer.muted,
                                             volume: vol,
                                         });
                                     }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}%",
+                                            (peer.volume.clamp(0.0, 1.0) * 100.0).round() as u32
+                                        ))
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                    );
                                 },
                             );
                         });
@@ -778,7 +821,7 @@ impl SalinhaApp {
                         );
                     });
                 } else {
-                    self.draw_video_slot(ui, &peer.peer_id, &peer.frame_slot);
+                    Self::draw_video_slot(&mut self.textures, ui, &peer.peer_id, &peer.frame_slot);
                 }
             });
     }
@@ -819,19 +862,116 @@ impl SalinhaApp {
                         });
                     });
 
-                self.draw_video_slot(ui, "__local_preview__", slot);
+                Self::draw_video_slot(&mut self.textures, ui, "__local_preview__", slot);
             });
     }
 
-    /// Uploads a new RGBA frame directly from the shared lock into the GPU texture ONLY when
+    fn toggle_fullscreen_for_peer(&mut self, peer_id: &str, ctx: &egui::Context) {
+        let active = self.window_fullscreen && self.focused_peer_id.as_deref() == Some(peer_id);
+        if active {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.window_fullscreen = false;
+        } else {
+            self.focused_peer_id = Some(peer_id.to_owned());
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            self.window_fullscreen = true;
+        }
+    }
+
+    fn exit_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.window_fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.window_fullscreen = false;
+        }
+    }
+
+    /// Mini-janela flutuante (PiP) sempre no topo com o stream do peer.
+    /// Equivalente nativo do PiP do browser: viewport secundária `always_on_top`.
+    fn render_pip_viewport(&mut self, ctx: &egui::Context, snap: &SessionSnapshot) {
+        let Some(pip_id) = self.pip_peer_id.clone() else {
+            self.pip_was_open = false;
+            return;
+        };
+        let Some(peer) = snap.peers.iter().find(|p| p.peer_id == pip_id) else {
+            // Peer saiu da sala: fecha o PiP sozinho e descarta a textura.
+            self.pip_peer_id = None;
+            self.pip_was_open = false;
+            self.textures.remove(&pip_id);
+            return;
+        };
+        if !peer.is_streaming {
+            // Sem viewport nova enquanto o peer não transmite: a janela do SO
+            // fecha por falta de viewport, mas o PiP reabre sozinho quando o
+            // stream voltar (comportamento intencional de "seguir" o peer).
+            return;
+        }
+
+        let mut still_open = false;
+        let mut close_requested = false;
+        let peer_id = peer.peer_id.clone();
+        let display_name = peer.display_name.clone();
+        let muted = peer.muted;
+        let volume = peer.volume;
+        let frame_slot = Arc::clone(&peer.frame_slot);
+        let cmd_tx = self.session.command_sender();
+        let textures = &mut self.textures;
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of(("salinha-pip", &pip_id)),
+            egui::ViewportBuilder::default()
+                .with_title(format!("PiP — {display_name}"))
+                .with_inner_size([480.0, 320.0])
+                .with_min_inner_size([240.0, 180.0])
+                .with_always_on_top()
+                .with_resizable(true),
+            |ui, _class| {
+                still_open = true;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&display_name)
+                            .size(13.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(theme::secondary_button("Fechar")).clicked() {
+                            close_requested = true;
+                        }
+                        let mute_label = if muted { "Desmutar" } else { "Mutar" };
+                        if ui.add(theme::secondary_button(mute_label)).clicked() {
+                            let _ = cmd_tx.send(SessionCommand::SetPeerAudio {
+                                peer_id: peer_id.clone(),
+                                muted: !muted,
+                                volume,
+                            });
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                Self::draw_video_slot(textures, ui, &peer_id, &frame_slot);
+            },
+        );
+
+        if close_requested {
+            self.pip_peer_id = None;
+            self.pip_was_open = false;
+        } else {
+            if self.pip_was_open && !still_open {
+                // Usuário fechou a janela do SO: desarma o PiP.
+                self.pip_peer_id = None;
+            }
+            self.pip_was_open = still_open;
+        }
+    }
     /// `revision` advances — zero `Vec<u8>` clones on the UI thread.
+    /// Função associada (sem `&mut self`) para reuso também na viewport do PiP.
     fn draw_video_slot(
-        &mut self,
+        textures: &mut HashMap<String, TextureSlot>,
         ui: &mut egui::Ui,
         key: &str,
         slot: &Arc<Mutex<Option<SharedVideoFrame>>>,
     ) {
-        let current_rev = self.textures.get(key).map(|t| t.revision).unwrap_or(0);
+        let current_rev = textures.get(key).map(|t| t.revision).unwrap_or(0);
         if let Ok(guard) = slot.lock() {
             if let Some(frame) = guard.as_ref() {
                 if frame.width > 0 && frame.height > 0 && frame.revision != current_rev {
@@ -839,7 +979,7 @@ impl SalinhaApp {
                         [frame.width as usize, frame.height as usize],
                         &frame.rgba,
                     );
-                    match self.textures.get_mut(key) {
+                    match textures.get_mut(key) {
                         Some(tex_slot) => {
                             tex_slot.handle.set(image, TextureOptions::LINEAR);
                             tex_slot.revision = frame.revision;
@@ -850,7 +990,7 @@ impl SalinhaApp {
                                 image,
                                 TextureOptions::LINEAR,
                             );
-                            self.textures.insert(
+                            textures.insert(
                                 key.to_owned(),
                                 TextureSlot {
                                     revision: frame.revision,
@@ -863,7 +1003,7 @@ impl SalinhaApp {
             }
         }
 
-        if let Some(tex_slot) = self.textures.get(key) {
+        if let Some(tex_slot) = textures.get(key) {
             let tex_size = tex_slot.handle.resolution_vec2();
             let avail = ui.available_size();
             let scale =
@@ -887,6 +1027,10 @@ impl SalinhaApp {
 impl eframe::App for SalinhaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.prune_toast(ui.ctx());
+        // Esc sai da tela cheia (sem afetar PiP ou outros controles).
+        if self.window_fullscreen && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.exit_fullscreen(ui.ctx());
+        }
         let snap = self.session.snapshot();
         self.render_topbar(ui, &snap);
         if snap.room_code.is_some() {
@@ -894,6 +1038,7 @@ impl eframe::App for SalinhaApp {
         } else {
             self.render_lobby(ui, &snap);
         }
+        self.render_pip_viewport(ui.ctx(), &snap);
     }
 }
 

@@ -4161,12 +4161,14 @@ name = "salinha-rtc"
 version = "0.5.1"
 dependencies = [
  "futures-util",
+ "hmac",
  "rand 0.9.5",
  "rustls",
  "salinha-protocol",
  "salinha-signaling",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "str0m",
  "thiserror 2.0.21",
  "tokio",
