@@ -16,7 +16,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::{EncodedAudioFrame, EncodedVideoFrame, InboundVideoStats};
+use crate::{stun, EncodedAudioFrame, EncodedVideoFrame, InboundVideoStats};
 
 static CRYPTO_INIT: Once = Once::new();
 
@@ -374,19 +374,26 @@ fn build_rtc_instance(now: Instant) -> Rtc {
         .build(now)
 }
 
-async fn bind_and_add_local_candidates(rtc: &mut Rtc) -> Result<UdpSocket, RtcError> {
+async fn bind_and_add_local_candidates(
+    rtc: &mut Rtc,
+) -> Result<(UdpSocket, Option<IpAddr>), RtcError> {
     let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?;
     let port = socket.local_addr()?.port();
 
-    let mut addrs = Vec::new();
+    let mut primary_local_ip = None;
     if let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if probe.connect("1.1.1.1:80").is_ok() {
             if let Ok(local) = probe.local_addr() {
                 if !local.ip().is_unspecified() && !local.ip().is_loopback() {
-                    addrs.push(SocketAddr::new(local.ip(), port));
+                    primary_local_ip = Some(local.ip());
                 }
             }
         }
+    }
+
+    let mut addrs = Vec::new();
+    if let Some(ip) = primary_local_ip {
+        addrs.push(SocketAddr::new(ip, port));
     }
     addrs.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
 
@@ -396,7 +403,22 @@ async fn bind_and_add_local_candidates(rtc: &mut Rtc) -> Result<UdpSocket, RtcEr
         }
     }
 
-    Ok(socket)
+    let stun_servers = stun::parse_stun_servers_from_env();
+    if let Some(public_addr) =
+        stun::discover_public_addr(&socket, &stun_servers, Duration::from_millis(600)).await
+    {
+        if !public_addr.ip().is_unspecified() && !public_addr.ip().is_loopback() {
+            let base = SocketAddr::new(
+                primary_local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                port,
+            );
+            if let Ok(candidate) = Candidate::server_reflexive(public_addr, base, "udp") {
+                rtc.add_local_candidate(candidate);
+            }
+        }
+    }
+
+    Ok((socket, primary_local_ip))
 }
 
 async fn run_outbound_session(
@@ -407,7 +429,7 @@ async fn run_outbound_session(
     event_tx: mpsc::Sender<RtcEvent>,
 ) -> Result<(), RtcError> {
     let mut rtc = build_rtc_instance(Instant::now());
-    let socket = bind_and_add_local_candidates(&mut rtc).await?;
+    let (socket, primary_local_ip) = bind_and_add_local_candidates(&mut rtc).await?;
     let local_socket_addr = socket.local_addr()?;
 
     let mut change = rtc.sdp_api();
@@ -464,7 +486,7 @@ async fn run_outbound_session(
             recv = socket.recv_from(&mut buf) => {
                 match recv {
                     Ok((len, source)) => {
-                        let dest = normalize_local_dest(local_socket_addr, source);
+                        let dest = normalize_local_dest(local_socket_addr, primary_local_ip, source);
                         if let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &buf[..len]) {
                             rtc.handle_input(Input::Receive(Instant::now(), receive))?;
                         }
@@ -554,7 +576,7 @@ async fn run_inbound_session(
     event_tx: mpsc::Sender<RtcEvent>,
 ) -> Result<(), RtcError> {
     let mut rtc = build_rtc_instance(Instant::now());
-    let socket = bind_and_add_local_candidates(&mut rtc).await?;
+    let (socket, primary_local_ip) = bind_and_add_local_candidates(&mut rtc).await?;
     let local_socket_addr = socket.local_addr()?;
 
     let offer =
@@ -605,7 +627,7 @@ async fn run_inbound_session(
             recv = socket.recv_from(&mut buf) => {
                 match recv {
                     Ok((len, source)) => {
-                        let dest = normalize_local_dest(local_socket_addr, source);
+                        let dest = normalize_local_dest(local_socket_addr, primary_local_ip, source);
                         if let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &buf[..len]) {
                             rtc.handle_input(Input::Receive(Instant::now(), receive))?;
                         }
@@ -816,10 +838,19 @@ fn add_remote_candidate_safe(rtc: &mut Rtc, payload: &IceCandidatePayload) {
     }
 }
 
-fn normalize_local_dest(bound: SocketAddr, source: SocketAddr) -> SocketAddr {
-    if bound.ip().is_unspecified() {
-        SocketAddr::new(source.ip(), bound.port())
-    } else {
+fn normalize_local_dest(
+    bound: SocketAddr,
+    primary_local_ip: Option<IpAddr>,
+    source: SocketAddr,
+) -> SocketAddr {
+    if !bound.ip().is_unspecified() {
         bound
+    } else if source.ip().is_loopback() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound.port())
+    } else {
+        SocketAddr::new(
+            primary_local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            bound.port(),
+        )
     }
 }

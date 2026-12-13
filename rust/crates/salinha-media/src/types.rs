@@ -34,10 +34,20 @@ pub struct VideoSource {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppAudioSource {
+    pub pid: u32,
+    pub app_name: String,
+    pub binary: Option<String>,
+    pub hwnds: Vec<usize>,
+    pub has_audio: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AudioCaptureMode {
     #[default]
     System,
+    App(u32),
     None,
 }
 

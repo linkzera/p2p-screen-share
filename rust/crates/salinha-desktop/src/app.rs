@@ -1,11 +1,15 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Margin, RichText, Shadow, Stroke, TextureHandle,
     TextureOptions, Vec2,
 };
-use salinha_media::{list_video_sources, AudioCaptureMode, SourceKind, VideoSource};
+use salinha_media::{
+    list_audio_apps, list_video_sources, supports_app_audio_isolation, AppAudioSource,
+    AudioCaptureMode, SourceKind, VideoSource,
+};
 use salinha_rtc::{InboundVideoStats, QualityPreset};
 
 use crate::config::{load_prefs, save_prefs, UserPrefs};
@@ -19,6 +23,13 @@ use crate::theme::{
     TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
 };
 
+const TOAST_DURATION: Duration = Duration::from_secs(3);
+
+struct ToastMessage {
+    text: String,
+    expires_at: Instant,
+}
+
 struct TextureSlot {
     revision: u64,
     handle: TextureHandle,
@@ -30,10 +41,13 @@ pub struct SalinhaApp {
     password_input: String,
     sources: Vec<VideoSource>,
     selected_source_id: String,
+    audio_apps: Vec<AppAudioSource>,
+    selected_audio_pid: Option<u32>,
     audio_mode: AudioCaptureMode,
+    audio_mode_touched: bool,
     show_local_preview: bool,
     focused_peer_id: Option<String>,
-    toast: Option<String>,
+    toast: Option<ToastMessage>,
     session: SessionController,
     textures: HashMap<String, TextureSlot>,
 }
@@ -45,6 +59,16 @@ impl SalinhaApp {
         let prefs = load_prefs();
         let sources = list_video_sources().unwrap_or_default();
         let selected_source_id = sources.first().map(|s| s.id.clone()).unwrap_or_default();
+        let audio_apps = if supports_app_audio_isolation() {
+            list_audio_apps()
+        } else {
+            Vec::new()
+        };
+        let selected_audio_pid = find_matching_audio_pid(&selected_source_id, &audio_apps);
+        let audio_mode = match selected_audio_pid {
+            Some(pid) => AudioCaptureMode::App(pid),
+            None => AudioCaptureMode::System,
+        };
 
         let room_input = prefs.last_room_code.clone();
         let session = SessionController::new(cc.egui_ctx.clone());
@@ -55,12 +79,31 @@ impl SalinhaApp {
             password_input: String::new(),
             sources,
             selected_source_id,
-            audio_mode: AudioCaptureMode::System,
+            audio_apps,
+            selected_audio_pid,
+            audio_mode,
+            audio_mode_touched: false,
             show_local_preview: true,
             focused_peer_id: None,
             toast: None,
             session,
             textures: HashMap::new(),
+        }
+    }
+
+    fn sync_audio_to_selected_source(&mut self) {
+        if !self.audio_mode_touched && supports_app_audio_isolation() {
+            if let Some(pid) = find_matching_audio_pid(&self.selected_source_id, &self.audio_apps) {
+                self.selected_audio_pid = Some(pid);
+                self.audio_mode = AudioCaptureMode::App(pid);
+            } else if self
+                .sources
+                .iter()
+                .find(|s| s.id == self.selected_source_id)
+                .is_some_and(|s| s.kind == SourceKind::Monitor)
+            {
+                self.audio_mode = AudioCaptureMode::System;
+            }
         }
     }
 
@@ -73,12 +116,45 @@ impl SalinhaApp {
                 .map(|s| s.id.clone())
                 .unwrap_or_default();
         }
+        self.audio_apps = if supports_app_audio_isolation() {
+            list_audio_apps()
+        } else {
+            Vec::new()
+        };
+        let selected_vanished = self
+            .selected_audio_pid
+            .is_some_and(|pid| !self.audio_apps.iter().any(|a| a.pid == pid));
+        if selected_vanished {
+            self.selected_audio_pid = None;
+            if matches!(self.audio_mode, AudioCaptureMode::App(_)) {
+                let fallback_pid =
+                    find_matching_audio_pid(&self.selected_source_id, &self.audio_apps)
+                        .or_else(|| self.audio_apps.first().map(|a| a.pid));
+                self.selected_audio_pid = fallback_pid;
+                self.audio_mode = AudioCaptureMode::App(fallback_pid.unwrap_or(0));
+            }
+        }
+        self.sync_audio_to_selected_source();
     }
 
     fn persist_prefs(&self) {
         let mut prefs = self.prefs.clone();
         prefs.last_room_code = self.room_input.trim().to_ascii_uppercase();
         save_prefs(&prefs);
+    }
+
+    fn show_toast(&mut self, text: impl Into<String>, ctx: &egui::Context) {
+        self.toast = Some(ToastMessage {
+            text: text.into(),
+            expires_at: Instant::now() + TOAST_DURATION,
+        });
+        ctx.request_repaint_after(TOAST_DURATION);
+    }
+
+    fn prune_toast(&mut self, ctx: &egui::Context) {
+        if let Some(remaining) = prune_toast_at(&mut self.toast, Instant::now()) {
+            ctx.request_repaint_after(remaining);
+        }
     }
 
     fn render_topbar(&mut self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
@@ -121,7 +197,7 @@ impl SalinhaApp {
                         );
                         if ui.add(theme::secondary_button("Copiar")).clicked() {
                             ui.ctx().copy_text(code.to_owned());
-                            self.toast = Some("Código da sala copiado!".into());
+                            self.show_toast("Código da sala copiado!", ui.ctx());
                         }
                     }
 
@@ -129,6 +205,7 @@ impl SalinhaApp {
                         if snap.room_code.is_some() {
                             if ui.add(theme::danger_button("Sair")).clicked() {
                                 self.focused_peer_id = None;
+                                self.toast = None;
                                 self.textures.clear();
                                 self.session.send(SessionCommand::LeaveRoom);
                             }
@@ -142,7 +219,7 @@ impl SalinhaApp {
                                     snap.peers.len() + 1,
                                 );
                                 ui.ctx().copy_text(report);
-                                self.toast = Some("Diagnóstico copiado!".into());
+                                self.show_toast("Diagnóstico copiado!", ui.ctx());
                             }
 
                             theme::pill_badge(
@@ -334,6 +411,7 @@ impl SalinhaApp {
                         .map(|s| s.name.as_str())
                         .unwrap_or("Nenhuma fonte");
 
+                    let prev_source_id = self.selected_source_id.clone();
                     egui::ComboBox::from_id_salt("video_source_combo")
                         .selected_text(selected_label)
                         .width(240.0)
@@ -350,6 +428,9 @@ impl SalinhaApp {
                                 );
                             }
                         });
+                    if self.selected_source_id != prev_source_id {
+                        self.sync_audio_to_selected_source();
+                    }
 
                     if ui.add(theme::secondary_button("Atualizar")).clicked() {
                         self.refresh_sources();
@@ -374,24 +455,80 @@ impl SalinhaApp {
 
                     ui.add_space(6.0);
                     ui.label(RichText::new("Áudio").size(12.5).color(TEXT_SECONDARY));
+                    let prev_audio_mode = self.audio_mode;
                     egui::ComboBox::from_id_salt("audio_mode_combo")
                         .selected_text(match self.audio_mode {
                             AudioCaptureMode::System => "Sistema",
+                            AudioCaptureMode::App(_) => "App isolado",
                             AudioCaptureMode::None => "Sem áudio",
                         })
-                        .width(105.0)
+                        .width(110.0)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
                                 &mut self.audio_mode,
                                 AudioCaptureMode::System,
                                 "Sistema",
                             );
+                            if supports_app_audio_isolation() {
+                                let app_pid = self
+                                    .selected_audio_pid
+                                    .filter(|pid| self.audio_apps.iter().any(|a| a.pid == *pid))
+                                    .or_else(|| {
+                                        find_matching_audio_pid(
+                                            &self.selected_source_id,
+                                            &self.audio_apps,
+                                        )
+                                    })
+                                    .or_else(|| self.audio_apps.first().map(|a| a.pid))
+                                    .unwrap_or(0);
+                                let is_app_mode =
+                                    matches!(self.audio_mode, AudioCaptureMode::App(_));
+                                if ui.selectable_label(is_app_mode, "App isolado").clicked() {
+                                    self.selected_audio_pid = (app_pid != 0).then_some(app_pid);
+                                    self.audio_mode = AudioCaptureMode::App(app_pid);
+                                }
+                            }
                             ui.selectable_value(
                                 &mut self.audio_mode,
                                 AudioCaptureMode::None,
                                 "Sem áudio",
                             );
                         });
+                    if self.audio_mode != prev_audio_mode {
+                        self.audio_mode_touched = true;
+                    }
+
+                    if let AudioCaptureMode::App(current_pid) = self.audio_mode {
+                        let selected_app_text = self
+                            .audio_apps
+                            .iter()
+                            .find(|a| a.pid == current_pid)
+                            .map(format_audio_app_label)
+                            .unwrap_or_else(|| "Nenhum app".to_owned());
+
+                        egui::ComboBox::from_id_salt("audio_app_combo")
+                            .selected_text(selected_app_text)
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                if self.audio_apps.is_empty() {
+                                    ui.label(
+                                        RichText::new("Nenhum app encontrado").color(TEXT_MUTED),
+                                    );
+                                } else {
+                                    for app in &self.audio_apps {
+                                        let label = format_audio_app_label(app);
+                                        if ui
+                                            .selectable_label(current_pid == app.pid, label)
+                                            .clicked()
+                                        {
+                                            self.selected_audio_pid = Some(app.pid);
+                                            self.audio_mode = AudioCaptureMode::App(app.pid);
+                                            self.audio_mode_touched = true;
+                                        }
+                                    }
+                                }
+                            });
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if snap.is_streaming {
@@ -413,7 +550,8 @@ impl SalinhaApp {
                                 self.show_local_preview = !self.show_local_preview;
                             }
                         } else {
-                            let can_start = !self.selected_source_id.is_empty();
+                            let can_start = !self.selected_source_id.is_empty()
+                                && !matches!(self.audio_mode, AudioCaptureMode::App(0));
                             if ui
                                 .add_enabled(
                                     can_start,
@@ -437,7 +575,17 @@ impl SalinhaApp {
                     ui.label(RichText::new(err).size(12.5).color(DANGER_TEXT));
                 } else if let Some(toast) = &self.toast {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(toast).size(12.5).color(ACCENT_TEXT));
+                    let dismissed = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(&toast.text).size(12.5).color(ACCENT_TEXT),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .clicked();
+                    if dismissed {
+                        self.toast = None;
+                    }
                 }
             });
 
@@ -738,6 +886,7 @@ impl SalinhaApp {
 
 impl eframe::App for SalinhaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.prune_toast(ui.ctx());
         let snap = self.session.snapshot();
         self.render_topbar(ui, &snap);
         if snap.room_code.is_some() {
@@ -789,4 +938,105 @@ fn format_stats_badge(stats: &InboundVideoStats) -> Option<String> {
         parts.push(format!("{} kb/s", stats.kbps));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn find_matching_audio_pid(source_id: &str, apps: &[AppAudioSource]) -> Option<u32> {
+    let hwnd_str = source_id.strip_prefix("window:")?;
+    let hwnd: usize = hwnd_str.parse().ok()?;
+    apps.iter()
+        .find(|app| app.hwnds.contains(&hwnd))
+        .map(|app| app.pid)
+}
+
+fn format_audio_app_label(app: &AppAudioSource) -> String {
+    if app.has_audio {
+        format!("[Ativo] {}", app.app_name)
+    } else {
+        app.app_name.clone()
+    }
+}
+
+fn prune_toast_at(toast: &mut Option<ToastMessage>, now: Instant) -> Option<Duration> {
+    if let Some(msg) = toast.as_ref() {
+        if now >= msg.expires_at {
+            *toast = None;
+            None
+        } else {
+            Some(msg.expires_at - now)
+        }
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_toast_at_keeps_unexpired_toast_and_returns_remaining_duration() {
+        let start = Instant::now();
+        let expires_at = start + TOAST_DURATION;
+        let mut toast = Some(ToastMessage {
+            text: "Código da sala copiado!".into(),
+            expires_at,
+        });
+
+        let remaining = prune_toast_at(&mut toast, start + Duration::from_secs(1));
+
+        assert_eq!(remaining, Some(Duration::from_secs(2)));
+        assert_eq!(
+            toast.as_ref().map(|t| t.text.as_str()),
+            Some("Código da sala copiado!")
+        );
+    }
+
+    #[test]
+    fn prune_toast_at_clears_toast_at_or_after_expiration() {
+        let start = Instant::now();
+        let expires_at = start + TOAST_DURATION;
+
+        let mut at_expiry = Some(ToastMessage {
+            text: "Copiado".into(),
+            expires_at,
+        });
+        assert_eq!(prune_toast_at(&mut at_expiry, expires_at), None);
+        assert!(at_expiry.is_none());
+
+        let mut after_expiry = Some(ToastMessage {
+            text: "Copiado".into(),
+            expires_at,
+        });
+        assert_eq!(
+            prune_toast_at(&mut after_expiry, expires_at + Duration::from_millis(250)),
+            None
+        );
+        assert!(after_expiry.is_none());
+    }
+
+    #[test]
+    fn find_matching_audio_pid_matches_window_hwnd() {
+        let apps = vec![
+            AppAudioSource {
+                pid: 4242,
+                app_name: "Microsoft Edge".into(),
+                binary: Some("msedge.exe".into()),
+                hwnds: vec![111, 222],
+                has_audio: true,
+            },
+            AppAudioSource {
+                pid: 9999,
+                app_name: "Notepad".into(),
+                binary: Some("notepad.exe".into()),
+                hwnds: vec![333],
+                has_audio: false,
+            },
+        ];
+
+        assert_eq!(find_matching_audio_pid("window:222", &apps), Some(4242));
+        assert_eq!(find_matching_audio_pid("window:999", &apps), None);
+        assert_eq!(find_matching_audio_pid("screen:1", &apps), None);
+        assert_eq!(format_audio_app_label(&apps[0]), "[Ativo] Microsoft Edge");
+        assert_eq!(format_audio_app_label(&apps[1]), "Notepad");
+    }
 }

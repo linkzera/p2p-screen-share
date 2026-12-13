@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use salinha_media::{
-    fit_even_dimensions, rgba_to_i420_scaled, start_screen_capture, AudioCaptureMode, AudioPlayer,
-    CaptureHandle, H264Decoder, H264Encoder, I420Buffer, OpusAudioDecoder, OpusAudioEncoder,
-    RawRgbaFrame, SystemAudioCapture,
+    fit_even_dimensions, rgba_to_i420_scaled, start_screen_capture, AudioCapture, AudioCaptureMode,
+    AudioPlayer, CaptureHandle, H264Decoder, H264Encoder, I420Buffer, OpusAudioDecoder,
+    OpusAudioEncoder, RawRgbaFrame,
 };
 use salinha_protocol::{
     normalize_room_code, sanitize_display_name, ClientMessage, ServerMessage, PROTOCOL_VERSION,
@@ -945,8 +945,8 @@ fn spawn_media_capture_worker(
                 }
             };
 
-            // Optional system audio loopback thread
-            let audio_thread = if audio_mode == AudioCaptureMode::System {
+            // Optional system or per-app audio loopback thread
+            let audio_thread = if audio_mode != AudioCaptureMode::None {
                 let stop_audio = Arc::clone(&stop_clone);
                 let audio_tx = media_tx.clone();
                 Some(
@@ -954,8 +954,14 @@ fn spawn_media_capture_worker(
                         .name("salinha-audio-encode".into())
                         .spawn(move || {
                             let (pcm_tx, pcm_rx) = std_mpsc::sync_channel::<Vec<f32>>(16);
-                            let Ok(_audio_cap) = SystemAudioCapture::start(pcm_tx) else {
-                                return;
+                            let _audio_cap = match AudioCapture::start(audio_mode, pcm_tx) {
+                                Ok(cap) => cap,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Falha ao iniciar captura de áudio ({audio_mode:?}): {err}"
+                                    );
+                                    return;
+                                }
                             };
                             let Ok(mut opus) = OpusAudioEncoder::new() else {
                                 return;

@@ -1,6 +1,7 @@
 pub mod encoding;
 pub mod peer_manager;
 pub mod signaling;
+pub mod stun;
 
 use std::sync::Arc;
 

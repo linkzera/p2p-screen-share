@@ -286,7 +286,7 @@ impl SystemAudioCapture {
     }
 }
 
-fn push_captured_samples(
+pub(crate) fn push_captured_samples(
     interleaved: &[f32],
     src_rate: u32,
     src_channels: usize,
