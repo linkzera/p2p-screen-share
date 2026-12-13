@@ -561,6 +561,11 @@ export function App() {
   const joinCodeValid = isValidRoomCode(normalizeRoomCode(roomCodeInput));
   const liveTilesCount = activeTiles.filter((t) => t.stream).length;
   const connectingTilesCount = activeTiles.length - liveTilesCount;
+  const roomParticipantNames = [
+    localDisplayName || 'Você',
+    ...peers.map((peer) => peer.displayName),
+  ];
+  const roomParticipantsTooltip = `Participantes:\n${roomParticipantNames.join('\n')}`;
   const localHidden = isLocalStreaming && isStreamHidden(hiddenStreamIds, 'local');
 
   const pillText =
@@ -952,7 +957,13 @@ export function App() {
                 {copiedDiagnostics ? <CheckIcon size={14} /> : <ActivityIcon size={14} />}
                 {copiedDiagnostics ? 'Diagnóstico copiado!' : 'Diagnóstico'}
               </button>
-              <span className="status-pill">{peers.length + 1} na sala</span>
+              <span
+                className="status-pill"
+                title={roomParticipantsTooltip}
+                aria-label={`${peers.length + 1} na sala: ${roomParticipantNames.join(', ')}`}
+              >
+                {peers.length + 1} na sala
+              </span>
               <span className="status-pill">{liveTilesCount} ao vivo</span>
               {connectingTilesCount > 0 && (
                 <span className="status-pill is-warning">{connectingTilesCount} conectando</span>

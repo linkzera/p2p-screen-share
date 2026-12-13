@@ -141,6 +141,21 @@ describe('App in-room stream start & switch', () => {
     Reflect.deleteProperty(window, 'electronAPI');
   });
 
+  it('shows participant names in the room count tooltip', async () => {
+    await enterEmptyRoom();
+
+    act(() => {
+      signalingMessageHandler!({
+        type: 'peer-joined',
+        peer: { peerId: 'peer-alice', displayName: 'Alice', isStreaming: false },
+      });
+    });
+
+    const roomCount = await screen.findByText('2 na sala');
+    expect(roomCount.getAttribute('title')).toBe('Participantes:\nVocê\nAlice');
+    expect(roomCount.getAttribute('aria-label')).toBe('2 na sala: Você, Alice');
+  });
+
   it('activates local stream UI and notifies signaling when starting stream inside a room', async () => {
     const fakeStream = createFakeStream();
     captureMediaStreamMock.mockResolvedValue({ stream: fakeStream, audioHandle: null });
