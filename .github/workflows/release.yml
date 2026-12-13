@@ -15,9 +15,9 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
@@ -66,7 +66,7 @@ jobs:
             echo "::warning::VITE_SIGNALING_URL vazia; este build usará ws://127.0.0.1:8787 por padrão."
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -91,7 +91,7 @@ jobs:
           Copy-Item rust/target/release/salinha-desktop.exe "release-win/Salinha-P2P-$version-windows-x86_64.exe"
 
       - name: Upload Windows build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: salinha-p2p-windows
           path: release-win/*
@@ -114,9 +114,9 @@ jobs:
             echo "::warning::VITE_SIGNALING_URL vazia; este build usará ws://localhost:8787 por padrão."
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
@@ -131,7 +131,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
       - name: Upload Linux build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: salinha-p2p-linux
           path: |
@@ -144,12 +144,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
       - name: Download all platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           pattern: salinha-p2p-*
           merge-multiple: true
@@ -159,7 +159,7 @@ jobs:
         run: node scripts/generate-release-notes.mjs --tag "${{ github.ref_name }}" --out release-notes.md
 
       - name: Attach to Public Releases Repo
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           repository: linkzera/salinha-p2p-releases
           token: ${{ secrets.RELEASES_REPO_TOKEN }}
