@@ -52,7 +52,11 @@ const ATTR_DATA: u16 = 0x0013;
 const ATTR_REALM: u16 = 0x0014;
 const ATTR_NONCE: u16 = 0x0015;
 const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016;
+const ATTR_REQUESTED_ADDRESS_FAMILY: u16 = 0x0017;
 const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019;
+#[cfg(test)]
+const ADDRESS_FAMILY_IPV4: u8 = 0x01;
+const ADDRESS_FAMILY_IPV6: u8 = 0x02;
 const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001C;
 const ATTR_PASSWORD_ALGORITHM: u16 = 0x001D;
 const ATTR_USERHASH: u16 = 0x001E;
@@ -399,6 +403,7 @@ enum Attr<'a> {
     PasswordAlgorithms(&'a [u8]),
     PasswordAlgorithm(&'a [u8]),
     RequestedTransportUdp,
+    RequestedAddressFamily(u8),
     Lifetime(u32),
     XorPeerAddress(SocketAddr),
     ChannelNumber(u16),
@@ -447,6 +452,9 @@ fn encode_attr(attr: &Attr<'_>, tx_id: &[u8; 12], out: &mut Vec<u8>) {
         Attr::Nonce(v) => put_attr(out, ATTR_NONCE, v),
         Attr::RequestedTransportUdp => {
             put_attr(out, ATTR_REQUESTED_TRANSPORT, &17u32.to_be_bytes())
+        }
+        Attr::RequestedAddressFamily(family) => {
+            put_attr(out, ATTR_REQUESTED_ADDRESS_FAMILY, &[*family, 0, 0, 0])
         }
         Attr::Lifetime(secs) => put_attr(out, ATTR_LIFETIME, &secs.to_be_bytes()),
         Attr::XorPeerAddress(addr) => put_attr(
@@ -1340,13 +1348,14 @@ impl TurnSession {
     }
 
     /// Aloca um endereço relayed. Tenta os URLs do servidor em ordem
-    /// (`turn:` UDP no socket da sessão; depois `turns:` TLS/TCP com conexão
-    /// própria); o primeiro que alocar vence. Falha é não-fatal para o
-    /// chamador (segue sem relay).
-    /// Limite atual: relay UDP somente sobre IPv4 (socket da sessão é IPv4);
-    /// o caminho TLS aceita IPv4 e IPv6 de servidor.
+    /// (`turn:` UDP no socket IPv4 ou IPv6 da sessão; depois `turns:` TLS/TCP
+    /// com conexão própria); o primeiro que alocar vence. Falha é não-fatal
+    /// para o chamador (segue sem relay).
+    /// Sobre UDP IPv6, tenta alocar família IPv6 (`REQUESTED-ADDRESS-FAMILY`)
+    /// e faz fallback gracioso para IPv4 se o servidor retornar 440/420.
     pub async fn establish(
-        socket: &UdpSocket,
+        socket_v4: &UdpSocket,
+        socket_v6: Option<&UdpSocket>,
         config: &TurnServerConfig,
         buffered: &mut Vec<BufferedDatagram>,
     ) -> Result<Self, TurnError> {
@@ -1354,21 +1363,30 @@ impl TurnSession {
         for url in &config.urls {
             let addrs: Vec<SocketAddr> = lookup_host(url.as_str())
                 .await
-                .map(|it| it.filter(|a| a.is_ipv4()).collect())
+                .map(|it| {
+                    it.filter(|a| a.is_ipv4() || (a.is_ipv6() && socket_v6.is_some()))
+                        .collect()
+                })
                 .unwrap_or_default();
             if addrs.is_empty() {
                 debug!("[turn] sem resolução para {url}");
                 continue;
             }
             for server in addrs {
-                let mut io = TurnIo::Udp(socket);
-                match allocate_on_server(
-                    &mut io,
+                let socket = if server.is_ipv6() {
+                    match socket_v6 {
+                        Some(v6) => v6,
+                        None => continue,
+                    }
+                } else {
+                    socket_v4
+                };
+                match allocate_udp_on_server(
+                    socket,
                     server,
                     &config.username,
                     &config.credential,
                     buffered,
-                    None,
                 )
                 .await
                 {
@@ -1410,6 +1428,7 @@ impl TurnSession {
                     &config.credential,
                     buffered,
                     Some(parts),
+                    None,
                 )
                 .await
                 {
@@ -1652,6 +1671,38 @@ fn tls_host_for_server_name(host_port: &str) -> String {
     }
 }
 
+async fn allocate_udp_on_server(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    username: &str,
+    password: &str,
+    buffered: &mut Vec<BufferedDatagram>,
+) -> Result<TurnSession, TurnError> {
+    let mut io = TurnIo::Udp(socket);
+    if server.is_ipv6() {
+        match allocate_on_server(
+            &mut io,
+            server,
+            username,
+            password,
+            buffered,
+            None,
+            Some(ADDRESS_FAMILY_IPV6),
+        )
+        .await
+        {
+            Ok(session) => return Ok(session),
+            Err(TurnError::ServerError(code @ (440 | 420))) => {
+                debug!(
+                    "[turn] {server} não suporta alocação IPv6 (erro {code}); tentando fallback IPv4"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    allocate_on_server(&mut io, server, username, password, buffered, None, None).await
+}
+
 async fn allocate_on_server(
     io: &mut TurnIo<'_>,
     server: SocketAddr,
@@ -1659,16 +1710,20 @@ async fn allocate_on_server(
     password: &str,
     buffered: &mut Vec<BufferedDatagram>,
     tcp_parts: Option<TcpParts>,
+    requested_family: Option<u8>,
 ) -> Result<TurnSession, TurnError> {
     // Tentativa sem credenciais para obter REALM + NONCE (espera-se 401).
     let tx1: [u8; 12] = rand::random();
-    let mut req = Vec::with_capacity(32);
+    let mut req = Vec::with_capacity(40);
     req.extend_from_slice(&ALLOCATE_REQUEST.to_be_bytes());
     req.extend_from_slice(&0u16.to_be_bytes());
     req.extend_from_slice(&MAGIC_BYTES);
     req.extend_from_slice(&tx1);
     let mut tmp = Vec::new();
     encode_attr(&Attr::RequestedTransportUdp, &tx1, &mut tmp);
+    if let Some(family) = requested_family {
+        encode_attr(&Attr::RequestedAddressFamily(family), &tx1, &mut tmp);
+    }
     req.extend_from_slice(&tmp);
     let len = (req.len() - 20) as u16;
     req[2..4].copy_from_slice(&len.to_be_bytes());
@@ -1719,6 +1774,9 @@ async fn allocate_on_server(
     // Tentativa com credenciais; 438 (stale nonce) delega a allocate_with_nonce.
     let tx: [u8; 12] = rand::random();
     let mut attrs = vec![Attr::RequestedTransportUdp];
+    if let Some(family) = requested_family {
+        attrs.push(Attr::RequestedAddressFamily(family));
+    }
     append_negotiated_auth_attrs(
         &mut attrs,
         username.as_bytes(),
@@ -1805,6 +1863,7 @@ async fn allocate_on_server(
                         new_negotiated,
                         buffered,
                         tcp_parts,
+                        requested_family,
                     )
                     .await;
                 }
@@ -1831,9 +1890,13 @@ async fn allocate_with_nonce(
     negotiated: NegotiatedAuth,
     buffered: &mut Vec<BufferedDatagram>,
     tcp_parts: Option<TcpParts>,
+    requested_family: Option<u8>,
 ) -> Result<TurnSession, TurnError> {
     let tx: [u8; 12] = rand::random();
     let mut attrs = vec![Attr::RequestedTransportUdp];
+    if let Some(family) = requested_family {
+        attrs.push(Attr::RequestedAddressFamily(family));
+    }
     append_negotiated_auth_attrs(
         &mut attrs,
         username.as_bytes(),
@@ -2803,6 +2866,7 @@ mod tests {
             "pass",
             &mut buffered,
             Some(parts),
+            None,
         )
         .await
         .expect("allocate via TCP");
@@ -2832,6 +2896,244 @@ mod tests {
         let media = media.expect("mídia ecoada via ChannelData TCP");
         assert_eq!(media.peer, peer);
         assert_eq!(media.payload, b"hello-turn");
+
+        drop(session);
+        server_task.abort();
+    }
+
+    #[test]
+    fn ipv6_xor_addresses_and_requested_address_family() {
+        let tx = [0xA5u8; 12];
+        let v6_peer: SocketAddr = "[2001:db8:85a3::8a2e:370:7334]:54321".parse().unwrap();
+        let v6_zero_port: SocketAddr = "[::1]:0".parse().unwrap();
+
+        let enc_peer = encode_xor_address(v6_peer, &tx);
+        assert_eq!(enc_peer.len(), 20);
+        assert_eq!(enc_peer[0], 0x00);
+        assert_eq!(enc_peer[1], 0x02);
+        assert_eq!(decode_xor_address(&enc_peer, &tx), Some(v6_peer));
+
+        let enc_zero = encode_xor_address(v6_zero_port, &tx);
+        assert_eq!(decode_xor_address(&enc_zero, &tx), Some(v6_zero_port));
+
+        // Valor truncado (< 20 bytes) para família IPv6 deve retornar None.
+        assert_eq!(decode_xor_address(&enc_peer[..19], &tx), None);
+
+        // REQUESTED-ADDRESS-FAMILY (RFC 8656 §14.10): 0x0017, len 4, [family, 0, 0, 0].
+        let mut raw = Vec::new();
+        encode_attr(
+            &Attr::RequestedAddressFamily(ADDRESS_FAMILY_IPV6),
+            &tx,
+            &mut raw,
+        );
+        assert_eq!(raw, [0x00, 0x17, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00]);
+
+        raw.clear();
+        encode_attr(
+            &Attr::RequestedAddressFamily(ADDRESS_FAMILY_IPV4),
+            &tx,
+            &mut raw,
+        );
+        assert_eq!(raw, [0x00, 0x17, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00]);
+    }
+
+    #[tokio::test]
+    async fn udp_ipv6_turn_allocate_permission_bind_and_relay_echo() {
+        let server_sock = match UdpSocket::bind("[::1]:0").await {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let server_addr = server_sock.local_addr().expect("server addr");
+        let client_v4 = UdpSocket::bind("127.0.0.1:0").await.expect("v4 dummy");
+        let client_v6 = UdpSocket::bind("[::1]:0").await.expect("v6 client");
+
+        let key = md5::digest(b"user:example.org:pass").to_vec();
+        let relayed: SocketAddr = "[2001:db8::1]:49160".parse().expect("relayed v6");
+        let peer: SocketAddr = "[2001:db8::2]:60000".parse().expect("peer v6");
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, from) = match server_sock.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let pkt = &buf[..n];
+                if is_channel_data(pkt) {
+                    server_sock.send_to(pkt, from).await.expect("echo");
+                    continue;
+                }
+                let Some(msg) = parse_message(pkt) else {
+                    continue;
+                };
+                let tx_id: [u8; 12] = msg.tx_id.to_vec().try_into().expect("tx");
+                let has_user = find_attr(&msg, ATTR_USERNAME).is_some();
+                let resp = match msg.msg_type {
+                    ALLOCATE_REQUEST if !has_user => {
+                        assert_eq!(
+                            find_attr(&msg, ATTR_REQUESTED_ADDRESS_FAMILY),
+                            Some(&[ADDRESS_FAMILY_IPV6, 0, 0, 0][..])
+                        );
+                        let mut raw = Vec::new();
+                        put_attr(&mut raw, ATTR_ERROR_CODE, &[0, 0, 4, 1]);
+                        put_attr(&mut raw, ATTR_REALM, b"example.org");
+                        put_attr(&mut raw, ATTR_NONCE, b"v6-nonce");
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&0x0113u16.to_be_bytes());
+                        out.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+                        out.extend_from_slice(&MAGIC_BYTES);
+                        out.extend_from_slice(&tx_id);
+                        out.extend_from_slice(&raw);
+                        out
+                    }
+                    ALLOCATE_REQUEST => {
+                        assert_eq!(
+                            find_attr(&msg, ATTR_REQUESTED_ADDRESS_FAMILY),
+                            Some(&[ADDRESS_FAMILY_IPV6, 0, 0, 0][..])
+                        );
+                        let mut raw = Vec::new();
+                        put_attr(
+                            &mut raw,
+                            ATTR_XOR_RELAYED_ADDRESS,
+                            &encode_xor_address(relayed, &tx_id),
+                        );
+                        put_attr(&mut raw, ATTR_LIFETIME, &600u32.to_be_bytes());
+                        build_response_with_integrity(0x0103, tx_id, &raw, &key)
+                    }
+                    CREATE_PERMISSION_REQUEST => {
+                        let xor_peer =
+                            find_attr(&msg, ATTR_XOR_PEER_ADDRESS).expect("xor peer perm");
+                        let decoded = decode_xor_address(xor_peer, &tx_id).expect("decode peer");
+                        assert_eq!(decoded, SocketAddr::new(peer.ip(), 0));
+                        build_response_with_integrity(0x0108, tx_id, &[], &key)
+                    }
+                    CHANNEL_BIND_REQUEST => {
+                        let xor_peer =
+                            find_attr(&msg, ATTR_XOR_PEER_ADDRESS).expect("xor peer bind");
+                        let decoded = decode_xor_address(xor_peer, &tx_id).expect("decode peer");
+                        assert_eq!(decoded, peer);
+                        build_response_with_integrity(0x0109, tx_id, &[], &key)
+                    }
+                    _ => continue,
+                };
+                server_sock.send_to(&resp, from).await.expect("send resp");
+            }
+        });
+
+        let config = TurnServerConfig {
+            urls: vec![server_addr.to_string()],
+            tls_urls: Vec::new(),
+            username: "user".into(),
+            credential: "pass".into(),
+        };
+        let mut buffered = Vec::new();
+        let mut session =
+            TurnSession::establish(&client_v4, Some(&client_v6), &config, &mut buffered)
+                .await
+                .expect("allocate via UDP IPv6");
+        assert!(!session.is_tcp());
+        assert_eq!(session.server_addr(), server_addr);
+        assert_eq!(session.relayed_addr(), relayed);
+
+        session
+            .send_to(&client_v6, &peer, b"hello-v6", &mut buffered)
+            .await
+            .expect("send_to via UDP IPv6");
+
+        let mut recv_buf = [0u8; 2048];
+        let (len, from) =
+            tokio::time::timeout(Duration::from_secs(2), client_v6.recv_from(&mut recv_buf))
+                .await
+                .expect("echo timeout")
+                .expect("echo recv");
+        let media = session
+            .handle_incoming(from, &recv_buf[..len])
+            .expect("media from IPv6 ChannelData");
+        assert_eq!(media.peer, peer);
+        assert_eq!(media.payload, b"hello-v6");
+
+        drop(session);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_ipv6_turn_falls_back_to_ipv4_on_440() {
+        let server_sock = match UdpSocket::bind("[::1]:0").await {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let server_addr = server_sock.local_addr().expect("server addr");
+        let client_v4 = UdpSocket::bind("127.0.0.1:0").await.expect("v4 dummy");
+        let client_v6 = UdpSocket::bind("[::1]:0").await.expect("v6 client");
+
+        let key = md5::digest(b"user:example.org:pass").to_vec();
+        let relayed_v4: SocketAddr = "198.51.100.10:49160".parse().expect("relayed v4");
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, from) = match server_sock.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let Some(msg) = parse_message(&buf[..n]) else {
+                    continue;
+                };
+                if msg.msg_type != ALLOCATE_REQUEST {
+                    continue;
+                }
+                let tx_id: [u8; 12] = msg.tx_id.to_vec().try_into().expect("tx");
+                let requested_v6 = find_attr(&msg, ATTR_REQUESTED_ADDRESS_FAMILY)
+                    == Some(&[ADDRESS_FAMILY_IPV6, 0, 0, 0][..]);
+                let resp = if requested_v6 {
+                    // 440 Address Family not Supported.
+                    let mut raw = Vec::new();
+                    put_attr(&mut raw, ATTR_ERROR_CODE, &[0, 0, 4, 40]);
+                    let mut out = Vec::new();
+                    out.extend_from_slice(&0x0113u16.to_be_bytes());
+                    out.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+                    out.extend_from_slice(&MAGIC_BYTES);
+                    out.extend_from_slice(&tx_id);
+                    out.extend_from_slice(&raw);
+                    out
+                } else if find_attr(&msg, ATTR_USERNAME).is_none() {
+                    let mut raw = Vec::new();
+                    put_attr(&mut raw, ATTR_ERROR_CODE, &[0, 0, 4, 1]);
+                    put_attr(&mut raw, ATTR_REALM, b"example.org");
+                    put_attr(&mut raw, ATTR_NONCE, b"fallback-nonce");
+                    let mut out = Vec::new();
+                    out.extend_from_slice(&0x0113u16.to_be_bytes());
+                    out.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+                    out.extend_from_slice(&MAGIC_BYTES);
+                    out.extend_from_slice(&tx_id);
+                    out.extend_from_slice(&raw);
+                    out
+                } else {
+                    let mut raw = Vec::new();
+                    put_attr(
+                        &mut raw,
+                        ATTR_XOR_RELAYED_ADDRESS,
+                        &encode_xor_address(relayed_v4, &tx_id),
+                    );
+                    put_attr(&mut raw, ATTR_LIFETIME, &600u32.to_be_bytes());
+                    build_response_with_integrity(0x0103, tx_id, &raw, &key)
+                };
+                server_sock.send_to(&resp, from).await.expect("send resp");
+            }
+        });
+
+        let config = TurnServerConfig {
+            urls: vec![server_addr.to_string()],
+            tls_urls: Vec::new(),
+            username: "user".into(),
+            credential: "pass".into(),
+        };
+        let mut buffered = Vec::new();
+        let session = TurnSession::establish(&client_v4, Some(&client_v6), &config, &mut buffered)
+            .await
+            .expect("fallback IPv4 allocation");
+        assert_eq!(session.server_addr(), server_addr);
+        assert_eq!(session.relayed_addr(), relayed_v4);
 
         drop(session);
         server_task.abort();

@@ -24,4 +24,6 @@ pub use types::{
     fit_even_dimensions, rgba_to_i420_scaled, AppAudioSource, AudioCaptureMode, I420Buffer,
     MediaError, RawRgbaFrame, SourceKind, SourceThumbnail, VideoSource,
 };
-pub use video_codec::{EncodedH264Frame, H264Decoder, H264Encoder};
+pub use video_codec::{
+    is_hw_accel_disabled, set_hw_accel_disabled, EncodedH264Frame, H264Decoder, H264Encoder,
+};

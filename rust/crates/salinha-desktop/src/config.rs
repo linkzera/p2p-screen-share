@@ -62,6 +62,8 @@ pub struct UserPrefs {
     pub audio_mode: Option<AudioCaptureMode>,
     #[serde(default)]
     pub last_capture: Option<LastCapture>,
+    #[serde(default)]
+    pub disable_hw_accel: bool,
 }
 
 impl Default for UserPrefs {
@@ -75,6 +77,7 @@ impl Default for UserPrefs {
             room_history: Vec::new(),
             audio_mode: None,
             last_capture: None,
+            disable_hw_accel: false,
         }
     }
 }
@@ -377,6 +380,7 @@ mod tests {
         assert!(prefs.room_history.is_empty());
         assert_eq!(prefs.audio_mode, None);
         assert_eq!(prefs.last_capture, None);
+        assert!(!prefs.disable_hw_accel);
     }
 
     #[test]

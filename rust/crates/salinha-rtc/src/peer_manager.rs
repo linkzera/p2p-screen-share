@@ -469,6 +469,15 @@ impl PeerSockets {
         }
         self.v4.send_to(bytes, dest).await
     }
+
+    /// Socket UDP correspondente à família do servidor TURN da sessão.
+    fn for_turn(&self, session: &TurnSession) -> &UdpSocket {
+        if session.server_addr().is_ipv6() {
+            self.v6.as_ref().unwrap_or(&self.v4)
+        } else {
+            &self.v4
+        }
+    }
 }
 
 /// Recebe o próximo datagrama de qualquer socket da sessão.
@@ -575,14 +584,14 @@ async fn bind_and_add_local_candidates(
 
     // TURN relay (paridade com o Electron via VITE_ICE_SERVERS): tenta alocar
     // um endereço relayed; falha é não-fatal (segue com host/srflx).
-    // Suportado: `turn:` UDP e `turns:` TLS/TCP (MD5 ou SHA-256 negociado);
-    // relay UDP somente IPv4 (socket da sessão), relay TLS IPv4+IPv6.
+    // Suportado: `turn:` UDP (IPv4+IPv6) e `turns:` TLS/TCP (IPv4+IPv6),
+    // com MD5 ou SHA-256 negociado.
     let mut turn = None;
     let turn_servers = stun::parse_turn_servers_from_env();
     if !turn_servers.is_empty() {
         let mut buffered = Vec::new();
         for config in &turn_servers {
-            match TurnSession::establish(socket, config, &mut buffered).await {
+            match TurnSession::establish(socket, sockets.v6.as_ref(), config, &mut buffered).await {
                 Ok(session) => {
                     let relayed = session.relayed_addr();
                     let base = if relayed.is_ipv6() {
@@ -720,7 +729,7 @@ async fn send_transmit(
             let mut buffered = Vec::new();
             if let Err(err) = session
                 .send_to(
-                    &sockets.v4,
+                    sockets.for_turn(session),
                     &transmit.destination,
                     &transmit.contents,
                     &mut buffered,
@@ -868,7 +877,9 @@ async fn run_outbound_session(
             } => {
                 if let Some(session) = turn.as_mut() {
                     let mut buffered = Vec::new();
-                    session.refresh_if_due(&sockets.v4, &mut buffered).await;
+                    session
+                        .refresh_if_due(sockets.for_turn(session), &mut buffered)
+                        .await;
                     feed_buffered(
                         &mut rtc,
                         session,
@@ -899,7 +910,11 @@ async fn run_outbound_session(
                             {
                                 let mut buffered = Vec::new();
                                 if let Err(err) = session
-                                    .ensure_permission(&sockets.v4, parsed.addr().ip(), &mut buffered)
+                                    .ensure_permission(
+                                        sockets.for_turn(session),
+                                        parsed.addr().ip(),
+                                        &mut buffered,
+                                    )
                                     .await
                                 {
                                     debug!("[rtc] permission TURN proativa falhou: {err}");
@@ -1084,7 +1099,9 @@ async fn run_inbound_session(
             } => {
                 if let Some(session) = turn.as_mut() {
                     let mut buffered = Vec::new();
-                    session.refresh_if_due(&sockets.v4, &mut buffered).await;
+                    session
+                        .refresh_if_due(sockets.for_turn(session), &mut buffered)
+                        .await;
                     feed_buffered(
                         &mut rtc,
                         session,
@@ -1103,7 +1120,11 @@ async fn run_inbound_session(
                             {
                                 let mut buffered = Vec::new();
                                 if let Err(err) = session
-                                    .ensure_permission(&sockets.v4, parsed.addr().ip(), &mut buffered)
+                                    .ensure_permission(
+                                        sockets.for_turn(session),
+                                        parsed.addr().ip(),
+                                        &mut buffered,
+                                    )
                                     .await
                                 {
                                     debug!("[rtc] permission TURN proativa falhou: {err}");

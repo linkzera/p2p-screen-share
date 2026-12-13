@@ -1,0 +1,386 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use salinha_media::{
+    fit_even_dimensions, rgba_to_i420_scaled, start_screen_capture, AudioCapture, AudioCaptureMode,
+    CaptureHandle, H264Decoder, H264Encoder, I420Buffer, OpusAudioEncoder, RawRgbaFrame,
+};
+use salinha_protocol::ClientMessage;
+use salinha_rtc::{
+    EncodedAudioFrame, EncodedVideoFrame, QualityPreset, RoomRtcManager, SignalingClientHandle,
+};
+use tokio::sync::mpsc;
+
+use super::state::{InternalMediaMsg, SessionSnapshot, SharedVideoFrame};
+
+pub(super) struct PeerDecodeWorker {
+    tx: Option<std_mpsc::SyncSender<EncodedVideoFrame>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl PeerDecodeWorker {
+    pub(super) fn spawn(
+        peer_id: String,
+        frame_slot: Arc<Mutex<Option<SharedVideoFrame>>>,
+        snapshot: Arc<Mutex<SessionSnapshot>>,
+        egui_ctx: egui::Context,
+    ) -> Self {
+        let (tx, rx) = std_mpsc::sync_channel::<EncodedVideoFrame>(8);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+
+        let thread_name = format!("salinha-dec-{}", &peer_id[..peer_id.len().min(8)]);
+        let handle = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let Ok(mut decoder) = H264Decoder::new() else {
+                    return;
+                };
+                let mut rgba_buf = Vec::new();
+                let mut revision = 0_u64;
+                let mut last_dims = (0_u32, 0_u32);
+
+                while let Ok(mut frame) = rx.recv() {
+                    if stop_clone.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // Only jump ahead in the queue if a newer keyframe is already waiting,
+                    // so inter-frame P-frame references stay intact.
+                    while let Ok(newer) = rx.try_recv() {
+                        if newer.is_keyframe {
+                            frame = newer;
+                        } else if frame.is_keyframe {
+                            // Keep keyframe first, decode this P-frame right after by decoding frame first
+                            if let Ok(Some((w, h))) =
+                                decoder.decode_into(&frame.data, &mut rgba_buf)
+                            {
+                                revision += 1;
+                                rgba_buf = swap_shared_frame(&frame_slot, w, h, revision, rgba_buf);
+                                if last_dims != (w, h) {
+                                    last_dims = (w, h);
+                                    update_peer_dims(&snapshot, &peer_id, w, h);
+                                }
+                            }
+                            frame = newer;
+                        } else {
+                            // Decode intermediate P-frame in sequence before `newer`
+                            let _ = decoder.decode_into(&frame.data, &mut rgba_buf);
+                            frame = newer;
+                        }
+                    }
+
+                    if stop_clone.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    if let Ok(Some((w, h))) = decoder.decode_into(&frame.data, &mut rgba_buf) {
+                        revision += 1;
+                        rgba_buf = swap_shared_frame(&frame_slot, w, h, revision, rgba_buf);
+                        if last_dims != (w, h) {
+                            last_dims = (w, h);
+                            update_peer_dims(&snapshot, &peer_id, w, h);
+                        }
+                        egui_ctx.request_repaint();
+                    }
+                }
+            })
+            .expect("spawn peer decode thread");
+
+        Self {
+            tx: Some(tx),
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    pub(super) fn push(&self, frame: EncodedVideoFrame) {
+        if let Some(tx) = self.tx.as_ref() {
+            let _ = tx.try_send(frame);
+        }
+    }
+}
+
+impl Drop for PeerDecodeWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn swap_shared_frame(
+    slot: &Arc<Mutex<Option<SharedVideoFrame>>>,
+    width: u32,
+    height: u32,
+    revision: u64,
+    rgba: Vec<u8>,
+) -> Vec<u8> {
+    let mut recycled = Vec::new();
+    if let Ok(mut guard) = slot.lock() {
+        if let Some(prev) = guard.take() {
+            recycled = prev.rgba;
+        }
+        *guard = Some(SharedVideoFrame {
+            width,
+            height,
+            revision,
+            rgba,
+        });
+    }
+    recycled
+}
+
+fn update_peer_dims(snapshot: &Arc<Mutex<SessionSnapshot>>, peer_id: &str, w: u32, h: u32) {
+    if let Ok(mut s) = snapshot.lock() {
+        if let Some(p) = s.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+            p.stats.width = w;
+            p.stats.height = h;
+        }
+    }
+}
+
+pub(super) struct ActiveStreamWorker {
+    stop_flag: Arc<AtomicBool>,
+    pub(super) force_keyframe: Arc<AtomicBool>,
+    pub(super) target_bitrate: Arc<std::sync::atomic::AtomicU32>,
+    _capture_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl ActiveStreamWorker {
+    pub(super) fn stop(mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self._capture_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(super) fn stop_local_stream(
+    stream_worker: &mut Option<ActiveStreamWorker>,
+    rtc_mgr: &mut Option<RoomRtcManager>,
+    sig_handle: Option<&SignalingClientHandle>,
+    local_preview_slot: &Arc<Mutex<Option<SharedVideoFrame>>>,
+    snapshot: &Arc<Mutex<SessionSnapshot>>,
+    egui_ctx: &egui::Context,
+) {
+    if let Some(worker) = stream_worker.take() {
+        worker.stop();
+    }
+    if let Some(mgr) = rtc_mgr.as_mut() {
+        mgr.set_streaming(false);
+    }
+    if let Some(handle) = sig_handle {
+        let _ = handle.send(ClientMessage::StreamState {
+            is_streaming: false,
+        });
+    }
+    if let Ok(mut preview) = local_preview_slot.lock() {
+        *preview = None;
+    }
+    if let Ok(mut s) = snapshot.lock() {
+        s.is_streaming = false;
+        s.diagnostics.push("Transmissão encerrada");
+    }
+    egui_ctx.request_repaint();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_media_capture_worker(
+    source_id: String,
+    quality: QualityPreset,
+    audio_mode: AudioCaptureMode,
+    stop_flag: Arc<AtomicBool>,
+    force_keyframe: Arc<AtomicBool>,
+    target_bitrate: Arc<std::sync::atomic::AtomicU32>,
+    local_preview_slot: Arc<Mutex<Option<SharedVideoFrame>>>,
+    media_tx: mpsc::Sender<InternalMediaMsg>,
+    egui_ctx: egui::Context,
+) -> ActiveStreamWorker {
+    let stop_clone = Arc::clone(&stop_flag);
+    let fk_clone = Arc::clone(&force_keyframe);
+    let bitrate_clone = Arc::clone(&target_bitrate);
+
+    let capture_thread = thread::Builder::new()
+        .name("salinha-capture-encode".into())
+        .spawn(move || {
+            let (raw_tx, raw_rx) = std_mpsc::sync_channel::<RawRgbaFrame>(2);
+            let mut capture: CaptureHandle =
+                match start_screen_capture(&source_id, quality.fps(), raw_tx) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        let _ = media_tx
+                            .blocking_send(InternalMediaMsg::StreamStopped(Some(err.to_string())));
+                        return;
+                    }
+                };
+
+            let initial_bps = bitrate_clone.load(Ordering::Relaxed);
+            let mut h264 = match H264Encoder::new(initial_bps, quality.fps()) {
+                Ok(enc) => enc,
+                Err(err) => {
+                    capture.stop();
+                    let _ = media_tx
+                        .blocking_send(InternalMediaMsg::StreamStopped(Some(err.to_string())));
+                    return;
+                }
+            };
+
+            // Optional system or per-app audio loopback thread
+            let audio_thread = if audio_mode != AudioCaptureMode::None {
+                let stop_audio = Arc::clone(&stop_clone);
+                let audio_tx = media_tx.clone();
+                Some(
+                    thread::Builder::new()
+                        .name("salinha-audio-encode".into())
+                        .spawn(move || {
+                            let (pcm_tx, pcm_rx) = std_mpsc::sync_channel::<Vec<f32>>(16);
+                            let _audio_cap = match AudioCapture::start(audio_mode, pcm_tx) {
+                                Ok(cap) => cap,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Falha ao iniciar captura de áudio ({audio_mode:?}): {err}"
+                                    );
+                                    let _ = audio_tx.try_send(InternalMediaMsg::Error(format!(
+                                        "Falha ao iniciar a captura de áudio: {err}"
+                                    )));
+                                    return;
+                                }
+                            };
+                            let Ok(mut opus) = OpusAudioEncoder::new() else {
+                                return;
+                            };
+                            let started = Instant::now();
+                            while !stop_audio.load(Ordering::Relaxed) {
+                                match pcm_rx.recv_timeout(Duration::from_millis(50)) {
+                                    Ok(pcm) => {
+                                        if let Ok(pkt) = opus.encode_frame(&pcm) {
+                                            let frame = Arc::new(EncodedAudioFrame {
+                                                timestamp_us: started.elapsed().as_micros() as u64,
+                                                data: Arc::from(pkt),
+                                            });
+                                            let _ =
+                                                audio_tx.try_send(InternalMediaMsg::Audio(frame));
+                                        }
+                                    }
+                                    Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
+                        })
+                        .expect("spawn audio encode thread"),
+                )
+            } else {
+                None
+            };
+
+            let (max_w, max_h) = quality.dimensions();
+            let mut i420 = I420Buffer::default();
+            let mut preview_rev = 0_u64;
+            let mut last_preview_at = Instant::now();
+
+            while !stop_clone.load(Ordering::Relaxed) {
+                if capture.is_capture_closed() {
+                    break;
+                }
+                match raw_rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(mut frame) => {
+                        // Drain to newest frame if a second frame queued up while encoding.
+                        while let Ok(newer) = raw_rx.try_recv() {
+                            frame = newer;
+                        }
+
+                        let (dst_w, dst_h) =
+                            fit_even_dimensions(frame.width, frame.height, max_w, max_h);
+                        if rgba_to_i420_scaled(
+                            &frame.data,
+                            frame.width,
+                            frame.height,
+                            dst_w,
+                            dst_h,
+                            &mut i420,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+
+                        let desired_bps = bitrate_clone.load(Ordering::Relaxed);
+                        let _ = h264.set_target_bitrate(desired_bps);
+
+                        if fk_clone.swap(false, Ordering::Relaxed) {
+                            h264.force_keyframe();
+                        }
+
+                        if let Ok(Some(encoded)) =
+                            h264.encode_i420(&i420, frame.timestamp_us / 1000)
+                        {
+                            let packet = Arc::new(EncodedVideoFrame {
+                                timestamp_us: frame.timestamp_us,
+                                is_keyframe: encoded.is_keyframe,
+                                data: Arc::from(encoded.data),
+                            });
+                            let _ = media_tx.try_send(InternalMediaMsg::Video(packet));
+                        }
+
+                        // Update local preview at <= 30fps to save UI upload bandwidth.
+                        if last_preview_at.elapsed() >= Duration::from_millis(33) {
+                            last_preview_at = Instant::now();
+                            preview_rev += 1;
+                            if let Ok(mut slot) = local_preview_slot.lock() {
+                                *slot = Some(SharedVideoFrame {
+                                    width: frame.width,
+                                    height: frame.height,
+                                    revision: preview_rev,
+                                    rgba: frame.data,
+                                });
+                            }
+                            egui_ctx.request_repaint();
+                        }
+                    }
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+
+            capture.stop();
+            if !stop_clone.load(Ordering::SeqCst) {
+                // Envia antes do join do áudio (a sessão libera a thread de
+                // áudio ao processar este aviso); tenta de novo se o canal
+                // estiver cheio, abandonando se a sessão já pediu a parada.
+                let mut msg = InternalMediaMsg::StreamStopped(Some(
+                    "A janela ou tela compartilhada foi fechada.".to_owned(),
+                ));
+                loop {
+                    match media_tx.try_send(msg) {
+                        Ok(()) => break,
+                        Err(mpsc::error::TrySendError::Full(returned)) => {
+                            if stop_clone.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            msg = returned;
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+            }
+            if let Some(at) = audio_thread {
+                let _ = at.join();
+            }
+        })
+        .expect("spawn capture encode thread");
+
+    ActiveStreamWorker {
+        stop_flag,
+        force_keyframe,
+        target_bitrate,
+        _capture_thread: Some(capture_thread),
+    }
+}
