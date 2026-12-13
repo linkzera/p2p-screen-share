@@ -28,7 +28,7 @@ Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquiv
 
 ## v0.5.1
 
-- **Correção de conexão `wss://` no cliente Rust**: habilitado o provedor criptográfico `ring` (+ `tls12`) no `rustls` antes de abrir o WebSocket de sinalização, corrigindo o travamento em *"Conectando ao servidor…"* ao conectar em servidores públicos HTTPS/WSS (ex.: Render/Cloudflare).
+- **Correção de conexão `wss://` no cliente Rust**: habilitado o provedor criptográfico `ring` (+ `tls12`) no `rustls` antes de abrir o WebSocket de sinalização, corrigindo o travamento em _"Conectando ao servidor…"_ ao conectar em servidores públicos HTTPS/WSS (ex.: Render/Cloudflare).
 - **Resiliência na tela inicial**: caso a tarefa de sinalização encerre inesperadamente, o estado volta imediatamente para desconectado exibindo o erro em vez de manter os botões bloqueados.
 - **Builds de CI e Release mais rápidos**: cache de compilação Rust unificado em perfil `--release` entre a `master` e os builds de tag no GitHub Actions, eliminando recompilações duplicadas no Windows.
 
