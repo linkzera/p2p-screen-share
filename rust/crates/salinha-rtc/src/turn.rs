@@ -44,6 +44,11 @@ const ATTR_REALM: u16 = 0x0014;
 const ATTR_NONCE: u16 = 0x0015;
 const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016;
 const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019;
+const ATTR_PASSWORD_ALGORITHM: u16 = 0x001D;
+const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001C;
+const ATTR_PASSWORD_ALGORITHMS: u16 = 0x8002;
+const PASSWORD_ALGORITHM_MD5: u16 = 0x0001;
+const NONCE_COOKIE_PREFIX: &[u8] = b"obMatJos2";
 
 const FIRST_CHANNEL_NUMBER: u16 = 0x4000;
 const MAX_CHANNEL_NUMBER: u16 = 0x7FFE;
@@ -181,6 +186,8 @@ enum Attr<'a> {
     Nonce(&'a [u8]),
     RequestedTransportUdp,
     Lifetime(u32),
+    PasswordAlgorithmMd5,
+    PasswordAlgorithms(&'a [u8]),
     XorPeerAddress(SocketAddr),
     ChannelNumber(u16),
     Data(&'a [u8]),
@@ -227,6 +234,12 @@ fn encode_attr(attr: &Attr<'_>, tx_id: &[u8; 12], out: &mut Vec<u8>) {
             put_attr(out, ATTR_REQUESTED_TRANSPORT, &17u32.to_be_bytes())
         }
         Attr::Lifetime(secs) => put_attr(out, ATTR_LIFETIME, &secs.to_be_bytes()),
+        Attr::PasswordAlgorithmMd5 => put_attr(
+            out,
+            ATTR_PASSWORD_ALGORITHM,
+            &[0, PASSWORD_ALGORITHM_MD5 as u8, 0, 0],
+        ),
+        Attr::PasswordAlgorithms(value) => put_attr(out, ATTR_PASSWORD_ALGORITHMS, value),
         Attr::XorPeerAddress(addr) => put_attr(
             out,
             ATTR_XOR_PEER_ADDRESS,
@@ -241,6 +254,20 @@ fn encode_attr(attr: &Attr<'_>, tx_id: &[u8; 12], out: &mut Vec<u8>) {
     }
 }
 
+/// HMAC da mensagem anterior ao atributo MESSAGE-INTEGRITY. O header length é
+/// ajustado para incluir o atributo MI, mas o atributo e seu valor não entram
+/// no cálculo (RFC 8489 §14.5).
+fn message_integrity(prefix: &[u8], key: &[u8]) -> [u8; 20] {
+    debug_assert!(prefix.len() >= 20);
+    let message_len = (prefix.len() - 20 + 4 + 20) as u16;
+    let mut covered = prefix.to_vec();
+    covered[2..4].copy_from_slice(&message_len.to_be_bytes());
+
+    let mut mac = HmacSha1::new_from_slice(key).expect("HMAC aceita qualquer tamanho de chave");
+    mac.update(&covered);
+    mac.finalize().into_bytes().into()
+}
+
 /// Monta request STUN com MESSAGE-INTEGRITY (HMAC-SHA1 com a chave dada).
 /// A MI é sempre o último atributo (sem FINGERPRINT).
 fn encode_request(msg_type: u16, tx_id: [u8; 12], attrs: &[Attr<'_>], key: &[u8]) -> Vec<u8> {
@@ -252,19 +279,14 @@ fn encode_request(msg_type: u16, tx_id: [u8; 12], attrs: &[Attr<'_>], key: &[u8]
     for attr in attrs {
         encode_attr(attr, &tx_id, &mut buf);
     }
-    // Reserva a MI com MAC zerado e ajusta o length para incluí-la.
-    let mi_len = 4 + 20;
-    let total_len = (buf.len() - 20 + mi_len) as u16;
+    // O tamanho final inclui a MI; o HMAC cobre somente os bytes anteriores
+    // ao atributo, usando esse length ajustado no header.
+    let mac = message_integrity(&buf, key);
+    let total_len = (buf.len() - 20 + 4 + 20) as u16;
     buf[2..4].copy_from_slice(&total_len.to_be_bytes());
     buf.extend_from_slice(&ATTR_MESSAGE_INTEGRITY.to_be_bytes());
     buf.extend_from_slice(&20u16.to_be_bytes());
-    let mac_offset = buf.len();
-    buf.extend_from_slice(&[0u8; 20]);
-
-    let mut mac = HmacSha1::new_from_slice(key).expect("HMAC aceita qualquer tamanho de chave");
-    mac.update(&buf);
-    let result = mac.finalize().into_bytes();
-    buf[mac_offset..mac_offset + 20].copy_from_slice(&result);
+    buf.extend_from_slice(&mac);
     buf
 }
 
@@ -288,7 +310,7 @@ fn is_stun_message(bytes: &[u8]) -> bool {
 }
 
 fn msg_class(msg_type: u16) -> u8 {
-    ((msg_type & 0x0110) >> 4) as u8
+    (((msg_type >> 4) & 0x01) | (((msg_type >> 8) & 0x01) << 1)) as u8
 }
 
 struct ParsedMessage<'a> {
@@ -312,6 +334,7 @@ fn parse_message(raw: &[u8]) -> Option<ParsedMessage<'_>> {
     tx_id.copy_from_slice(&raw[8..20]);
     let mut attrs = Vec::new();
     let mut offset = 20;
+    let mut integrity_boundary_seen = false;
     while offset + 4 <= end {
         let attr_type = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
         let attr_len = u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]) as usize;
@@ -320,7 +343,12 @@ fn parse_message(raw: &[u8]) -> Option<ParsedMessage<'_>> {
         if value_end > end {
             return None;
         }
-        attrs.push((attr_type, &raw[value_start..value_end]));
+        if !integrity_boundary_seen {
+            attrs.push((attr_type, &raw[value_start..value_end]));
+        }
+        if attr_type == ATTR_MESSAGE_INTEGRITY || attr_type == ATTR_MESSAGE_INTEGRITY_SHA256 {
+            integrity_boundary_seen = true;
+        }
         offset = value_start + ((attr_len + 3) & !3);
     }
     Some(ParsedMessage {
@@ -338,13 +366,128 @@ fn find_attr<'a>(msg: &'a ParsedMessage<'a>, attr_type: u16) -> Option<&'a [u8]>
         .map(|(_, v)| *v)
 }
 
+fn append_auth_attrs<'a>(
+    attrs: &mut Vec<Attr<'a>>,
+    username: &'a [u8],
+    realm: &'a [u8],
+    nonce: &'a [u8],
+    password_algorithms: Option<&'a [u8]>,
+) {
+    attrs.push(Attr::Username(username));
+    attrs.push(Attr::Realm(realm));
+    attrs.push(Attr::Nonce(nonce));
+    if let Some(algorithms) = password_algorithms {
+        attrs.push(Attr::PasswordAlgorithms(algorithms));
+        attrs.push(Attr::PasswordAlgorithmMd5);
+    }
+}
+
+/// Returns `None` for malformed lists, otherwise whether MD5 with no
+/// parameters is offered. SHA-256-only deployments are rejected rather than
+/// silently downgraded because this client currently supports legacy MD5.
+fn password_algorithms_support_md5(value: &[u8]) -> Option<bool> {
+    let mut offset = 0;
+    let mut supports_md5 = false;
+    while offset < value.len() {
+        if offset + 4 > value.len() {
+            return None;
+        }
+        let algorithm = u16::from_be_bytes([value[offset], value[offset + 1]]);
+        let parameters_len = u16::from_be_bytes([value[offset + 2], value[offset + 3]]) as usize;
+        let padded_len = (parameters_len + 3) & !3;
+        let parameters_start = offset + 4;
+        if parameters_start + padded_len > value.len() {
+            return None;
+        }
+        if algorithm == PASSWORD_ALGORITHM_MD5 && parameters_len == 0 {
+            supports_md5 = true;
+        }
+        offset = parameters_start + padded_len;
+    }
+    Some(supports_md5)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NonceSecurityFeatures {
+    password_algorithms: bool,
+    username_anonymity: bool,
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn nonce_security_features(nonce: &[u8]) -> Result<Option<NonceSecurityFeatures>, TurnError> {
+    if !nonce.starts_with(NONCE_COOKIE_PREFIX) {
+        return Ok(None);
+    }
+    if nonce.len() < NONCE_COOKIE_PREFIX.len() + 4 {
+        return Err(TurnError::Protocol("nonce cookie truncado".into()));
+    }
+    let encoded = &nonce[NONCE_COOKIE_PREFIX.len()..NONCE_COOKIE_PREFIX.len() + 4];
+    let values = [
+        base64_value(encoded[0]),
+        base64_value(encoded[1]),
+        base64_value(encoded[2]),
+        base64_value(encoded[3]),
+    ];
+    let [Some(a), Some(b), Some(c), Some(d)] = values else {
+        return Err(TurnError::Protocol("nonce cookie inválido".into()));
+    };
+    let feature_bytes = [(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d];
+    if feature_bytes[0] & 0x3f != 0 || feature_bytes[1] != 0 || feature_bytes[2] != 0 {
+        return Err(TurnError::Protocol(
+            "nonce cookie exige recurso TURN não suportado".into(),
+        ));
+    }
+    Ok(Some(NonceSecurityFeatures {
+        password_algorithms: feature_bytes[0] & 0x80 != 0,
+        username_anonymity: feature_bytes[0] & 0x40 != 0,
+    }))
+}
+
+fn negotiate_password_algorithms(
+    nonce: &[u8],
+    algorithms: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, TurnError> {
+    let features = nonce_security_features(nonce)?;
+    if features.is_some_and(|f| f.username_anonymity) {
+        return Err(TurnError::Protocol(
+            "TURN exige username anônimo, não suportado".into(),
+        ));
+    }
+    let feature_enabled = features.is_some_and(|f| f.password_algorithms);
+    if feature_enabled != algorithms.is_some() {
+        return Err(TurnError::Protocol(
+            "PASSWORD-ALGORITHMS não corresponde ao nonce cookie".into(),
+        ));
+    }
+    let Some(algorithms) = algorithms else {
+        return Ok(None);
+    };
+    match password_algorithms_support_md5(algorithms) {
+        Some(true) => Ok(Some(algorithms.to_vec())),
+        Some(false) => Err(TurnError::Protocol(
+            "servidor TURN não oferece o algoritmo de senha MD5 compatível".into(),
+        )),
+        None => Err(TurnError::Protocol("PASSWORD-ALGORITHMS inválido".into())),
+    }
+}
+
 /// Verifica a MESSAGE-INTEGRITY com a chave long-term dada.
 fn verify_integrity(msg: &ParsedMessage<'_>, key: &[u8]) -> bool {
-    // Localiza a MI; o HMAC cobre até o fim dela, com valor zerado e o
-    // length do header ajustado (RFC 8489 §14.6).
+    // Localiza a MI; seu header e valor não entram no HMAC. O header length
+    // usado no cálculo, porém, inclui a MI (RFC 8489 §14.5).
     let mut offset = 20;
     let end = msg.raw.len();
-    let mut mi_value_offset = None;
+    let mut mi_offsets = None;
     while offset + 4 <= end {
         let attr_type = u16::from_be_bytes([msg.raw[offset], msg.raw[offset + 1]]);
         let attr_len = u16::from_be_bytes([msg.raw[offset + 2], msg.raw[offset + 3]]) as usize;
@@ -356,25 +499,16 @@ fn verify_integrity(msg: &ParsedMessage<'_>, key: &[u8]) -> bool {
             if attr_len != 20 {
                 return false;
             }
-            mi_value_offset = Some(value_start);
+            mi_offsets = Some((offset, value_start));
             break;
         }
         offset = value_start + ((attr_len + 3) & !3);
     }
-    let Some(mi_off) = mi_value_offset else {
+    let Some((mi_attr_offset, mi_value_offset)) = mi_offsets else {
         return false;
     };
-    let mi_end = mi_off + 20;
-    let mut covered = msg.raw[..mi_end].to_vec();
-    let covered_len = (mi_end - 20) as u16;
-    covered[2..4].copy_from_slice(&covered_len.to_be_bytes());
-    for b in &mut covered[mi_off..mi_end] {
-        *b = 0;
-    }
-    let mut mac = HmacSha1::new_from_slice(key).expect("HMAC aceita qualquer chave");
-    mac.update(&covered);
-    let expected = mac.finalize().into_bytes();
-    expected.as_slice() == &msg.raw[mi_off..mi_end]
+    let expected = message_integrity(&msg.raw[..mi_attr_offset], key);
+    expected.as_slice() == &msg.raw[mi_value_offset..mi_value_offset + 20]
 }
 
 fn parse_error_code(value: &[u8]) -> Option<u16> {
@@ -452,6 +586,7 @@ pub struct TurnSession {
     key: [u8; 16],
     realm: Vec<u8>,
     nonce: Vec<u8>,
+    password_algorithms: Option<Vec<u8>>,
     relayed: SocketAddr,
     refresh_at: Instant,
     permissions: HashMap<IpAddr, Instant>,
@@ -459,6 +594,23 @@ pub struct TurnSession {
     channel_by_number: HashMap<u16, SocketAddr>,
     next_channel: u32,
     expired: bool,
+}
+
+fn update_session_auth(
+    session: &mut TurnSession,
+    response: &ParsedMessage<'_>,
+) -> Result<(), TurnError> {
+    let nonce = find_attr(response, ATTR_NONCE)
+        .ok_or_else(|| TurnError::Protocol("resposta autenticada sem NONCE".into()))?;
+    let algorithms =
+        negotiate_password_algorithms(nonce, find_attr(response, ATTR_PASSWORD_ALGORITHMS))?;
+    if let Some(realm) = find_attr(response, ATTR_REALM) {
+        session.realm = realm.to_vec();
+    }
+    session.nonce = nonce.to_vec();
+    session.password_algorithms = algorithms;
+    session.key = long_term_key(&session.username, &session.realm, &session.password);
+    Ok(())
 }
 
 impl TurnSession {
@@ -494,6 +646,7 @@ impl TurnSession {
             key: [0x42u8; 16],
             realm: b"example.org".to_vec(),
             nonce: b"nonce".to_vec(),
+            password_algorithms: None,
             relayed,
             refresh_at: Instant::now() + Duration::from_secs(300),
             permissions: HashMap::new(),
@@ -623,18 +776,15 @@ impl TurnSession {
     ) -> Result<(), TurnError> {
         let number = self.next_channel_number();
         let tx_id: [u8; 12] = rand::random();
-        let req = encode_request(
-            CHANNEL_BIND_REQUEST,
-            tx_id,
-            &[
-                Attr::ChannelNumber(number),
-                Attr::XorPeerAddress(*peer),
-                Attr::Username(self.username.as_bytes()),
-                Attr::Realm(&self.realm),
-                Attr::Nonce(&self.nonce),
-            ],
-            &self.key,
+        let mut attrs = vec![Attr::ChannelNumber(number), Attr::XorPeerAddress(*peer)];
+        append_auth_attrs(
+            &mut attrs,
+            self.username.as_bytes(),
+            &self.realm,
+            &self.nonce,
+            self.password_algorithms.as_deref(),
         );
+        let req = encode_request(CHANNEL_BIND_REQUEST, tx_id, &attrs, &self.key);
         let resp = transact(socket, self.server, &req, tx_id, buffered).await?;
         check_success(&resp, &tx_id, &self.key)?;
         let refresh_at = Instant::now() + CHANNEL_LIFETIME - Duration::from_secs(60);
@@ -664,17 +814,15 @@ impl TurnSession {
         }
         for _ in 0..2 {
             let tx_id: [u8; 12] = rand::random();
-            let req = encode_request(
-                REFRESH_REQUEST,
-                tx_id,
-                &[
-                    Attr::Lifetime(600),
-                    Attr::Username(self.username.as_bytes()),
-                    Attr::Realm(&self.realm),
-                    Attr::Nonce(&self.nonce),
-                ],
-                &self.key,
+            let mut attrs = vec![Attr::Lifetime(600)];
+            append_auth_attrs(
+                &mut attrs,
+                self.username.as_bytes(),
+                &self.realm,
+                &self.nonce,
+                self.password_algorithms.as_deref(),
             );
+            let req = encode_request(REFRESH_REQUEST, tx_id, &attrs, &self.key);
             match transact(socket, self.server, &req, tx_id, buffered).await {
                 Ok(resp) => match check_success(&resp, &tx_id, &self.key) {
                     Ok(parsed) => {
@@ -692,15 +840,11 @@ impl TurnSession {
                     Err(TurnError::ServerError(438)) | Err(TurnError::AuthFailed) => {
                         // Nonce/realm girado: atualiza e repete uma vez.
                         if let Some(parsed) = parse_message(&resp) {
-                            if let Some(realm) = find_attr(&parsed, ATTR_REALM) {
-                                self.realm = realm.to_vec();
+                            if let Err(err) = update_session_auth(self, &parsed) {
+                                warn!("[turn] resposta de autenticação inválida: {err}");
+                                self.expired = true;
+                                return;
                             }
-                            if let Some(nonce) = find_attr(&parsed, ATTR_NONCE) {
-                                self.nonce = nonce.to_vec();
-                            }
-                            let username = self.username.clone();
-                            let password = self.password.clone();
-                            self.key = long_term_key(&username, &self.realm, &password);
                             continue;
                         }
                     }
@@ -779,10 +923,11 @@ async fn allocate_on_server(
     let resp =
         parse_message(&resp_raw).ok_or_else(|| TurnError::Protocol("resposta ilegível".into()))?;
 
-    let (realm, nonce) = match msg_class(resp.msg_type) {
+    let (realm, nonce, password_algorithms) = match msg_class(resp.msg_type) {
         2 => {
-            // Sucesso sem desafio (servidor sem auth?) — aceita se houver relayed.
-            (Vec::new(), Vec::new())
+            return Err(TurnError::Protocol(
+                "ALLOCATE teve sucesso sem autenticação".into(),
+            ))
         }
         3 => {
             let code = find_attr(&resp, ATTR_ERROR_CODE)
@@ -801,7 +946,9 @@ async fn allocate_on_server(
             let nonce = find_attr(&resp, ATTR_NONCE)
                 .ok_or_else(|| TurnError::Protocol("401 sem NONCE".into()))?
                 .to_vec();
-            (realm, nonce)
+            let password_algorithms =
+                negotiate_password_algorithms(&nonce, find_attr(&resp, ATTR_PASSWORD_ALGORITHMS))?;
+            (realm, nonce, password_algorithms)
         }
         _ => return Err(TurnError::Protocol("classe inesperada".into())),
     };
@@ -809,28 +956,22 @@ async fn allocate_on_server(
     let key = long_term_key(username, &realm, password);
     // Tentativa com credenciais; 438 (stale nonce) delega a allocate_with_nonce.
     let tx: [u8; 12] = rand::random();
-    let req = encode_request(
-        ALLOCATE_REQUEST,
-        tx,
-        &[
-            Attr::RequestedTransportUdp,
-            Attr::Username(username.as_bytes()),
-            Attr::Realm(&realm),
-            Attr::Nonce(&nonce),
-        ],
-        &key,
+    let mut attrs = vec![Attr::RequestedTransportUdp];
+    append_auth_attrs(
+        &mut attrs,
+        username.as_bytes(),
+        &realm,
+        &nonce,
+        password_algorithms.as_deref(),
     );
+    let req = encode_request(ALLOCATE_REQUEST, tx, &attrs, &key);
     socket.send_to(&req, server).await.map_err(TurnError::Io)?;
     let resp_raw = recv_matching(socket, server, &[tx], buffered)
         .await
         .ok_or(TurnError::Timeout(server))?;
-    let resp =
-        parse_message(&resp_raw).ok_or_else(|| TurnError::Protocol("resposta ilegível".into()))?;
+    let resp = check_authenticated_response(&resp_raw, &tx, &key)?;
     match msg_class(resp.msg_type) {
         2 => {
-            if !verify_integrity(&resp, &key) {
-                debug!("[turn] MI da resposta inválida; aceitando mesmo assim");
-            }
             let relayed_raw = find_attr(&resp, ATTR_XOR_RELAYED_ADDRESS)
                 .ok_or_else(|| TurnError::Protocol("sem XOR-RELAYED-ADDRESS".into()))?;
             let relayed = decode_xor_address(relayed_raw, &resp.tx_id)
@@ -845,6 +986,7 @@ async fn allocate_on_server(
                 key,
                 realm,
                 nonce,
+                password_algorithms,
                 relayed,
                 refresh_at: Instant::now()
                     + Duration::from_secs(u64::from(lifetime) / 2).max(Duration::from_secs(60)),
@@ -862,9 +1004,22 @@ async fn allocate_on_server(
             if code == 438 {
                 // Stale nonce: repete uma vez com o nonce atualizado.
                 if let Some(new_nonce) = find_attr(&resp, ATTR_NONCE).map(|n| n.to_vec()) {
+                    let new_realm = find_attr(&resp, ATTR_REALM)
+                        .map_or_else(|| realm.clone(), |value| value.to_vec());
+                    let new_algorithms = negotiate_password_algorithms(
+                        &new_nonce,
+                        find_attr(&resp, ATTR_PASSWORD_ALGORITHMS),
+                    )?;
                     debug!("[turn] stale nonce, repetindo allocate");
                     return allocate_with_nonce(
-                        socket, server, username, password, realm, new_nonce, buffered,
+                        socket,
+                        server,
+                        username,
+                        password,
+                        new_realm,
+                        new_nonce,
+                        new_algorithms,
+                        buffered,
                     )
                     .await;
                 }
@@ -888,33 +1043,25 @@ async fn allocate_with_nonce(
     password: &str,
     realm: Vec<u8>,
     nonce: Vec<u8>,
+    password_algorithms: Option<Vec<u8>>,
     buffered: &mut Vec<BufferedDatagram>,
 ) -> Result<TurnSession, TurnError> {
     let key = long_term_key(username, &realm, password);
     let tx: [u8; 12] = rand::random();
-    let req = encode_request(
-        ALLOCATE_REQUEST,
-        tx,
-        &[
-            Attr::RequestedTransportUdp,
-            Attr::Username(username.as_bytes()),
-            Attr::Realm(&realm),
-            Attr::Nonce(&nonce),
-        ],
-        &key,
+    let mut attrs = vec![Attr::RequestedTransportUdp];
+    append_auth_attrs(
+        &mut attrs,
+        username.as_bytes(),
+        &realm,
+        &nonce,
+        password_algorithms.as_deref(),
     );
+    let req = encode_request(ALLOCATE_REQUEST, tx, &attrs, &key);
     socket.send_to(&req, server).await.map_err(TurnError::Io)?;
     let resp_raw = recv_matching(socket, server, &[tx], buffered)
         .await
         .ok_or(TurnError::Timeout(server))?;
-    let resp =
-        parse_message(&resp_raw).ok_or_else(|| TurnError::Protocol("resposta ilegível".into()))?;
-    if msg_class(resp.msg_type) != 2 {
-        let code = find_attr(&resp, ATTR_ERROR_CODE)
-            .and_then(parse_error_code)
-            .unwrap_or(0);
-        return Err(TurnError::ServerError(code));
-    }
+    let resp = check_success(&resp_raw, &tx, &key)?;
     let relayed_raw = find_attr(&resp, ATTR_XOR_RELAYED_ADDRESS)
         .ok_or_else(|| TurnError::Protocol("sem XOR-RELAYED-ADDRESS".into()))?;
     let relayed = decode_xor_address(relayed_raw, &resp.tx_id)
@@ -929,6 +1076,7 @@ async fn allocate_with_nonce(
         key,
         realm,
         nonce,
+        password_algorithms,
         relayed,
         refresh_at: Instant::now()
             + Duration::from_secs(u64::from(lifetime) / 2).max(Duration::from_secs(60)),
@@ -950,34 +1098,22 @@ async fn create_permission(
     for _ in 0..2 {
         let peer = SocketAddr::new(peer_ip, 0);
         let tx: [u8; 12] = rand::random();
-        let req = encode_request(
-            CREATE_PERMISSION_REQUEST,
-            tx,
-            &[
-                Attr::XorPeerAddress(peer),
-                Attr::Username(session.username.as_bytes()),
-                Attr::Realm(&session.realm),
-                Attr::Nonce(&session.nonce),
-            ],
-            &session.key,
+        let mut attrs = vec![Attr::XorPeerAddress(peer)];
+        append_auth_attrs(
+            &mut attrs,
+            session.username.as_bytes(),
+            &session.realm,
+            &session.nonce,
+            session.password_algorithms.as_deref(),
         );
+        let req = encode_request(CREATE_PERMISSION_REQUEST, tx, &attrs, &session.key);
         let resp_raw = transact(socket, session.server, &req, tx, buffered).await?;
         match check_success(&resp_raw, &tx, &session.key) {
             Ok(_) => return Ok(()),
             Err(TurnError::ServerError(438)) | Err(TurnError::AuthFailed) => {
                 // Tenta extrair realm/nonce frescos da resposta antes de repetir.
                 if let Some(parsed) = parse_message(&resp_raw) {
-                    if let Some(realm) = find_attr(&parsed, ATTR_REALM) {
-                        session.realm = realm.to_vec();
-                    }
-                    if let Some(nonce) = find_attr(&parsed, ATTR_NONCE) {
-                        session.nonce = nonce.to_vec();
-                    }
-                    session.key = long_term_key(
-                        &session.username.clone(),
-                        &session.realm,
-                        &session.password.clone(),
-                    );
+                    update_session_auth(session, &parsed)?;
                     continue;
                 }
                 return Err(TurnError::ServerError(438));
@@ -1059,7 +1195,7 @@ async fn recv_matching(
     }
 }
 
-fn check_success<'a>(
+fn check_authenticated_response<'a>(
     resp_raw: &'a [u8],
     tx_id: &[u8; 12],
     key: &[u8],
@@ -1069,13 +1205,22 @@ fn check_success<'a>(
     if resp.tx_id != *tx_id {
         return Err(TurnError::Protocol("tx_id divergente".into()));
     }
+    if !verify_integrity(&resp, key) {
+        return Err(TurnError::Protocol(
+            "MESSAGE-INTEGRITY ausente ou inválida".into(),
+        ));
+    }
+    Ok(resp)
+}
+
+fn check_success<'a>(
+    resp_raw: &'a [u8],
+    tx_id: &[u8; 12],
+    key: &[u8],
+) -> Result<ParsedMessage<'a>, TurnError> {
+    let resp = check_authenticated_response(resp_raw, tx_id, key)?;
     match msg_class(resp.msg_type) {
-        2 => {
-            if !verify_integrity(&resp, key) {
-                debug!("[turn] MI da resposta inválida; aceitando mesmo assim");
-            }
-            Ok(resp)
-        }
+        2 => Ok(resp),
         3 => {
             let code = find_attr(&resp, ATTR_ERROR_CODE)
                 .and_then(parse_error_code)
@@ -1134,13 +1279,9 @@ mod tests {
         );
     }
 
-    // Os vetores MESSAGE-INTEGRITY da RFC 5769 (§2.1 e §2.4) não são
-    // reproduzíveis a partir dos inputs documentados (verificado também com
-    // Python/.NET independentes) — por isso aqui validamos o *parser* contra
-    // os bytes reais da RFC e a MI por roundtrip + rejeição.
     #[test]
     fn parses_rfc5769_vectors_structurally() {
-        // Vetor reqltc (§2.4) completo, com a MI real da RFC (só framing aqui).
+        // Vetor reqltc (§2.4) completo, incluindo a MI real da RFC.
         let reqltc_full: [u8; 116] = [
             0x00, 0x01, 0x00, 0x60, 0x21, 0x12, 0xa4, 0x42, 0x78, 0xad, 0x34, 0x33, 0xc6, 0xad,
             0x72, 0xc0, 0x29, 0xda, 0x41, 0x2e, 0x00, 0x06, 0x00, 0x12, 0xe3, 0x83, 0x9e, 0xe3,
@@ -1192,16 +1333,72 @@ mod tests {
             find_attr(&parsed, ATTR_USERNAME),
             Some(b"evtj:h6vY".as_slice())
         );
+        assert!(verify_integrity(&parsed, b"VOkJxbRl1RmTxUk/WvJxBt"));
         // Resposta truncada é rejeitada.
         assert!(parse_message(&req_full[..19]).is_none());
     }
 
     #[test]
+    fn decodes_stun_message_classes() {
+        assert_eq!(msg_class(ALLOCATE_REQUEST), 0);
+        assert_eq!(msg_class(SEND_INDICATION), 1);
+        assert_eq!(msg_class(0x0103), 2); // Allocate success response
+        assert_eq!(msg_class(0x0113), 3); // Allocate error response
+    }
+
+    #[test]
+    fn negotiates_only_advertised_legacy_md5_password_algorithm() {
+        let legacy_nonce = b"legacy-nonce";
+        assert_eq!(
+            negotiate_password_algorithms(legacy_nonce, None).unwrap(),
+            None
+        );
+
+        let password_feature_nonce = b"obMatJos2gAAA-server-nonce";
+        let algorithms = [0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+        assert_eq!(
+            negotiate_password_algorithms(password_feature_nonce, Some(&algorithms)).unwrap(),
+            Some(algorithms.to_vec())
+        );
+        assert!(negotiate_password_algorithms(password_feature_nonce, None).is_err());
+        assert!(negotiate_password_algorithms(
+            password_feature_nonce,
+            Some(&[0x00, 0x02, 0x00, 0x00])
+        )
+        .is_err());
+        assert!(negotiate_password_algorithms(b"obMatJos2QAAA-server-nonce", None).is_err());
+        assert!(negotiate_password_algorithms(b"obMatJos2IAAA-server-nonce", None).is_err());
+        assert!(negotiate_password_algorithms(password_feature_nonce, Some(&[0x00])).is_err());
+
+        let key = long_term_key("alice", b"example.org", "s3cr3t");
+        let tx_id = [0x22u8; 12];
+        let mut attrs = Vec::new();
+        append_auth_attrs(
+            &mut attrs,
+            b"alice",
+            b"example.org",
+            b"nonce",
+            Some(&algorithms),
+        );
+        let request = encode_request(ALLOCATE_REQUEST, tx_id, &attrs, &key);
+        let parsed = parse_message(&request).expect("parse request com algoritmo");
+        assert_eq!(
+            find_attr(&parsed, ATTR_PASSWORD_ALGORITHMS),
+            Some(algorithms.as_slice())
+        );
+        assert_eq!(
+            find_attr(&parsed, ATTR_PASSWORD_ALGORITHM),
+            Some([0x00, PASSWORD_ALGORITHM_MD5 as u8, 0x00, 0x00].as_slice())
+        );
+        assert!(verify_integrity(&parsed, &key));
+    }
+
+    #[test]
     fn message_integrity_roundtrip_and_tamper_rejection() {
         let key = long_term_key("alice", b"example.org", "s3cr3t");
-        let tx_id: [u8; 12] = rand::random();
+        let tx_id = [0x11u8; 12];
         let pkt = encode_request(
-            ALLOCATE_REQUEST,
+            0x0103,
             tx_id,
             &[
                 Attr::RequestedTransportUdp,
@@ -1215,6 +1412,16 @@ mod tests {
         let parsed = parse_message(&pkt).expect("parse próprio pacote");
         assert_eq!(parsed.tx_id, tx_id);
         assert!(verify_integrity(&parsed, &key));
+        assert_eq!(
+            find_attr(&parsed, ATTR_MESSAGE_INTEGRITY),
+            Some(
+                &[
+                    0xf0, 0x8e, 0xd5, 0xa7, 0x8e, 0xce, 0x5c, 0x1e, 0x87, 0x0a, 0xde, 0xff, 0x4f,
+                    0xca, 0x71, 0xab, 0x3a, 0xbb, 0x7c, 0xea,
+                ][..]
+            )
+        );
+        assert!(check_success(&pkt, &tx_id, &key).is_ok());
         assert!(!verify_integrity(&parsed, &[0u8; 16]));
 
         // Qualquer bit adulterado num valor invalida a MI (byte 32 = 'a' de alice;
@@ -1224,6 +1431,35 @@ mod tests {
         tampered[32] ^= 0x01;
         let parsed = parse_message(&tampered).expect("parse pacote adulterado");
         assert!(!verify_integrity(&parsed, &key));
+        assert!(check_success(&tampered, &tx_id, &key).is_err());
+
+        let missing_mi = encode_indication(0x0103, tx_id, &[Attr::Data(b"payload")]);
+        assert!(check_success(&missing_mi, &tx_id, &key).is_err());
+
+        let valid_error = encode_request(0x0113, tx_id, &[Attr::Data(b"error")], &key);
+        assert!(matches!(
+            check_success(&valid_error, &tx_id, &key),
+            Err(TurnError::ServerError(_))
+        ));
+        let mut invalid_error = valid_error.clone();
+        invalid_error[24] ^= 0x01;
+        assert!(matches!(
+            check_success(&invalid_error, &tx_id, &key),
+            Err(TurnError::Protocol(_))
+        ));
+        let missing_error_mi = encode_indication(0x0113, tx_id, &[Attr::Data(b"error")]);
+        assert!(matches!(
+            check_success(&missing_error_mi, &tx_id, &key),
+            Err(TurnError::Protocol(_))
+        ));
+
+        let mut unauthenticated_suffix = pkt.clone();
+        encode_attr(&Attr::Lifetime(1234), &tx_id, &mut unauthenticated_suffix);
+        let new_len = (unauthenticated_suffix.len() - 20) as u16;
+        unauthenticated_suffix[2..4].copy_from_slice(&new_len.to_be_bytes());
+        let parsed = parse_message(&unauthenticated_suffix).expect("parse com sufixo");
+        assert!(verify_integrity(&parsed, &key));
+        assert_eq!(find_attr(&parsed, ATTR_LIFETIME), None);
     }
 
     #[test]

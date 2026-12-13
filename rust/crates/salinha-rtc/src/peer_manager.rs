@@ -422,28 +422,32 @@ async fn bind_and_add_local_candidates(
     // um endereço relayed; falha é não-fatal (segue com host/srflx).
     // Suportado: `turn:` sobre UDP. `turns:` (TLS) e TCP são ignorados.
     let mut turn = None;
-    if let Some(config) = stun::parse_turn_servers_from_env().first() {
+    let turn_servers = stun::parse_turn_servers_from_env();
+    if !turn_servers.is_empty() {
         let mut buffered = Vec::new();
-        match TurnSession::establish(&socket, config, &mut buffered).await {
-            Ok(session) => {
-                let relayed = session.relayed_addr();
-                let base = SocketAddr::new(
-                    primary_local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                    port,
-                );
-                match Candidate::relayed(relayed, base, "udp") {
-                    Ok(candidate) => {
-                        rtc.add_local_candidate(candidate);
-                        debug!("[rtc] candidato relayed {relayed} adicionado");
-                        turn = Some(session);
-                    }
-                    Err(err) => {
-                        warn!("[rtc] candidato relayed inválido: {err:?}");
+        for config in &turn_servers {
+            match TurnSession::establish(&socket, config, &mut buffered).await {
+                Ok(session) => {
+                    let relayed = session.relayed_addr();
+                    let base = SocketAddr::new(
+                        primary_local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                        port,
+                    );
+                    match Candidate::relayed(relayed, base, "udp") {
+                        Ok(candidate) => {
+                            rtc.add_local_candidate(candidate);
+                            debug!("[rtc] candidato relayed {relayed} adicionado");
+                            turn = Some(session);
+                            break;
+                        }
+                        Err(err) => {
+                            warn!("[rtc] candidato relayed inválido: {err:?}");
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                warn!("[rtc] TURN indisponível, seguindo sem relay: {err}");
+                Err(err) => {
+                    warn!("[rtc] TURN indisponível, tentando o próximo servidor: {err}");
+                }
             }
         }
         // Reprocessa o que chegou durante o handshake (normalmente nada, pois

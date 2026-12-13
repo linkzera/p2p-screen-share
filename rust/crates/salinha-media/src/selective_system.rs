@@ -194,7 +194,7 @@ fn run_supervisor(stop_flag: Arc<AtomicBool>, frame_tx: SyncSender<Vec<f32>>) {
                         }
                     }
                 }
-            } else {
+            } else if mixer_mode {
                 let audio_pids = list_active_audio_session_pids();
                 let desired = compute_desired_roots(&audio_pids, &snapshot, self_pid);
 
