@@ -20,6 +20,27 @@ describe('UpdateBanner', () => {
     expect(container.textContent).toBe('');
   });
 
+  it('announces an available version while it downloads automatically', () => {
+    const onOpenReleases = vi.fn();
+    render(
+      <UpdateBanner
+        status={{ state: 'available', version: '0.4.0' }}
+        currentVersion="0.3.1"
+        installing={false}
+        onInstall={vi.fn()}
+        onRetry={vi.fn()}
+        onOpenReleases={onOpenReleases}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('status').textContent).toContain('v0.4.0');
+    expect(screen.getByRole('status').textContent).toContain('Iniciando download');
+    expect(screen.getByRole('progressbar')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Baixar manualmente' }));
+    expect(onOpenReleases).toHaveBeenCalledTimes(1);
+  });
+
   it('shows install action when downloaded and wires the click', () => {
     const onInstall = vi.fn();
     const onDismiss = vi.fn();

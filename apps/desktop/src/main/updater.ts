@@ -99,13 +99,14 @@ export function setupAutoUpdater(getWindow: () => BrowserWindow | null): void {
 
   ipcMain.handle('updater:install', (event) => {
     assertUpdaterSender(event);
-    if (app.isPackaged) {
-      const win = getWindow();
-      if (win && !win.isDestroyed()) {
-        win.setProgressBar(-1);
-      }
-      autoUpdater.quitAndInstall();
+    if (!app.isPackaged || currentStatus.state !== 'downloaded') {
+      throw new Error('Atualização ainda não está pronta para instalar.');
     }
+    const win = getWindow();
+    if (win && !win.isDestroyed()) {
+      win.setProgressBar(-1);
+    }
+    autoUpdater.quitAndInstall();
   });
 
   if (!app.isPackaged) {
