@@ -53,3 +53,21 @@ describe('stream tile text overflow', () => {
     expect(name).toMatch(/white-space:\s*nowrap/);
   });
 });
+
+describe('stream tile focus styling', () => {
+  it('does not add a colored border or shadow around the focused shared stream', () => {
+    expect(css).not.toMatch(
+      /\.streams-grid\.has-focus\s+\.stream-tile\.is-focused\s*\{[^}]*\b(?:border(?:-color)?|outline|box-shadow)\s*:/,
+    );
+  });
+
+  it('keeps focus rings on interactive controls', () => {
+    expect(css).toMatch(
+      /\.btn:focus-visible,[\s\S]*?\.source-tile:focus-visible\s*\{[^}]*box-shadow:\s*var\(--focus-ring\)/,
+    );
+    expect(ruleFor('.source-tile.selected')).toMatch(/border-color:\s*var\(--accent\)/);
+    expect(ruleFor('.input:focus-visible,\n.select:focus-visible')).toMatch(
+      /box-shadow:\s*var\(--focus-ring\)/,
+    );
+  });
+});

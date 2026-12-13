@@ -1200,11 +1200,6 @@ select {
   padding: 12px;
 }
 
-.streams-grid.has-focus .stream-tile.is-focused {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent);
-}
-
 .volume-slider:disabled {
   opacity: 0.45;
   cursor: not-allowed;
