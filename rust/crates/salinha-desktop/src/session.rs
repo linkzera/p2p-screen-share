@@ -737,6 +737,19 @@ async fn run_session_loop(
                     }
                     None => {
                         sig_rx = None;
+                        {
+                            let mut s = snapshot.lock().unwrap();
+                            if !matches!(s.connection, ConnectionStatus::Disconnected) {
+                                s.connection = ConnectionStatus::Disconnected;
+                                if s.status_error.is_none() {
+                                    s.status_error = Some(
+                                        "Conexão com o servidor de sinalização encerrada inesperadamente."
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                        egui_ctx.request_repaint();
                     }
                 }
             }

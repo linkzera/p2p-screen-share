@@ -43,49 +43,16 @@ jobs:
       - name: Build
         run: npm run build
 
-  verify-rust:
+  # Rust (fmt/clippy/test) já é validado pelo workflow "CI Rust" no push da master;
+  # não repetimos aqui para economizar ~12 min de runner Windows (2x o custo do Linux).
+  # Mesmo job ID (`windows-rust`) de `ci-rust.yml` para compartilhar chave primária
+  # e restore-keys do Swatinem/rust-cache sem sofrer com o bug #239 de `shared-key`.
+  windows-rust:
+    name: build-windows-rust
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
 
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust -> target
-
-      - name: Check Rust formatting
-        working-directory: rust
-        run: cargo fmt --check
-
-      - name: Clippy
-        working-directory: rust
-        run: cargo clippy --workspace --all-targets
-
-      - name: Test Rust workspace
-        working-directory: rust
-        run: cargo test --workspace --locked
-
-  build-windows-rust:
-    needs: [verify, verify-rust]
-    runs-on: windows-latest
-    timeout-minutes: 30
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust -> target
-
       - name: Require signaling URL for tagged releases
         shell: bash
         env:
@@ -98,6 +65,16 @@ jobs:
             fi
             echo "::warning::VITE_SIGNALING_URL vazia; este build usará ws://127.0.0.1:8787 por padrão."
           fi
+
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Apenas restaura o cache release salvo pela master ("CI Rust").
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          save-if: false
 
       - name: Build Windows Rust desktop
         working-directory: rust
@@ -120,22 +97,10 @@ jobs:
           path: release-win/*
 
   build-linux-electron:
-    needs: [verify, verify-rust]
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-
-      - run: npm ci
-
       - name: Require signaling URL for tagged releases
         shell: bash
         env:
@@ -148,6 +113,15 @@ jobs:
             fi
             echo "::warning::VITE_SIGNALING_URL vazia; este build usará ws://localhost:8787 por padrão."
           fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
 
       - name: Build linux installer
         run: npm run dist:linux
@@ -165,7 +139,7 @@ jobs:
             apps/desktop/release/latest-linux.yml
 
   attach-release:
-    needs: [build-windows-rust, build-linux-electron]
+    needs: [verify, windows-rust, build-linux-electron]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 

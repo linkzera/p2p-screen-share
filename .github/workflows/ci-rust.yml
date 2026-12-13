@@ -1,0 +1,56 @@
+name: CI Rust
+
+# Runs only when Rust code (or this workflow) changes. Runner Windows custa 2x o
+# Linux em repositório privado, então o job é limitado por paths e compila tudo
+# em perfil release com o mesmo job ID (`windows-rust`) usado em `release.yml`
+# para que o cache salvo na master seja restaurado (hit exato ou restore-keys)
+# pelo build de release das tags.
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - 'rust/**'
+      - '.github/workflows/ci-rust.yml'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/ci-rust.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-rust:
+    name: verify-rust
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # Barato e sem compilação: falha rápido antes de restaurar o cache.
+      - name: Check Rust formatting
+        working-directory: rust
+        run: cargo fmt --check
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - name: Clippy
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets --release --locked
+
+      - name: Test Rust workspace
+        working-directory: rust
+        run: cargo test --workspace --release --locked

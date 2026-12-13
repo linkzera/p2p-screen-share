@@ -1,3 +1,4 @@
+use std::sync::Once;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -7,6 +8,17 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, warn};
+
+static TLS_CRYPTO_INIT: Once = Once::new();
+
+/// Ensures `rustls` has a process-wide `CryptoProvider` (`ring`) installed before opening
+/// `wss://` connections via `tokio-tungstenite`.
+#[allow(deprecated)]
+pub fn ensure_rustls_crypto_provider() {
+    TLS_CRYPTO_INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
 
 #[derive(Debug, Clone)]
 pub struct SignalingClientConfig {
@@ -79,6 +91,7 @@ impl SignalingClient {
     pub fn connect(
         config: SignalingClientConfig,
     ) -> (SignalingClientHandle, mpsc::Receiver<SignalingEvent>) {
+        ensure_rustls_crypto_provider();
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SignalingCommand>(256);
         let (evt_tx, evt_rx) = mpsc::channel::<SignalingEvent>(256);
 
@@ -221,5 +234,27 @@ mod tests {
         assert_eq!(compute_reconnect_delay_ms(2, 500, 15_000, 0.0), 2_000);
         assert_eq!(compute_reconnect_delay_ms(10, 500, 15_000, 0.0), 15_000);
         assert_eq!(compute_reconnect_delay_ms(0, 500, 15_000, 1.0), 650);
+    }
+
+    #[test]
+    fn rustls_client_config_builds_without_panicking_after_provider_init() {
+        ensure_rustls_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires outbound internet access to Render signaling server"]
+    async fn connects_to_live_wss_signaling_endpoint() {
+        let (handle, mut rx) = SignalingClient::connect(SignalingClientConfig::new(
+            "wss://salinha-p2p-signaling.onrender.com",
+        ));
+        let ev = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("timed out connecting to wss://salinha-p2p-signaling.onrender.com");
+        assert!(
+            matches!(ev, Some(SignalingEvent::Connected)),
+            "expected Connected, got {ev:?}"
+        );
+        handle.disconnect();
     }
 }
