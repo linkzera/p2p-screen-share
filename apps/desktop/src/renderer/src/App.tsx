@@ -52,7 +52,7 @@ import { isStreamHidden, partitionStreamsByVisibility } from './webrtc/streamVis
 import { parseSignalingUrl } from './webrtc/signalingUrl';
 
 type PickerIntent = 'create-and-stream' | 'in-room-stream';
-type PendingAction = 'create-stream' | 'create-empty' | 'join';
+type PendingAction = 'create-stream' | 'create-empty' | 'join' | 'join-stream';
 
 function getGridCountClass(count: number): string {
   if (count <= 1) return 'count-1';
@@ -357,14 +357,14 @@ export function App() {
     const code = normalizeRoomCode(roomCodeInput);
     if (!isValidRoomCode(code)) {
       setError(
-        `Código de sala inválido. Use de ${MIN_ROOM_CODE_LENGTH} a ${MAX_ROOM_CODE_LENGTH} letras, números ou hífen (ex.: SALINHA).`,
+        `Código de sala inválido. Use de ${MIN_ROOM_CODE_LENGTH} a ${MAX_ROOM_CODE_LENGTH} letras, números, hífen ou underline (ex.: SALINHA).`,
       );
       return;
     }
     const password = validatedRoomPassword();
     if (password === null) return;
 
-    setPendingAction('join');
+    setPendingAction(opts?.autoStream ? 'join-stream' : 'join');
     try {
       const sanitizedName = sanitizeDisplayName(displayNameInput);
       recordRoomCode(code);
@@ -437,9 +437,12 @@ export function App() {
     void window.electronAPI.openReleasesPage().catch(() => {});
   }, []);
 
+  const [retransmitting, setRetransmitting] = useState(false);
+
   const handleRetransmitLast = async () => {
     const last = lastCaptureSummary;
-    if (!last || isConnecting) return;
+    if (!last || isConnecting || retransmitting) return;
+    setRetransmitting(true);
     try {
       const [videos, audio] = await Promise.all([
         window.electronAPI.listVideoSources(),
@@ -503,6 +506,8 @@ export function App() {
     } catch {
       pickerIntentRef.current = 'in-room-stream';
       setPickerOpen(true);
+    } finally {
+      setRetransmitting(false);
     }
   };
 
@@ -763,7 +768,6 @@ export function App() {
                         key={url}
                         type="button"
                         className="history-chip"
-                        tabIndex={-1}
                         title={url}
                         onClick={() => setSignalingUrl(url)}
                       >
@@ -773,7 +777,6 @@ export function App() {
                     <button
                       type="button"
                       className="history-clear"
-                      tabIndex={-1}
                       onClick={() => {
                         clearHistory(window.localStorage, SIGNALING_URLS_KEY);
                         setSignalingHistory([]);
@@ -799,7 +802,11 @@ export function App() {
                 onChange={(e) => setRoomPasswordInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
-                    openCreateAndStream();
+                    if (roomCodeInput.trim()) {
+                      void handleJoinRoom();
+                    } else {
+                      openCreateAndStream();
+                    }
                   }
                 }}
                 placeholder={`Mín. ${MIN_ROOM_PASSWORD_LENGTH} caracteres`}
@@ -872,7 +879,6 @@ export function App() {
                         key={code}
                         type="button"
                         className="history-chip mono"
-                        tabIndex={-1}
                         title="Preencher código"
                         onClick={() => setRoomCodeInput(code)}
                       >
@@ -882,7 +888,6 @@ export function App() {
                     <button
                       type="button"
                       className="history-clear"
-                      tabIndex={-1}
                       onClick={() => {
                         clearHistory(window.localStorage, ROOM_CODES_KEY);
                         setRoomHistory([]);
@@ -911,6 +916,7 @@ export function App() {
                 <button
                   className="btn btn-secondary"
                   disabled={isConnecting || !canConnect || !joinCodeValid}
+                  aria-busy={pendingAction === 'join-stream'}
                   title={
                     !canConnect
                       ? 'Informe um servidor válido (ws:// ou wss://)'
@@ -921,7 +927,7 @@ export function App() {
                   onClick={() => void handleJoinRoom({ autoStream: true })}
                 >
                   <MonitorUpIcon />
-                  Entrar e Transmitir
+                  {pendingAction === 'join-stream' ? 'Entrando…' : 'Entrar e Transmitir'}
                 </button>
               </div>
             </div>
@@ -997,12 +1003,15 @@ export function App() {
                   {lastCaptureSummary && (
                     <button
                       className="btn btn-primary"
-                      disabled={!isSignalingConnected || isConnecting}
+                      disabled={!isSignalingConnected || isConnecting || retransmitting}
+                      aria-busy={retransmitting}
                       title={`Transmitir de novo: ${lastCaptureSummary.name}`}
                       onClick={() => void handleRetransmitLast()}
                     >
                       <MonitorUpIcon />
-                      Transmitir de novo: {lastCaptureSummary.name}
+                      {retransmitting
+                        ? 'Preparando transmissão…'
+                        : `Transmitir de novo: ${lastCaptureSummary.name}`}
                     </button>
                   )}
                   <button

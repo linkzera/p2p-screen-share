@@ -30,6 +30,31 @@ interface StreamTileProps {
   onHide?: (id: string) => void;
 }
 
+const visibilityListeners = new Set<() => void>();
+let visibilityAttached = false;
+
+function handleDocumentVisibilityChange() {
+  for (const listener of visibilityListeners) {
+    listener();
+  }
+}
+
+function subscribeDocumentHidden(listener: () => void): () => void {
+  if (typeof document === 'undefined') return () => {};
+  if (!visibilityAttached) {
+    document.addEventListener('visibilitychange', handleDocumentVisibilityChange);
+    visibilityAttached = true;
+  }
+  visibilityListeners.add(listener);
+  return () => {
+    visibilityListeners.delete(listener);
+    if (visibilityListeners.size === 0 && visibilityAttached) {
+      document.removeEventListener('visibilitychange', handleDocumentVisibilityChange);
+      visibilityAttached = false;
+    }
+  };
+}
+
 export const StreamTile = memo(function StreamTile({
   id,
   label,
@@ -59,10 +84,7 @@ export const StreamTile = memo(function StreamTile({
   );
 
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const handleVisibility = () => setDocumentHidden(document.hidden);
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => document.removeEventListener('visibilitychange', handleVisibility);
+    return subscribeDocumentHidden(() => setDocumentHidden(document.hidden));
   }, []);
 
   // Sync the draft from props unless the slider currently has focus (dragging).
@@ -105,7 +127,13 @@ export const StreamTile = memo(function StreamTile({
   };
 
   const commitOnKeyUp = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key.startsWith('Arrow') || event.key === 'Home' || event.key === 'End') {
+    if (
+      event.key.startsWith('Arrow') ||
+      event.key === 'Home' ||
+      event.key === 'End' ||
+      event.key === 'PageUp' ||
+      event.key === 'PageDown'
+    ) {
       commitVolume();
     }
   };
@@ -121,6 +149,7 @@ export const StreamTile = memo(function StreamTile({
     <section
       className={`stream-tile ${isFocused ? 'is-focused' : ''} ${isLocal ? 'is-local' : ''}`}
       data-stream-id={id}
+      aria-label={`Transmissão de ${label}`}
     >
       <div className="stream-tile-header">
         <div className="stream-tile-title">
@@ -191,7 +220,7 @@ export const StreamTile = memo(function StreamTile({
             disabled={!stream || pausePreview}
             aria-label={`Tela cheia — ${label}`}
             title={fullscreenDisabledReason ?? `Tela cheia — ${label}`}
-            onClick={() => void videoRef.current?.requestFullscreen()}
+            onClick={() => void videoRef.current?.requestFullscreen().catch(() => {})}
           >
             <MaximizeIcon />
           </button>

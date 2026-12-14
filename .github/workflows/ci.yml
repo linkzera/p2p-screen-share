@@ -3,7 +3,17 @@ name: CI
 on:
   push:
     branches: [master, main]
+    paths-ignore:
+      - 'rust/**'
+      - '.github/workflows/ci-rust.yml'
+      - 'Dockerfile'
+      - '.dockerignore'
   pull_request:
+    paths-ignore:
+      - 'rust/**'
+      - '.github/workflows/ci-rust.yml'
+      - 'Dockerfile'
+      - '.dockerignore'
   workflow_dispatch:
 
 permissions:

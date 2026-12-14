@@ -358,36 +358,34 @@ impl SalinhaApp {
         let previous_tab = self.picker_tab;
         let previous_selected = self.picker_selected_id.clone();
 
-        let filtered_for_arrows = self.picker_filtered_sources();
-        let arrow_delta = if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-            Some(-1_i32)
-        } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-            Some(1_i32)
-        } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-            Some(-(self.picker_cols as i32))
-        } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-            Some(self.picker_cols as i32)
-        } else {
-            None
-        };
-        if let Some(delta) = arrow_delta {
-            if !filtered_for_arrows.is_empty() {
+        let filtered = self.picker_filtered_sources();
+        if !ctx.egui_wants_keyboard_input() && !filtered.is_empty() {
+            let arrow_delta = if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                Some(-1_i32)
+            } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                Some(1_i32)
+            } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                Some(-(self.picker_cols as i32))
+            } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                Some(self.picker_cols as i32)
+            } else {
+                None
+            };
+            if let Some(delta) = arrow_delta {
                 let current_idx = self
                     .picker_selected_id
                     .as_ref()
-                    .and_then(|id| filtered_for_arrows.iter().position(|s| &s.id == id))
+                    .and_then(|id| filtered.iter().position(|s| &s.id == id))
                     .unwrap_or(0);
-                let new_idx = (current_idx as i32 + delta)
-                    .clamp(0, filtered_for_arrows.len() as i32 - 1)
-                    as usize;
-                self.picker_selected_id = Some(filtered_for_arrows[new_idx].id.clone());
+                let new_idx =
+                    (current_idx as i32 + delta).clamp(0, filtered.len() as i32 - 1) as usize;
+                self.picker_selected_id = Some(filtered[new_idx].id.clone());
             }
         }
         if self.picker_selected_id != previous_selected {
             self.sync_picker_audio_to_selected_source();
         }
 
-        let filtered = self.picker_filtered_sources();
         let audio_apps = self.audio_apps.clone();
         let monitors_count = self
             .sources

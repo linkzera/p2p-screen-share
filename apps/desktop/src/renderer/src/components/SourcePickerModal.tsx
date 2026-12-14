@@ -533,7 +533,7 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
                   value={selectedAppIndex ?? ''}
                   onChange={(e) => {
                     audioTouchedRef.current = true;
-                    setSelectedAppIndex(Number(e.target.value));
+                    setSelectedAppIndex(e.target.value === '' ? undefined : Number(e.target.value));
                   }}
                 >
                   {audioInfo?.apps.length === 0 && (

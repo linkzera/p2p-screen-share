@@ -36,15 +36,6 @@ fn open_log_append(path: &Path) -> Option<File> {
     OpenOptions::new().create(true).append(true).open(path).ok()
 }
 
-fn append_to_log_file(bytes: &[u8]) {
-    let Some(path) = log_file_path() else {
-        return;
-    };
-    if let Some(mut file) = open_log_append(&path) {
-        let _ = file.write_all(bytes);
-    }
-}
-
 /// `MakeWriter` do `tracing-subscriber` que anexa tudo no mesmo
 /// `salinha.log` (com rotação de 1 MB), best-effort e sem pânico.
 #[derive(Debug, Default, Clone, Copy)]
@@ -119,12 +110,14 @@ impl Default for DiagnosticsLog {
 impl DiagnosticsLog {
     /// Appends a sanitized operational log line (never pass passwords, tokens, or SDPs).
     pub fn push(&mut self, msg: impl AsRef<str>) {
+        let text = msg.as_ref();
         let secs = self.started_at.elapsed().as_secs_f64();
-        let line = format!("[+{secs:07.2}s] {}", msg.as_ref());
+        let line = format!("[+{secs:07.2}s] {text}");
         if self.lines.len() >= MAX_LOG_LINES {
             self.lines.pop_front();
         }
-        append_to_log_file(format!("{line}\n").as_bytes());
+        // O FileLogMakeWriter do tracing já persiste em salinha.log sem I/O síncrono sob lock de snapshot.
+        tracing::info!(target: "salinha_diag", "{text}");
         self.lines.push_back(line);
     }
 
@@ -148,7 +141,7 @@ impl DiagnosticsLog {
         // Só o host (nunca userinfo/credenciais embutidas na URL digitada).
         let signaling_host = parse_signaling_url(signaling_url)
             .map(|parsed| parsed.host)
-            .unwrap_or_else(|| signaling_url.to_owned());
+            .unwrap_or_else(|| "<url-invalida>".to_owned());
         out.push_str(&format!("Sinalização: {signaling_host}\n"));
         out.push_str(&format!(
             "Sala: {} | PeerId: {} | Peers: {} | Qualidade: {}\n",

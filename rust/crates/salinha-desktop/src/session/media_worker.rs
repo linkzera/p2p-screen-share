@@ -244,7 +244,7 @@ pub(super) fn stop_local_stream(
     }
     if let Ok(mut s) = snapshot.lock() {
         s.is_streaming = false;
-        s.diagnostics.push("Transmissão encerrada");
+        s.push_diag("Transmissão encerrada");
     }
     egui_ctx.request_repaint();
 }

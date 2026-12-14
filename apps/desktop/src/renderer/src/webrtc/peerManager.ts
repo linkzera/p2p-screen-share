@@ -552,52 +552,55 @@ export class RoomPeerManager {
   async collectInboundVideoStats(): Promise<Record<string, InboundVideoStats>> {
     const out: Record<string, InboundVideoStats> = {};
     const now = Date.now();
-    for (const [peerId, entry] of this.inboundPeers) {
-      try {
-        if (typeof entry.pc.getStats !== 'function') continue;
-        const report = await entry.pc.getStats();
-        let inbound: Record<string, unknown> | undefined;
-        report.forEach((stat) => {
-          const record = stat as unknown as Record<string, unknown>;
-          if (
-            record.type === 'inbound-rtp' &&
-            (record.kind === 'video' || record.mediaType === 'video')
-          ) {
-            inbound = record;
+    await Promise.all(
+      Array.from(this.inboundPeers.entries()).map(async ([peerId, entry]) => {
+        try {
+          if (typeof entry.pc.getStats !== 'function') return;
+          const report = await entry.pc.getStats();
+          let inbound: Record<string, unknown> | undefined;
+          for (const stat of report.values()) {
+            const record = stat as unknown as Record<string, unknown>;
+            if (
+              record.type === 'inbound-rtp' &&
+              (record.kind === 'video' || record.mediaType === 'video')
+            ) {
+              inbound = record;
+              break;
+            }
           }
-        });
-        if (!inbound) continue;
-        const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
-        const bytes = num(inbound.bytesReceived);
-        const frames = num(inbound.framesDecoded) || num(inbound.framesReceived);
-        const lost = num(inbound.packetsLost);
-        const packetTotal = num(inbound.packetsReceived) + lost;
-        const prev = this.inboundStatsCache.get(peerId);
-        let kbps = 0;
-        let fps = Math.round(num(inbound.framesPerSecond));
-        let lossPct = 0;
-        if (prev && now > prev.at) {
-          const dtSec = (now - prev.at) / 1000;
-          kbps = Math.max(0, Math.round(((bytes - prev.bytes) * 8) / dtSec / 1000));
-          fps = Math.max(0, Math.round((frames - prev.frames) / dtSec));
-          const lostDelta = lost - prev.lost;
-          const totalDelta = packetTotal - prev.packetTotal;
-          lossPct =
-            totalDelta > 0 ? Math.round((Math.max(0, lostDelta) / totalDelta) * 1000) / 10 : 0;
+          if (!inbound) return;
+          const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+          const bytes = num(inbound.bytesReceived);
+          const frames = num(inbound.framesDecoded) || num(inbound.framesReceived);
+          const lost = num(inbound.packetsLost);
+          const packetTotal = num(inbound.packetsReceived) + lost;
+          const prev = this.inboundStatsCache.get(peerId);
+          let kbps = 0;
+          let fps = Math.round(num(inbound.framesPerSecond));
+          let lossPct = 0;
+          if (prev && now > prev.at) {
+            const dtSec = (now - prev.at) / 1000;
+            kbps = Math.max(0, Math.round(((bytes - prev.bytes) * 8) / dtSec / 1000));
+            fps = Math.max(0, Math.round((frames - prev.frames) / dtSec));
+            const lostDelta = lost - prev.lost;
+            const totalDelta = packetTotal - prev.packetTotal;
+            lossPct =
+              totalDelta > 0 ? Math.round((Math.max(0, lostDelta) / totalDelta) * 1000) / 10 : 0;
+          }
+          this.inboundStatsCache.set(peerId, { bytes, frames, lost, packetTotal, at: now });
+          out[peerId] = {
+            kbps,
+            fps,
+            width: num(inbound.frameWidth),
+            height: num(inbound.frameHeight),
+            lossPct,
+            jitterMs: Math.round(num(inbound.jitter) * 1000),
+          };
+        } catch {
+          // Stats are best-effort telemetry; one bad PC must not break the poll.
         }
-        this.inboundStatsCache.set(peerId, { bytes, frames, lost, packetTotal, at: now });
-        out[peerId] = {
-          kbps,
-          fps,
-          width: num(inbound.frameWidth),
-          height: num(inbound.frameHeight),
-          lossPct,
-          jitterMs: Math.round(num(inbound.jitter) * 1000),
-        };
-      } catch {
-        // Stats are best-effort telemetry; one bad PC must not break the poll.
-      }
-    }
+      }),
+    );
     return out;
   }
 

@@ -60,7 +60,15 @@ pub struct SessionSnapshot {
     pub quality: QualityPreset,
     pub status_error: Option<String>,
     pub local_preview_slot: Arc<Mutex<Option<SharedVideoFrame>>>,
-    pub diagnostics: DiagnosticsLog,
+    pub diagnostics: Arc<Mutex<DiagnosticsLog>>,
+}
+
+impl SessionSnapshot {
+    pub fn push_diag(&self, msg: impl AsRef<str>) {
+        if let Ok(mut d) = self.diagnostics.lock() {
+            d.push(msg);
+        }
+    }
 }
 
 impl Default for SessionSnapshot {
@@ -75,7 +83,7 @@ impl Default for SessionSnapshot {
             quality: QualityPreset::P720F30,
             status_error: None,
             local_preview_slot: Arc::new(Mutex::new(None)),
-            diagnostics: DiagnosticsLog::default(),
+            diagnostics: Arc::new(Mutex::new(DiagnosticsLog::default())),
         }
     }
 }

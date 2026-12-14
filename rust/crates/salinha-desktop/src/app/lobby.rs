@@ -8,8 +8,8 @@ use crate::config::{
 };
 use crate::session::{ConnectionStatus, SessionCommand, SessionSnapshot};
 use crate::theme::{
-    self, BG_PRIMARY, BG_SECONDARY, BORDER, DANGER, DANGER_BG, DANGER_TEXT, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, WARNING_TEXT,
+    self, ACCENT_TEXT, BG_PRIMARY, BG_SECONDARY, BORDER, DANGER, DANGER_BG, DANGER_TEXT,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_TEXT,
 };
 
 use super::{PickerIntent, SalinhaApp};
@@ -34,6 +34,9 @@ impl SalinhaApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_PRIMARY))
             .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     let top_pad = ((ui.available_height() - 620.0) * 0.38).max(20.0);
                     ui.add_space(top_pad);
@@ -113,6 +116,24 @@ impl SalinhaApp {
                                     .margin(Margin::symmetric(12, 9))
                                     .desired_width(f32::INFINITY),
                             );
+                            if room_resp.lost_focus()
+                                && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                if can_join {
+                                    self.pending_auto_stream = None;
+                                    let join_code = self.room_input.clone();
+                                    self.record_entry_histories(Some(&join_code));
+                                    self.persist_prefs();
+                                    self.session.send(SessionCommand::JoinOrCreate {
+                                        signaling_url: self.prefs.signaling_url.trim().to_owned(),
+                                        room_code: Some(join_code),
+                                        display_name: self.prefs.display_name.clone(),
+                                        password: Some(self.password_input.clone()),
+                                    });
+                                } else {
+                                    self.lobby_focus_target = Some("password");
+                                }
+                            }
                             if self.lobby_focus_target == Some("room_code") {
                                 room_resp.request_focus();
                                 self.lobby_focus_target = None;
@@ -153,13 +174,43 @@ impl SalinhaApp {
 
                             theme::field_label(ui, "Senha da sala (opcional)");
                             ui.add_space(4.0);
-                            ui.add(
+                            let pass_resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.password_input)
                                     .password(true)
                                     .hint_text("Mín. 4 caracteres se desejar proteger")
                                     .margin(Margin::symmetric(12, 9))
                                     .desired_width(f32::INFINITY),
                             );
+                            if self.lobby_focus_target == Some("password") {
+                                pass_resp.request_focus();
+                                self.lobby_focus_target = None;
+                            }
+                            if pass_resp.lost_focus()
+                                && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                if can_join {
+                                    self.pending_auto_stream = None;
+                                    let join_code = self.room_input.clone();
+                                    self.record_entry_histories(Some(&join_code));
+                                    self.persist_prefs();
+                                    self.session.send(SessionCommand::JoinOrCreate {
+                                        signaling_url: self.prefs.signaling_url.trim().to_owned(),
+                                        room_code: Some(join_code),
+                                        display_name: self.prefs.display_name.clone(),
+                                        password: Some(self.password_input.clone()),
+                                    });
+                                } else if can_create {
+                                    self.pending_auto_stream = None;
+                                    self.record_entry_histories(None);
+                                    self.persist_prefs();
+                                    self.session.send(SessionCommand::JoinOrCreate {
+                                        signaling_url: self.prefs.signaling_url.trim().to_owned(),
+                                        room_code: None,
+                                        display_name: self.prefs.display_name.clone(),
+                                        password: Some(self.password_input.clone()),
+                                    });
+                                }
+                            }
                             if password_too_short {
                                 ui.label(
                                     RichText::new(format!(
@@ -324,20 +375,32 @@ impl SalinhaApp {
                                 }
                             }
 
+                            if !self.show_lobby_server && url_invalid {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "URL de sinalização inválida. Abra \"Servidor de sinalização\" para corrigir.",
+                                    )
+                                    .size(12.0)
+                                    .color(DANGER_TEXT),
+                                );
+                            }
+
                             ui.add_space(12.0);
                             if ui
                                 .add(theme::secondary_button("Copiar diagnóstico"))
                                 .clicked()
                             {
-                                let report = snap.diagnostics.format_report(
-                                    &self.prefs.signaling_url,
-                                    snap.room_code.as_deref(),
-                                    snap.local_peer_id.as_deref(),
-                                    snap.quality,
-                                    snap.peers.len() + 1,
+                                self.copy_diagnostics(ui.ctx(), snap);
+                            }
+
+                            if let Some(toast) = &self.toast {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(&toast.text)
+                                        .size(12.5)
+                                        .color(ACCENT_TEXT),
                                 );
-                                ui.ctx().copy_text(report);
-                                self.show_toast("Diagnóstico copiado!", ui.ctx());
                             }
 
                             if busy {
@@ -364,6 +427,7 @@ impl SalinhaApp {
                                     });
                             }
                         });
+                });
                 });
             });
     }

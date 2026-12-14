@@ -139,7 +139,7 @@ function isValidPeerInfo(value: unknown): value is PeerInfo {
     isRecord(value) &&
     isValidId(value.peerId) &&
     isNonEmptyString(value.displayName) &&
-    value.displayName.length <= MAX_DISPLAY_NAME_LENGTH &&
+    [...value.displayName].length <= MAX_DISPLAY_NAME_LENGTH &&
     typeof value.isStreaming === 'boolean'
   );
 }

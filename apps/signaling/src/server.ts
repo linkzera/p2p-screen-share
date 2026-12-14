@@ -5,6 +5,7 @@ import {
   MAX_PARTICIPANTS,
   PROTOCOL_VERSION,
   ROOM_CODE_LENGTH,
+  isSupportedProtocolVersion,
   parseClientMessage,
   sanitizeDisplayName,
   type PeerInfo,
@@ -216,11 +217,12 @@ export async function createSignalingServer(
   heartbeatTimer?.unref();
 
   function broadcastToRoom(room: Room, excludePeerId: string, msg: ServerMessage): void {
+    const payload = JSON.stringify(msg);
     for (const participantId of room.participants) {
       if (participantId === excludePeerId) continue;
       const participant = peers.get(participantId);
-      if (participant) {
-        send(participant.ws, msg);
+      if (participant && participant.ws.readyState === WebSocket.OPEN) {
+        participant.ws.send(payload);
       }
     }
   }
@@ -357,7 +359,7 @@ export async function createSignalingServer(
 
         switch (msg.type) {
           case 'create-room': {
-            if (msg.protocolVersion !== undefined && msg.protocolVersion > PROTOCOL_VERSION) {
+            if (!isSupportedProtocolVersion(msg.protocolVersion)) {
               send(ws, {
                 type: 'error',
                 code: 'UNSUPPORTED_PROTOCOL',
@@ -404,7 +406,7 @@ export async function createSignalingServer(
           }
 
           case 'join-room': {
-            if (msg.protocolVersion !== undefined && msg.protocolVersion > PROTOCOL_VERSION) {
+            if (!isSupportedProtocolVersion(msg.protocolVersion)) {
               send(ws, {
                 type: 'error',
                 code: 'UNSUPPORTED_PROTOCOL',

@@ -119,10 +119,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-win | Out-Null
           Copy-Item rust/target/release/salinha-desktop.exe "release-win/Salinha-P2P-$version-windows-x86_64.exe"
 
-      - name: Generate release notes
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/generate-release-notes.mjs --tag "${{ github.ref_name }}" --out release-notes.md
-
       - name: Attach Windows asset to draft release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
@@ -131,7 +127,6 @@ jobs:
           token: ${{ secrets.RELEASES_REPO_TOKEN }}
           tag_name: ${{ github.ref_name }}
           draft: true
-          body_path: release-notes.md
           files: release-win/*
 
   build-linux-electron:
@@ -170,10 +165,6 @@ jobs:
           VITE_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
-      - name: Generate release notes
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/generate-release-notes.mjs --tag "${{ github.ref_name }}" --out release-notes.md
-
       - name: Attach Linux assets to draft release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
@@ -182,7 +173,6 @@ jobs:
           token: ${{ secrets.RELEASES_REPO_TOKEN }}
           tag_name: ${{ github.ref_name }}
           draft: true
-          body_path: release-notes.md
           files: |
             apps/desktop/release/*.AppImage
             apps/desktop/release/latest-linux.yml

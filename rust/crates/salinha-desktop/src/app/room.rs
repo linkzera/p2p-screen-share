@@ -57,7 +57,7 @@ impl SalinhaApp {
                     } else if snap.is_streaming {
                         "oculta"
                     } else {
-                        "conectando"
+                        "assistindo"
                     };
                     let local_fill = if snap.is_streaming {
                         DANGER_BG
@@ -87,7 +87,7 @@ impl SalinhaApp {
                         } else if peer.is_streaming {
                             ("ao vivo", DANGER_BG, DANGER_TEXT)
                         } else {
-                            ("conectando", WARNING_BG, WARNING_TEXT)
+                            ("assistindo", BG_TERTIARY, TEXT_SECONDARY)
                         };
                         let btn = egui::Button::new(
                             RichText::new(format!("{} • {state}", peer.display_name))
@@ -358,7 +358,8 @@ impl SalinhaApp {
                 if let Some(err) = &snap.status_error {
                     ui.add_space(4.0);
                     ui.label(RichText::new(err).size(12.5).color(DANGER_TEXT));
-                } else if let Some(toast) = &self.toast {
+                }
+                if let Some(toast) = &self.toast {
                     ui.add_space(4.0);
                     let dismissed = ui
                         .add(
@@ -449,28 +450,32 @@ impl SalinhaApp {
                 }
 
                 ui.spacing_mut().item_spacing = Vec2::splat(gap);
-                for row_tiles in tiles.chunks(cols) {
-                    ui.horizontal(|ui| {
-                        for tile in row_tiles {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(tile_w, tile_h),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| match tile {
-                                    TileKind::Remote(peer) => {
-                                        self.render_remote_tile(ui, peer, false);
-                                    }
-                                    TileKind::LocalPreview => {
-                                        self.render_local_preview_tile(
-                                            ui,
-                                            &snap.local_preview_slot,
-                                            snap,
-                                        );
-                                    }
-                                },
-                            );
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for row_tiles in tiles.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                for tile in row_tiles {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(tile_w, tile_h),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| match tile {
+                                            TileKind::Remote(peer) => {
+                                                self.render_remote_tile(ui, peer, false);
+                                            }
+                                            TileKind::LocalPreview => {
+                                                self.render_local_preview_tile(
+                                                    ui,
+                                                    &snap.local_preview_slot,
+                                                    snap,
+                                                );
+                                            }
+                                        },
+                                    );
+                                }
+                            });
                         }
                     });
-                }
             });
     }
 }

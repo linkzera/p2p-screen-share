@@ -425,15 +425,7 @@ impl SalinhaApp {
                 }
                 Action::Diagnostics => {
                     if in_room && ui.add(theme::secondary_button("Diagnóstico")).clicked() {
-                        let report = snap.diagnostics.format_report(
-                            &self.prefs.signaling_url,
-                            snap.room_code.as_deref(),
-                            snap.local_peer_id.as_deref(),
-                            snap.quality,
-                            snap.peers.len() + 1,
-                        );
-                        ui.ctx().copy_text(report);
-                        self.show_toast("Diagnóstico copiado!", ui.ctx());
+                        self.copy_diagnostics(ui.ctx(), snap);
                     }
                 }
                 Action::Participants => {
@@ -722,6 +714,24 @@ impl SalinhaApp {
         }
     }
 
+    pub(super) fn copy_diagnostics(&mut self, ctx: &egui::Context, snap: &SessionSnapshot) {
+        let report = snap
+            .diagnostics
+            .lock()
+            .map(|d| {
+                d.format_report(
+                    &self.prefs.signaling_url,
+                    snap.room_code.as_deref(),
+                    snap.local_peer_id.as_deref(),
+                    snap.quality,
+                    snap.peers.len() + 1,
+                )
+            })
+            .unwrap_or_default();
+        ctx.copy_text(report);
+        self.show_toast("Diagnóstico copiado!", ctx);
+    }
+
     /// `revision` advances — zero `Vec<u8>` clones on the UI thread.
     /// Função associada (sem `&mut self`) para reuso também na viewport do PiP.
     fn draw_video_slot(
@@ -731,33 +741,33 @@ impl SalinhaApp {
         slot: &Arc<Mutex<Option<SharedVideoFrame>>>,
     ) {
         let current_rev = textures.get(key).map(|t| t.revision).unwrap_or(0);
-        if let Ok(guard) = slot.lock() {
-            if let Some(frame) = guard.as_ref() {
-                if frame.width > 0 && frame.height > 0 && frame.revision != current_rev {
-                    let image = ColorImage::from_rgba_unmultiplied(
+        let pending_image = slot.lock().ok().and_then(|guard| {
+            let frame = guard.as_ref()?;
+            if frame.width > 0 && frame.height > 0 && frame.revision != current_rev {
+                Some((
+                    frame.revision,
+                    ColorImage::from_rgba_unmultiplied(
                         [frame.width as usize, frame.height as usize],
                         &frame.rgba,
+                    ),
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some((revision, image)) = pending_image {
+            match textures.get_mut(key) {
+                Some(tex_slot) => {
+                    tex_slot.handle.set(image, TextureOptions::LINEAR);
+                    tex_slot.revision = revision;
+                }
+                None => {
+                    let handle = ui.ctx().load_texture(
+                        format!("video_{key}"),
+                        image,
+                        TextureOptions::LINEAR,
                     );
-                    match textures.get_mut(key) {
-                        Some(tex_slot) => {
-                            tex_slot.handle.set(image, TextureOptions::LINEAR);
-                            tex_slot.revision = frame.revision;
-                        }
-                        None => {
-                            let handle = ui.ctx().load_texture(
-                                format!("video_{key}"),
-                                image,
-                                TextureOptions::LINEAR,
-                            );
-                            textures.insert(
-                                key.to_owned(),
-                                TextureSlot {
-                                    revision: frame.revision,
-                                    handle,
-                                },
-                            );
-                        }
-                    }
+                    textures.insert(key.to_owned(), TextureSlot { revision, handle });
                 }
             }
         }

@@ -13,6 +13,7 @@ impl SalinhaApp {
         if active {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             self.window_fullscreen = false;
+            self.focused_peer_id = None;
         } else {
             self.focused_peer_id = Some(peer_id.to_owned());
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
@@ -24,6 +25,7 @@ impl SalinhaApp {
         if self.window_fullscreen {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             self.window_fullscreen = false;
+            self.focused_peer_id = None;
         }
     }
 

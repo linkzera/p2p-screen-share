@@ -88,7 +88,7 @@ fn teardown_room_session(
         s.peers.clear();
         s.is_streaming = false;
         s.status_error = status_error;
-        s.diagnostics.push(diagnostic);
+        s.push_diag(diagnostic);
     }
     egui_ctx.request_repaint();
 }
@@ -108,7 +108,15 @@ pub(super) async fn run_session_loop(
     let (media_tx, mut media_rx) = mpsc::channel::<InternalMediaMsg>(64);
     let mut stream_worker: Option<ActiveStreamWorker> = None;
 
-    let audio_player = AudioPlayer::new().ok();
+    let audio_player = match AudioPlayer::new() {
+        Ok(player) => Some(player),
+        Err(err) => {
+            if let Ok(s) = snapshot.lock() {
+                s.push_diag(format!("Áudio de saída indisponível: {err}"));
+            }
+            None
+        }
+    };
     let mut decode_workers: HashMap<String, PeerDecodeWorker> = HashMap::new();
     let mut audio_decoders: HashMap<String, OpusAudioDecoder> = HashMap::new();
     let mut hidden_peers: HashSet<String> = HashSet::new();
@@ -183,8 +191,7 @@ pub(super) async fn run_session_loop(
                             let signaling_host = parse_signaling_url(&signaling_url)
                                 .map(|parsed| parsed.host)
                                 .unwrap_or_else(|| signaling_url.clone());
-                            s.diagnostics
-                                .push(format!("Conectando em {signaling_host}"));
+                            s.push_diag(format!("Conectando em {signaling_host}"));
                         }
                         egui_ctx.request_repaint();
 
@@ -252,7 +259,7 @@ pub(super) async fn run_session_loop(
                             s.is_streaming = true;
                             s.quality = quality;
                             s.status_error = None;
-                            s.diagnostics.push(format!(
+                            s.push_diag(format!(
                                 "Iniciou transmissão {} ({})",
                                 quality.label(),
                                 source_id
@@ -360,7 +367,7 @@ pub(super) async fn run_session_loop(
                         {
                             let mut s = snapshot.lock().unwrap();
                             s.connection = ConnectionStatus::Connected;
-                            s.diagnostics.push("WebSocket conectado à sinalização");
+                            s.push_diag("WebSocket conectado à sinalização");
                         }
                         if let (Some(handle), Some(join)) = (sig_handle.as_ref(), active_join.as_ref()) {
                             let display_name = (!join.display_name.is_empty()).then(|| join.display_name.clone());
@@ -413,8 +420,7 @@ pub(super) async fn run_session_loop(
                         } else {
                             let mut s = snapshot.lock().unwrap();
                             s.connection = ConnectionStatus::Reconnecting { attempt, delay_ms };
-                            s.diagnostics
-                                .push(format!("Reconectando (#{attempt}) em {delay_ms}ms"));
+                            s.push_diag(format!("Reconectando (#{attempt}) em {delay_ms}ms"));
                             egui_ctx.request_repaint();
                         }
                     }
@@ -429,7 +435,7 @@ pub(super) async fn run_session_loop(
                         {
                             let mut s = snapshot.lock().unwrap();
                             s.status_error = Some(err.clone());
-                            s.diagnostics.push(format!("Erro de sinalização: {err}"));
+                            s.push_diag(format!("Erro de sinalização: {err}"));
                         }
                         egui_ctx.request_repaint();
                     }
@@ -449,7 +455,7 @@ pub(super) async fn run_session_loop(
                                     s.display_name = display_name.clone();
                                     s.peers.clear();
                                     s.status_error = None;
-                                    s.diagnostics.push(format!("Sala criada: {room_code}"));
+                                    s.push_diag(format!("Sala criada: {room_code}"));
                                 }
                             }
                             ServerMessage::RoomJoined { room_code, peer_id, display_name, peers, .. } => {
@@ -511,7 +517,7 @@ pub(super) async fn run_session_loop(
                                     s.display_name = display_name.clone();
                                     s.peers = views;
                                     s.status_error = None;
-                                    s.diagnostics.push(format!("Entrou na sala {room_code}"));
+                                    s.push_diag(format!("Entrou na sala {room_code}"));
                                 }
                             }
                             ServerMessage::PeerJoined { peer } => {
@@ -545,7 +551,7 @@ pub(super) async fn run_session_loop(
                                             frame_slot: slot,
                                         });
                                     }
-                                    s.diagnostics.push(format!("Participante entrou: {}", peer.display_name));
+                                    s.push_diag(format!("Participante entrou: {}", peer.display_name));
                                 }
                                 if let Some(worker) = stream_worker.as_ref() {
                                     let peer_count = snapshot.lock().unwrap().peers.len().max(1);
@@ -565,7 +571,12 @@ pub(super) async fn run_session_loop(
                                 {
                                     let mut s = snapshot.lock().unwrap();
                                     s.peers.retain(|p| &p.peer_id != peer_id);
-                                    s.diagnostics.push(format!("Participante saiu: {peer_id}"));
+                                    s.push_diag(format!("Participante saiu: {peer_id}"));
+                                }
+                                if let Some(worker) = stream_worker.as_ref() {
+                                    let peer_count = snapshot.lock().unwrap().peers.len().max(1);
+                                    let enc = compute_outbound_video_encoding(current_quality, peer_count);
+                                    worker.target_bitrate.store(enc.max_bitrate, Ordering::Relaxed);
                                 }
                             }
                             ServerMessage::PeerStreamState { peer_id, is_streaming } => {
@@ -610,7 +621,7 @@ pub(super) async fn run_session_loop(
                                 } else {
                                     let mut s = snapshot.lock().unwrap();
                                     s.status_error = Some(message.clone());
-                                    s.diagnostics.push(format!("Erro [{code}]: {message}"));
+                                    s.push_diag(format!("Erro [{code}]: {message}"));
                                 }
                             }
                             _ => {}
@@ -709,7 +720,7 @@ pub(super) async fn run_session_loop(
                     }
                     Some(RtcEvent::Error { peer_id, message }) => {
                         let mut s = snapshot.lock().unwrap();
-                        s.diagnostics.push(format!(
+                        s.push_diag(format!(
                             "RTC [{}]: {message}",
                             peer_id.as_deref().unwrap_or("local")
                         ));
@@ -721,7 +732,7 @@ pub(super) async fn run_session_loop(
                     }
                     Some(RtcEvent::PeerConnected { peer_id, outbound }) => {
                         let mut s = snapshot.lock().unwrap();
-                        s.diagnostics.push(format!(
+                        s.push_diag(format!(
                             "P2P conectado ({}): {peer_id}",
                             if outbound { "envio" } else { "recepção" }
                         ));
@@ -736,7 +747,7 @@ pub(super) async fn run_session_loop(
                     }
                     Some(RtcEvent::PeerDisconnected { peer_id, outbound }) => {
                         let mut s = snapshot.lock().unwrap();
-                        s.diagnostics.push(format!(
+                        s.push_diag(format!(
                             "P2P desconectado ({}): {peer_id}",
                             if outbound { "envio" } else { "recepção" }
                         ));
@@ -779,7 +790,7 @@ pub(super) async fn run_session_loop(
                     Some(InternalMediaMsg::Error(msg)) => {
                         let mut s = snapshot.lock().unwrap();
                         s.status_error = Some(msg.clone());
-                        s.diagnostics.push(format!("Erro de mídia: {msg}"));
+                        s.push_diag(format!("Erro de mídia: {msg}"));
                     }
                     Some(InternalMediaMsg::StreamStopped(err_msg)) => {
                         if stream_worker.is_none() && rtc_mgr.is_none() {
@@ -798,7 +809,7 @@ pub(super) async fn run_session_loop(
                         if let Some(msg) = err_msg {
                             let mut s = snapshot.lock().unwrap();
                             s.status_error = Some(msg.clone());
-                            s.diagnostics.push(format!("Captura encerrada: {msg}"));
+                            s.push_diag(format!("Captura encerrada: {msg}"));
                         }
                     }
                     None => {}

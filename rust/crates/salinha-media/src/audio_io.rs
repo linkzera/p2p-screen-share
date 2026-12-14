@@ -64,30 +64,39 @@ impl AudioPlayer {
                 err_fn,
                 None,
             ),
-            SampleFormat::I16 => device.build_output_stream(
-                config,
-                move |out: &mut [i16], _| {
-                    let mut tmp = vec![0.0_f32; out.len()];
-                    mix_into_output(&mut tmp, &cb_state);
-                    for (dst, &src) in out.iter_mut().zip(tmp.iter()) {
-                        *dst = (src.clamp(-1.0, 1.0) * (i16::MAX as f32)) as i16;
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            SampleFormat::U16 => device.build_output_stream(
-                config,
-                move |out: &mut [u16], _| {
-                    let mut tmp = vec![0.0_f32; out.len()];
-                    mix_into_output(&mut tmp, &cb_state);
-                    for (dst, &src) in out.iter_mut().zip(tmp.iter()) {
-                        *dst = (((src.clamp(-1.0, 1.0) + 1.0) * 0.5) * (u16::MAX as f32)) as u16;
-                    }
-                },
-                err_fn,
-                None,
-            ),
+            SampleFormat::I16 => {
+                let mut tmp = Vec::new();
+                device.build_output_stream(
+                    config,
+                    move |out: &mut [i16], _| {
+                        tmp.resize(out.len(), 0.0);
+                        tmp.fill(0.0);
+                        mix_into_output(&mut tmp, &cb_state);
+                        for (dst, &src) in out.iter_mut().zip(tmp.iter()) {
+                            *dst = (src.clamp(-1.0, 1.0) * (i16::MAX as f32)) as i16;
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::U16 => {
+                let mut tmp = Vec::new();
+                device.build_output_stream(
+                    config,
+                    move |out: &mut [u16], _| {
+                        tmp.resize(out.len(), 0.0);
+                        tmp.fill(0.0);
+                        mix_into_output(&mut tmp, &cb_state);
+                        for (dst, &src) in out.iter_mut().zip(tmp.iter()) {
+                            *dst =
+                                (((src.clamp(-1.0, 1.0) + 1.0) * 0.5) * (u16::MAX as f32)) as u16;
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
             other => {
                 return Err(MediaError::AudioIo(format!(
                     "Formato de saída de áudio não suportado: {other:?}"
@@ -250,28 +259,44 @@ impl SystemAudioCapture {
                 err_fn,
                 None,
             ),
-            SampleFormat::I16 => device.build_input_stream(
-                config,
-                move |data: &[i16], _| {
-                    let converted: Vec<f32> =
-                        data.iter().map(|&s| f32::from(s) / 32768.0).collect();
-                    push_captured_samples(&converted, src_rate, src_channels, &acc_i16, &tx_i16);
-                },
-                err_fn,
-                None,
-            ),
-            SampleFormat::U16 => device.build_input_stream(
-                config,
-                move |data: &[u16], _| {
-                    let converted: Vec<f32> = data
-                        .iter()
-                        .map(|&s| (f32::from(s) / 32768.0) - 1.0)
-                        .collect();
-                    push_captured_samples(&converted, src_rate, src_channels, &acc_u16, &tx_u16);
-                },
-                err_fn,
-                None,
-            ),
+            SampleFormat::I16 => {
+                let mut converted = Vec::new();
+                device.build_input_stream(
+                    config,
+                    move |data: &[i16], _| {
+                        converted.clear();
+                        converted.extend(data.iter().map(|&s| f32::from(s) / 32768.0));
+                        push_captured_samples(
+                            &converted,
+                            src_rate,
+                            src_channels,
+                            &acc_i16,
+                            &tx_i16,
+                        );
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::U16 => {
+                let mut converted = Vec::new();
+                device.build_input_stream(
+                    config,
+                    move |data: &[u16], _| {
+                        converted.clear();
+                        converted.extend(data.iter().map(|&s| (f32::from(s) / 32768.0) - 1.0));
+                        push_captured_samples(
+                            &converted,
+                            src_rate,
+                            src_channels,
+                            &acc_u16,
+                            &tx_u16,
+                        );
+                    },
+                    err_fn,
+                    None,
+                )
+            }
             other => {
                 return Err(MediaError::AudioIo(format!(
                     "Formato loopback não suportado: {other:?}"

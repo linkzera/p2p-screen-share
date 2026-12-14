@@ -66,13 +66,16 @@ pub enum RtcEvent {
     },
 }
 
-enum PeerCmd {
+enum PeerCtrlCmd {
     AcceptAnswer(String),
     AddRemoteCandidate(IceCandidatePayload),
-    SendVideo(Arc<EncodedVideoFrame>),
-    SendAudio(Arc<EncodedAudioFrame>),
     SetPaused(bool),
     Close,
+}
+
+enum PeerMediaCmd {
+    SendVideo(Arc<EncodedVideoFrame>),
+    SendAudio(Arc<EncodedAudioFrame>),
 }
 
 /// Como uma sessão outbound terminou: fechamento intencional (peer saiu,
@@ -94,11 +97,12 @@ pub const MAX_OUTBOUND_RESTART_ATTEMPTS: u32 = 3;
 const ICE_DISCONNECTED_GRACE: Duration = Duration::from_secs(10);
 
 struct OutboundHandle {
-    cmd_tx: mpsc::Sender<PeerCmd>,
+    ctrl_tx: mpsc::UnboundedSender<PeerCtrlCmd>,
+    media_tx: mpsc::Sender<PeerMediaCmd>,
 }
 
 struct InboundHandle {
-    cmd_tx: mpsc::Sender<PeerCmd>,
+    ctrl_tx: mpsc::UnboundedSender<PeerCtrlCmd>,
 }
 
 /// Manages symmetric unidirectional WebRTC connections via `str0m`:
@@ -162,10 +166,10 @@ impl RoomRtcManager {
         self.remote_peer_ids.remove(peer_id);
         self.paused_outbound_peers.remove(peer_id);
         if let Some(handle) = self.outbound_peers.remove(peer_id) {
-            let _ = handle.cmd_tx.try_send(PeerCmd::Close);
+            let _ = handle.ctrl_tx.send(PeerCtrlCmd::Close);
         }
         if let Some(handle) = self.inbound_peers.remove(peer_id) {
-            let _ = handle.cmd_tx.try_send(PeerCmd::Close);
+            let _ = handle.ctrl_tx.send(PeerCtrlCmd::Close);
         }
     }
 
@@ -180,7 +184,7 @@ impl RoomRtcManager {
             }
         } else {
             for (_, handle) in self.outbound_peers.drain() {
-                let _ = handle.cmd_tx.try_send(PeerCmd::Close);
+                let _ = handle.ctrl_tx.send(PeerCtrlCmd::Close);
             }
         }
     }
@@ -192,8 +196,8 @@ impl RoomRtcManager {
                 continue;
             }
             let _ = handle
-                .cmd_tx
-                .try_send(PeerCmd::SendVideo(Arc::clone(&frame)));
+                .media_tx
+                .try_send(PeerMediaCmd::SendVideo(Arc::clone(&frame)));
         }
     }
 
@@ -201,8 +205,8 @@ impl RoomRtcManager {
     pub fn broadcast_audio_frame(&self, frame: Arc<EncodedAudioFrame>) {
         for handle in self.outbound_peers.values() {
             let _ = handle
-                .cmd_tx
-                .try_send(PeerCmd::SendAudio(Arc::clone(&frame)));
+                .media_tx
+                .try_send(PeerMediaCmd::SendAudio(Arc::clone(&frame)));
         }
     }
 
@@ -221,7 +225,7 @@ impl RoomRtcManager {
             self.paused_outbound_peers.insert(from_peer_id.to_owned());
         }
         if let Some(handle) = self.outbound_peers.get(from_peer_id) {
-            let _ = handle.cmd_tx.try_send(PeerCmd::SetPaused(!receiving));
+            let _ = handle.ctrl_tx.send(PeerCtrlCmd::SetPaused(!receiving));
         }
         if receiving {
             let _ = self.event_tx.try_send(RtcEvent::KeyframeRequested);
@@ -250,7 +254,7 @@ impl RoomRtcManager {
             } => {
                 if !is_streaming {
                     if let Some(handle) = self.inbound_peers.remove(&peer_id) {
-                        let _ = handle.cmd_tx.try_send(PeerCmd::Close);
+                        let _ = handle.ctrl_tx.send(PeerCtrlCmd::Close);
                     }
                 }
             }
@@ -280,7 +284,7 @@ impl RoomRtcManager {
                     return;
                 }
                 if let Some(handle) = self.outbound_peers.get(&from_peer_id) {
-                    let _ = handle.cmd_tx.try_send(PeerCmd::AcceptAnswer(sdp.sdp));
+                    let _ = handle.ctrl_tx.send(PeerCtrlCmd::AcceptAnswer(sdp.sdp));
                 }
             }
             ServerMessage::IceCandidate {
@@ -291,14 +295,14 @@ impl RoomRtcManager {
                 if stream_peer_id == self.local_peer_id {
                     if let Some(handle) = self.outbound_peers.get(&from_peer_id) {
                         let _ = handle
-                            .cmd_tx
-                            .try_send(PeerCmd::AddRemoteCandidate(candidate));
+                            .ctrl_tx
+                            .send(PeerCtrlCmd::AddRemoteCandidate(candidate));
                     }
                 } else if stream_peer_id == from_peer_id {
                     if let Some(handle) = self.inbound_peers.get(&stream_peer_id) {
                         let _ = handle
-                            .cmd_tx
-                            .try_send(PeerCmd::AddRemoteCandidate(candidate));
+                            .ctrl_tx
+                            .send(PeerCtrlCmd::AddRemoteCandidate(candidate));
                     }
                 }
             }
@@ -309,7 +313,7 @@ impl RoomRtcManager {
     pub fn close_all(&mut self) {
         self.set_streaming(false);
         for (_, handle) in self.inbound_peers.drain() {
-            let _ = handle.cmd_tx.try_send(PeerCmd::Close);
+            let _ = handle.ctrl_tx.send(PeerCtrlCmd::Close);
         }
         self.remote_peer_ids.clear();
         self.paused_outbound_peers.clear();
@@ -317,18 +321,20 @@ impl RoomRtcManager {
 
     fn spawn_outbound(&mut self, target_peer_id: String) {
         if let Some(prev) = self.outbound_peers.remove(&target_peer_id) {
-            let _ = prev.cmd_tx.try_send(PeerCmd::Close);
+            let _ = prev.ctrl_tx.send(PeerCtrlCmd::Close);
         }
         let initially_paused = self.paused_outbound_peers.contains(&target_peer_id);
-        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (media_tx, media_rx) = mpsc::channel(32);
         self.outbound_peers
-            .insert(target_peer_id.clone(), OutboundHandle { cmd_tx });
+            .insert(target_peer_id.clone(), OutboundHandle { ctrl_tx, media_tx });
 
         let local_peer_id = self.local_peer_id.clone();
         let event_tx = self.event_tx.clone();
 
         tokio::spawn(async move {
-            let mut cmd_rx = cmd_rx;
+            let mut ctrl_rx = ctrl_rx;
+            let mut media_rx = media_rx;
             let mut attempts = 0u32;
             let mut ever_connected = false;
             loop {
@@ -336,7 +342,8 @@ impl RoomRtcManager {
                     local_peer_id.clone(),
                     target_peer_id.clone(),
                     initially_paused && attempts == 0,
-                    &mut cmd_rx,
+                    &mut ctrl_rx,
+                    &mut media_rx,
                     event_tx.clone(),
                 )
                 .await;
@@ -379,11 +386,11 @@ impl RoomRtcManager {
 
     fn spawn_inbound(&mut self, from_peer_id: String, stream_peer_id: String, offer_sdp: String) {
         if let Some(prev) = self.inbound_peers.remove(&stream_peer_id) {
-            let _ = prev.cmd_tx.try_send(PeerCmd::Close);
+            let _ = prev.ctrl_tx.send(PeerCtrlCmd::Close);
         }
-        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         self.inbound_peers
-            .insert(stream_peer_id.clone(), InboundHandle { cmd_tx });
+            .insert(stream_peer_id.clone(), InboundHandle { ctrl_tx });
 
         let event_tx = self.event_tx.clone();
         tokio::spawn(async move {
@@ -391,7 +398,7 @@ impl RoomRtcManager {
                 from_peer_id,
                 stream_peer_id.clone(),
                 offer_sdp,
-                cmd_rx,
+                ctrl_rx,
                 event_tx.clone(),
             )
             .await
@@ -567,9 +574,17 @@ async fn bind_and_add_local_candidates(
     }
 
     let stun_servers = stun::parse_stun_servers_from_env();
-    for public_addr in
-        stun::discover_public_addrs(socket, &stun_servers, Duration::from_millis(600)).await
-    {
+    let v4_fut = stun::discover_public_addrs(socket, &stun_servers, Duration::from_millis(600));
+    let v6_fut = async {
+        if let Some(sock6) = &sockets.v6 {
+            stun::discover_public_addrs(sock6, &stun_servers, Duration::from_millis(600)).await
+        } else {
+            Vec::new()
+        }
+    };
+    let (v4_addrs, v6_addrs) = tokio::join!(v4_fut, v6_fut);
+
+    for public_addr in v4_addrs {
         if public_addr.ip().is_unspecified() || public_addr.ip().is_loopback() {
             continue;
         }
@@ -581,10 +596,8 @@ async fn bind_and_add_local_candidates(
             rtc.add_local_candidate(candidate);
         }
     }
-    if let (Some(sock6), Some(p6)) = (&sockets.v6, port6) {
-        for public_addr in
-            stun::discover_public_addrs(sock6, &stun_servers, Duration::from_millis(600)).await
-        {
+    if let Some(p6) = port6 {
+        for public_addr in v6_addrs {
             if public_addr.ip().is_unspecified() || public_addr.ip().is_loopback() {
                 continue;
             }
@@ -777,7 +790,8 @@ async fn run_outbound_session(
     local_peer_id: String,
     target_peer_id: String,
     initially_paused: bool,
-    cmd_rx: &mut mpsc::Receiver<PeerCmd>,
+    ctrl_rx: &mut mpsc::UnboundedReceiver<PeerCtrlCmd>,
+    media_rx: &mut mpsc::Receiver<PeerMediaCmd>,
     event_tx: mpsc::Sender<RtcEvent>,
 ) -> Result<(OutboundExit, bool), RtcError> {
     let mut rtc = build_rtc_instance(Instant::now());
@@ -901,9 +915,9 @@ async fn run_outbound_session(
                     )?;
                 }
             }
-            cmd = cmd_rx.recv() => {
+            cmd = ctrl_rx.recv() => {
                 match cmd {
-                    Some(PeerCmd::AcceptAnswer(sdp_str)) => {
+                    Some(PeerCtrlCmd::AcceptAnswer(sdp_str)) => {
                         if let Some(pending) = pending_offer.take() {
                             let answer = SdpAnswer::from_sdp_string(&sdp_str)
                                 .map_err(|e| RtcError::Sdp(format!("{e:?}")))?;
@@ -912,7 +926,7 @@ async fn run_outbound_session(
                             audio_pt = find_first_pt(&mut rtc, audio_mid, Codec::Opus);
                         }
                     }
-                    Some(PeerCmd::AddRemoteCandidate(cand)) => {
+                    Some(PeerCtrlCmd::AddRemoteCandidate(cand)) => {
                         add_remote_candidate_safe(&mut rtc, &cand);
                         // TURN: instala permission proativa para o IP do candidato
                         // remoto, senão o servidor descarta checks/mídia de entrada
@@ -943,10 +957,19 @@ async fn run_outbound_session(
                             }
                         }
                     }
-                    Some(PeerCmd::SetPaused(p)) => {
+                    Some(PeerCtrlCmd::SetPaused(p)) => {
                         paused = p;
                     }
-                    Some(PeerCmd::SendVideo(frame)) => {
+                    Some(PeerCtrlCmd::Close) | None => {
+                        peer_closed = true;
+                        rtc.disconnect();
+                        break;
+                    }
+                }
+            }
+            media = media_rx.recv() => {
+                match media {
+                    Some(PeerMediaCmd::SendVideo(frame)) => {
                         if paused || !connected_emitted {
                             continue;
                         }
@@ -963,7 +986,7 @@ async fn run_outbound_session(
                             }
                         }
                     }
-                    Some(PeerCmd::SendAudio(frame)) => {
+                    Some(PeerMediaCmd::SendAudio(frame)) => {
                         if !connected_emitted {
                             continue;
                         }
@@ -980,11 +1003,7 @@ async fn run_outbound_session(
                             }
                         }
                     }
-                    Some(PeerCmd::Close) | None => {
-                        peer_closed = true;
-                        rtc.disconnect();
-                        break;
-                    }
+                    None => {}
                 }
             }
         }
@@ -1002,7 +1021,7 @@ async fn run_inbound_session(
     from_peer_id: String,
     stream_peer_id: String,
     offer_sdp: String,
-    mut cmd_rx: mpsc::Receiver<PeerCmd>,
+    mut ctrl_rx: mpsc::UnboundedReceiver<PeerCtrlCmd>,
     event_tx: mpsc::Sender<RtcEvent>,
 ) -> Result<(), RtcError> {
     let mut rtc = build_rtc_instance(Instant::now());
@@ -1119,9 +1138,9 @@ async fn run_inbound_session(
                     )?;
                 }
             }
-            cmd = cmd_rx.recv() => {
+            cmd = ctrl_rx.recv() => {
                 match cmd {
-                    Some(PeerCmd::AddRemoteCandidate(cand)) => {
+                    Some(PeerCtrlCmd::AddRemoteCandidate(cand)) => {
                         add_remote_candidate_safe(&mut rtc, &cand);
                         if let Some(session) = turn.as_mut() {
                             if let Ok(parsed) = Candidate::from_sdp_string(cand.candidate.trim())
@@ -1149,7 +1168,7 @@ async fn run_inbound_session(
                             }
                         }
                     }
-                    Some(PeerCmd::Close) | None => {
+                    Some(PeerCtrlCmd::Close) | None => {
                         rtc.disconnect();
                         break;
                     }

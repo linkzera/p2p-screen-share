@@ -36,7 +36,7 @@ const TOPOLOGY_INTERVAL: Duration = Duration::from_secs(2);
 const MIX_TICK: Duration = Duration::from_millis(20);
 #[cfg(target_os = "windows")]
 const FAIL_COOLDOWN: Duration = Duration::from_secs(5);
-const FRAME_SAMPLES: usize = OPUS_FRAME_SAMPLES * 2; // 20 ms estéreo @ 48 kHz
+const FRAME_SAMPLES: usize = OPUS_FRAME_SAMPLES; // 20 ms estéreo @ 48 kHz (1920 amostras)
 
 /// Calcula os PIDs raiz com áudio ativo que devem ser capturados no mixer mode,
 /// pulando a própria árvore e apps com eco excluído. Puro e testável sem WASAPI.
@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn silence_frame_matches_opus_20ms_stereo() {
-        assert_eq!(silence_frame().len(), OPUS_FRAME_SAMPLES * 2);
+        assert_eq!(silence_frame().len(), OPUS_FRAME_SAMPLES);
         assert_eq!(OPUS_SAMPLE_RATE, 48_000);
     }
 }
