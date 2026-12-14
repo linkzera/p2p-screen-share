@@ -13,6 +13,9 @@ version = "0.7.3"
 edition = "2021"
 license = "MIT"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 strip = true
 
