@@ -260,6 +260,14 @@ async fn relay_offer_answer_ice_stream_and_receiver_state_and_cleanup() {
         other => panic!("expected PeerStreamState, got {other:?}"),
     }
 
+    // Reenvio do mesmo stream-state (keepalive do cliente) não deve gerar
+    // novo broadcast: a próxima mensagem do bob tem de ser o offer abaixo.
+    send_client(
+        &mut alice,
+        &ClientMessage::StreamState { is_streaming: true },
+    )
+    .await;
+
     // Valid offer relay (alice -> bob, streamPeerId == alice_id)
     send_client(
         &mut alice,

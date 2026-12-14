@@ -515,6 +515,7 @@ export async function createSignalingServer(
             }
             const room = rooms.get(peer.roomCode);
             if (!room) return;
+            if (peer.isStreaming === msg.isStreaming) break;
             peer.isStreaming = msg.isStreaming;
             broadcastToRoom(room, peer.id, {
               type: 'peer-stream-state',

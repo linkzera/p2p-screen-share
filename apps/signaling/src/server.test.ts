@@ -146,6 +146,25 @@ describe('signaling server', () => {
       isStreaming: true,
     });
 
+    // Reenvio do mesmo stream-state (keepalive do cliente) não deve gerar novo
+    // broadcast: a próxima mensagem do p1 tem de ser o offer abaixo.
+    const p1OfferAfterDuplicate = nextMessage(p1);
+    p2.send(JSON.stringify({ type: 'stream-state', isStreaming: true }));
+    p2.send(
+      JSON.stringify({
+        type: 'offer',
+        targetPeerId: created.peerId,
+        streamPeerId: p2Joined.peerId,
+        sdp: { type: 'offer', sdp: 'v=0\r\no=- 3 3 IN IP4 127.0.0.1\r\n' },
+      }),
+    );
+    expect(await p1OfferAfterDuplicate).toEqual({
+      type: 'offer',
+      fromPeerId: p2Joined.peerId,
+      streamPeerId: p2Joined.peerId,
+      sdp: { type: 'offer', sdp: 'v=0\r\no=- 3 3 IN IP4 127.0.0.1\r\n' },
+    });
+
     // Late joiner (p3) sees p2.isStreaming === true immediately
     const p3 = await connectClient(srv.port);
     sockets.push(p3);

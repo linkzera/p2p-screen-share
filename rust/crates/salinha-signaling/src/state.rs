@@ -558,6 +558,9 @@ impl SignalingState {
         let Some(peer) = self.peers.get_mut(peer_id) else {
             return;
         };
+        if peer.is_streaming == is_streaming {
+            return;
+        }
         peer.is_streaming = is_streaming;
 
         let targets: Vec<String> = self

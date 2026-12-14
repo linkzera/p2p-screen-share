@@ -123,6 +123,13 @@ pub(super) async fn run_session_loop(
         Arc::clone(&guard.local_preview_slot)
     };
 
+    // Keepalive de sinalização: provedores free-tier (ex.: Render) derrubam o
+    // serviço após ~15 min sem mensagens de dados de entrada; ping/pong de
+    // controle do WebSocket não contam. Reenviar o stream-state atual (o
+    // servidor ignora se não mudou) mantém a conexão viva enquanto na sala.
+    let mut signaling_keepalive = tokio::time::interval(std::time::Duration::from_secs(240));
+    signaling_keepalive.tick().await;
+
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
@@ -460,6 +467,14 @@ pub(super) async fn run_session_loop(
                                 rtc_mgr = Some(mgr);
                                 rtc_rx = Some(rx);
 
+                                // Reconexão gera peer_ids novos no servidor: workers,
+                                // decodificadores e frames dos ids antigos ficam órfãos.
+                                decode_workers.clear();
+                                audio_decoders.clear();
+                                peer_frames.clear();
+                                hidden_peers.clear();
+                                session_audio.clear();
+
                                 let mut views = Vec::with_capacity(peers.len());
                                 for p in peers {
                                     let slot = peer_frames
@@ -735,6 +750,16 @@ pub(super) async fn run_session_loop(
                     }
                     None => {
                         rtc_rx = None;
+                    }
+                }
+            }
+
+            _ = signaling_keepalive.tick() => {
+                if rtc_mgr.is_some() {
+                    if let Some(handle) = sig_handle.as_ref() {
+                        let _ = handle.send(ClientMessage::StreamState {
+                            is_streaming: stream_worker.is_some(),
+                        });
                     }
                 }
             }

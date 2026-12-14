@@ -429,6 +429,10 @@ struct PeerSockets {
     addr4: SocketAddr,
     v6: Option<UdpSocket>,
     addr6: Option<SocketAddr>,
+    /// IPs primários de saída por família, usados para normalizar o destino
+    /// local (`[::]:porta`/`0.0.0.0:porta` não casam com nenhum candidato).
+    primary_v4_ip: Option<IpAddr>,
+    primary_v6_ip: Option<IpAddr>,
 }
 
 impl PeerSockets {
@@ -457,6 +461,8 @@ impl PeerSockets {
             addr4,
             v6,
             addr6,
+            primary_v4_ip: None,
+            primary_v6_ip: None,
         })
     }
 
@@ -490,10 +496,19 @@ async fn recv_peer_datagram(
     match &sockets.v6 {
         Some(v6) => {
             tokio::select! {
-                res = sockets.v4.recv_from(buf) => res.map(|(len, from)| (len, from, sockets.addr4)),
+                res = sockets.v4.recv_from(buf) => res.map(|(len, from)| {
+                    let dest = normalize_local_dest(sockets.addr4, sockets.primary_v4_ip, from);
+                    (len, from, dest)
+                }),
                 res = v6.recv_from(buf6) => {
                     // Move o datagram v6 para o buffer principal do chamador.
-                    let mapped = res.map(|(len, from)| (len, from, sockets.addr6.unwrap_or(sockets.addr4)));
+                    let mapped = res.map(|(len, from)| {
+                        let dest = match sockets.addr6 {
+                            Some(addr6) => normalize_local_dest(addr6, sockets.primary_v6_ip, from),
+                            None => sockets.addr4,
+                        };
+                        (len, from, dest)
+                    });
                     if let Ok((len, _, _)) = mapped {
                         buf[..len].copy_from_slice(&buf6[..len]);
                     }
@@ -501,18 +516,17 @@ async fn recv_peer_datagram(
                 }
             }
         }
-        None => sockets
-            .v4
-            .recv_from(buf)
-            .await
-            .map(|(len, from)| (len, from, sockets.addr4)),
+        None => sockets.v4.recv_from(buf).await.map(|(len, from)| {
+            let dest = normalize_local_dest(sockets.addr4, sockets.primary_v4_ip, from);
+            (len, from, dest)
+        }),
     }
 }
 
 async fn bind_and_add_local_candidates(
     rtc: &mut Rtc,
 ) -> Result<(PeerSockets, Option<IpAddr>, Option<TurnSession>), RtcError> {
-    let sockets = PeerSockets::bind().await?;
+    let mut sockets = PeerSockets::bind().await?;
     let socket = &sockets.v4;
     let port = sockets.addr4.port();
     let port6 = sockets.addr6.map(|addr| addr.port());
@@ -528,6 +542,8 @@ async fn bind_and_add_local_candidates(
         .iter()
         .find(|ip| ip.is_ipv6() && !ip.is_unspecified() && !ip.is_loopback())
         .copied();
+    sockets.primary_v4_ip = primary_local_ip;
+    sockets.primary_v6_ip = primary_v6_ip;
 
     let mut host_ips: Vec<IpAddr> = probed_ips
         .iter()
@@ -854,11 +870,7 @@ async fn run_outbound_session(
                                 continue;
                             }
                         }
-                        let dest = if dest_local.is_ipv6() {
-                            dest_local
-                        } else {
-                            normalize_local_dest(local_socket_addr, primary_local_ip, source)
-                        };
+                        let dest = dest_local;
                         if let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &buf[..len]) {
                             rtc.handle_input(Input::Receive(Instant::now(), receive))?;
                         }
@@ -1076,11 +1088,7 @@ async fn run_inbound_session(
                                 continue;
                             }
                         }
-                        let dest = if dest_local.is_ipv6() {
-                            dest_local
-                        } else {
-                            normalize_local_dest(local_socket_addr, primary_local_ip, source)
-                        };
+                        let dest = dest_local;
                         if let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &buf[..len]) {
                             rtc.handle_input(Input::Receive(Instant::now(), receive))?;
                         }
@@ -1188,8 +1196,21 @@ async fn drain_rtc_outputs(
     event_tx: &mpsc::Sender<RtcEvent>,
 ) -> Result<Instant, RtcError> {
     loop {
+        // O evento `Disconnected` do ICE é emitido uma única vez; sem esta
+        // checagem a graça nunca expira e a sessão morta fica viva para sempre.
+        if disconnected_since.is_some_and(|since| since.elapsed() >= ICE_DISCONNECTED_GRACE) {
+            debug!("[rtc] ICE desconectado além da graça para {peer_id}; encerrando sessão");
+            rtc.disconnect();
+            return Ok(Instant::now());
+        }
         match rtc.poll_output()? {
-            Output::Timeout(t) => return Ok(t),
+            Output::Timeout(t) => {
+                // Acorda no máximo na expiração da graça para reavaliar acima.
+                if let Some(since) = *disconnected_since {
+                    return Ok(t.min(since + ICE_DISCONNECTED_GRACE));
+                }
+                return Ok(t);
+            }
             Output::Transmit(transmit) => {
                 send_transmit(
                     &mut *rtc,
@@ -1214,18 +1235,18 @@ async fn drain_rtc_outputs(
                             .await;
                     }
                 }
+                Event::IceConnectionStateChange(
+                    IceConnectionState::Connected | IceConnectionState::Completed,
+                ) => {
+                    *disconnected_since = None;
+                }
                 Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                     // Transitório no str0m/Chromium: só declara a sessão morta
-                    // após a graça, senão um consentimento expirado mataria uma
-                    // conexão recuperável. O wrapper outbound reinicia daqui.
+                    // após a graça (checada no topo do loop), senão um
+                    // consentimento expirado mataria uma conexão recuperável.
+                    // O wrapper outbound reinicia daqui.
                     if disconnected_since.is_none() {
                         *disconnected_since = Some(Instant::now());
-                    } else if disconnected_since
-                        .is_some_and(|since| since.elapsed() >= ICE_DISCONNECTED_GRACE)
-                    {
-                        debug!("[rtc] ICE desconectado além da graça para {peer_id}; encerrando sessão");
-                        rtc.disconnect();
-                        return Ok(Instant::now());
                     }
                 }
                 Event::KeyframeRequest(_) => {
@@ -1359,18 +1380,26 @@ fn add_remote_candidate_safe(rtc: &mut Rtc, payload: &IceCandidatePayload) {
 
 fn normalize_local_dest(
     bound: SocketAddr,
-    primary_local_ip: Option<IpAddr>,
+    primary_ip: Option<IpAddr>,
     source: SocketAddr,
 ) -> SocketAddr {
     if !bound.ip().is_unspecified() {
-        bound
-    } else if source.ip().is_loopback() {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound.port())
+        return bound;
+    }
+    // O agente ICE descarta Binding Requests cujo destino não seja igual ao
+    // endereço de um candidato local; `[::]:porta`/`0.0.0.0:porta` nunca casam.
+    let loopback = if bound.is_ipv6() {
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
     } else {
-        SocketAddr::new(
-            primary_local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            bound.port(),
-        )
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    if source.ip().is_loopback() {
+        SocketAddr::new(loopback, bound.port())
+    } else {
+        let ip = primary_ip
+            .filter(|ip| ip.is_ipv6() == bound.is_ipv6())
+            .unwrap_or(loopback);
+        SocketAddr::new(ip, bound.port())
     }
 }
 
@@ -1402,7 +1431,10 @@ mod tests {
         .expect("recv4");
         assert_eq!(&buf[..len], b"v4-ok");
         assert!(from.is_ipv4());
-        assert!(dest.is_ipv4());
+        assert_eq!(
+            dest,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sockets.addr4.port())
+        );
 
         // IPv6: idem no socket v6, quando disponível.
         if let Some(addr6) = sockets.addr6 {
@@ -1424,7 +1456,72 @@ mod tests {
             .expect("recv6");
             assert_eq!(&buf[..len], b"v6-ok");
             assert!(from.is_ipv6());
-            assert!(dest.is_ipv6());
+            // Origem loopback sem IP primário: destino normalizado para ::1,
+            // nunca o `[::]:porta` do bind (não casa com nenhum candidato ICE).
+            assert_eq!(
+                dest,
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), addr6.port())
+            );
         }
+    }
+
+    #[test]
+    fn normalize_local_dest_ipv6_uses_primary_ip() {
+        let bound: SocketAddr = "[::]:5000".parse().expect("bound v6");
+        let primary: IpAddr = "2001:db8::1".parse().expect("primary v6");
+        let remote: SocketAddr = "[2001:db8::2]:9000".parse().expect("remote v6");
+        assert_eq!(
+            normalize_local_dest(bound, Some(primary), remote),
+            "[2001:db8::1]:5000".parse::<SocketAddr>().expect("dest v6")
+        );
+
+        let loopback: SocketAddr = "[::1]:9000".parse().expect("loopback v6");
+        assert_eq!(
+            normalize_local_dest(bound, Some(primary), loopback),
+            "[::1]:5000"
+                .parse::<SocketAddr>()
+                .expect("dest loopback v6")
+        );
+
+        assert_eq!(
+            normalize_local_dest(bound, None, remote),
+            "[::1]:5000"
+                .parse::<SocketAddr>()
+                .expect("dest sem primário v6")
+        );
+
+        // Endereço já específico não é alterado.
+        let specific: SocketAddr = "[2001:db8::9]:5000".parse().expect("specific v6");
+        assert_eq!(
+            normalize_local_dest(specific, Some(primary), remote),
+            specific
+        );
+    }
+
+    #[tokio::test]
+    async fn ice_disconnected_grace_expiry_disconnects_session() {
+        let sockets = PeerSockets::bind().await.expect("bind");
+        let mut rtc = build_rtc_instance(Instant::now());
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut turn = None;
+        let mut connected_emitted = false;
+        let mut disconnected_since =
+            Some(Instant::now() - (ICE_DISCONNECTED_GRACE + Duration::from_secs(1)));
+        let _ = drain_rtc_outputs(
+            &mut rtc,
+            &sockets,
+            &mut turn,
+            sockets.addr4,
+            None,
+            "peer-teste",
+            true,
+            &mut connected_emitted,
+            &mut None,
+            &mut disconnected_since,
+            &event_tx,
+        )
+        .await
+        .expect("drain");
+        assert!(!rtc.is_alive());
     }
 }

@@ -235,6 +235,24 @@ export function useRoomSession(options: UseRoomSessionOptions) {
     return () => clearInterval(timer);
   }, [inRoom]);
 
+  // Keepalive de sinalização: provedores free-tier (ex.: Render) derrubam o
+  // serviço após ~15 min sem mensagens de dados de entrada; ping/pong de
+  // controle do WebSocket não contam. Reenviar o stream-state atual (o
+  // servidor ignora se não mudou) mantém a conexão viva enquanto na sala.
+  useEffect(() => {
+    if (!inRoom) return;
+    const timer = setInterval(() => {
+      const client = signalingRef.current;
+      if (!client?.isConnected()) return;
+      try {
+        client.send({ type: 'stream-state', isStreaming: isLocalStreamingRef.current });
+      } catch {
+        // Signaling may be reconnecting; state is re-sent on rejoin.
+      }
+    }, 240_000);
+    return () => clearInterval(timer);
+  }, [inRoom]);
+
   const sendReceiverStates = useCallback(
     (hiddenIds: readonly string[], peerList: readonly PeerInfo[] = peersRef.current) => {
       const client = signalingRef.current;
