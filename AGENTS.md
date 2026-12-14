@@ -105,12 +105,13 @@ Integridade dos gates (anti-gaming):
 - Trabalhe diretamente sobre o sinal diagnóstico bruto (regra, arquivo, linha, asserção).
 - **Nunca declare um teste, build ou verificação aprovado sem tê-lo executado após a última edição relevante e observado o resultado.** Se o ambiente impedir a execução, registre em **Não testado / Bloqueado** com o motivo exato.
 
-## 7. Revisão Independente e Delegação Estruturada
+## 7. Revisão Independente, Delegação Estruturada e Paralelismo
 
-- **Agente único por padrão:** não crie subagents nem fluxos multiagente por hábito; delegue apenas quando houver ganho líquido claro (leituras/pesquisas independentes em paralelo, fronteira de especialidade estável ou revisão independente).
-- **Separe geração de crítica:** em alterações de médio ou alto risco, evite depender apenas de autoavaliação no mesmo contexto. Quando a ferramenta suportar, acione um revisor independente (preferencialmente somente leitura) para confrontar o diff com critérios de aceitação, evidências, efeitos colaterais e defeitos bloqueadores.
-- **Handoffs estruturados:** ao delegar, forneça um pacote mínimo estruturado — objetivo, fatos confirmados, arquivos/evidências relevantes, incertezas, escopo de leitura/escrita e critério de conclusão — nunca o histórico completo da conversa.
-- Paralelize apenas operações genuinamente independentes; nunca execute edições concorrentes nos mesmos arquivos.
+- **Critério de disparo (agente único vs. múltiplos subagents):** use **agente único** para tarefas pequenas/localizadas, baixo risco ou mudanças fortemente acopladas. Quando a ferramenta suportar, **dispare subagents em paralelo** sempre que houver ganho real de velocidade e isolamento de contexto:
+  - **Fan-out de leitura/pesquisa (somente-leitura):** recomendado para investigar ≥ 3 módulos, pacotes ou frentes independentes (ex.: código, testes, CI, logs/docs), mantendo a janela do agente principal limpa.
+  - **Fan-out de implementação (escrita):** permitido apenas após o agente principal **fechar o plano e os contratos/interfaces compartilhados**, atribuindo **ownership estritamente disjunto de arquivos** por subagent (ou `git worktree` isolado) — nunca edições concorrentes nos mesmos arquivos —, seguido de integração e validação unificada pelo orquestrador.
+  - **Revisão independente (crítica separada):** em alterações de médio ou alto risco, evite depender apenas de autoavaliação no mesmo contexto; acione um ou mais revisores somente-leitura em contexto limpo (por lente quando útil — ex.: corretude/regressão e segurança) para confrontar o diff com critérios de aceitação, evidências, efeitos colaterais e defeitos bloqueadores.
+- **Handoffs estruturados:** ao delegar, forneça um pacote mínimo estruturado — objetivo, fatos confirmados, contratos fechados, arquivos/evidências relevantes, escopo de leitura/escrita, incertezas e critério de conclusão — nunca o histórico completo da conversa.
 - **Seleção de modelos (quando suportado pela ferramenta):** ao delegar para subagents (ou recomendar troca ao usuário quando a ferramenta não suportar troca própria), prefira modelos mais baratos/rápidos para buscas extensas ou paralelas (`grep`, `read`, mapeamento de código, sumarização de logs/docs) e tarefas simples/rotineiras _(sem criar subagent para leituras pontuais rápidas)_; modelos intermediários para implementação de plano definido, refatorações localizadas e testes; e modelos mais completos para planejamento, decisões de arquitetura, debugging complexo/alto risco e revisões críticas.
 
 ## 8. Segurança, Permissões e Proteção de Dados
@@ -180,7 +181,7 @@ Fórmula operacional:
 - `rust/crates/salinha-signaling/`: servidor Rust equivalente (`main.rs`, `lib.rs`, `handler.rs`, `state.rs`) usado pelo `Dockerfile`; testes em `tests/signaling_integration.rs`.
 - `apps/desktop/src/main/`: main Electron Linux/macOS (janela/IPC/display-media, validação, CSP/navegação, logger, updater e áudio Linux/fallback); `src/preload/index.ts`: única ponte `window.electronAPI`.
 - `apps/desktop/src/renderer/src/`: React, `hooks/useRoomSession.ts`, `webrtc/`, `audio/`, componentes e storage local; renderer CSP em `src/renderer/index.html`.
-- `rust/crates/salinha-desktop/src/`: app nativo (`main.rs`, `app.rs`, `session.rs`, config, diagnóstico e update); `salinha-rtc`: sinalização/STUN/TURN/peers; `salinha-media`: captura, codecs e áudio.
+- `rust/crates/salinha-desktop/src/`: app nativo (`main.rs`, `app/`, `session/`, `config.rs`, `diagnostics.rs`, `peer_audio.rs`, `theme.rs`, `update.rs`); `salinha-rtc`: sinalização/STUN/TURN/peers; `salinha-media`: captura, codecs, áudio e `excluded_apps.rs`.
 - Testes TS colocalizados como `*.test.ts(x)`; testes Rust unitários nos módulos e integração adicional em `salinha-rtc/tests/rtc_loopback.rs`.
 - `scripts/`: sync de versão e notas de release; releases em `linkzera/salinha-p2p-releases`.
 - CI: `.github/workflows/ci.yml` (npm), `ci-rust.yml` (Cargo) e `release.yml` (gates + Windows Rust + Linux Electron).
@@ -209,7 +210,7 @@ Fórmula operacional:
     3. `cargo test --workspace --release --locked`.
   - Execute o conjunto npm, Rust ou ambos conforme os arquivos/contratos afetados; os comandos acima são os definidos nos manifests/workflows, não uma afirmação de execução local permanente.
 - **Crítica (protocolo, signaling, RTC, IPC, CSP, auth, dependências ou release):**
-  - Gates Padrão aplicáveis + regressão ampliada, compatibilidade TS/Rust (`PROTOCOL_VERSION`, limites/parsers nos dois lados), CSP `renderer/index.html` ↔ `navigation.ts` e revisor independente `.opencode/agents/reviewer.md`.
+  - Gates Padrão aplicáveis + regressão ampliada, compatibilidade TS/Rust (`PROTOCOL_VERSION`, limites/parsers nos dois lados), CSP `renderer/index.html` ↔ `navigation.ts` e revisão independente (no Antigravity CLI via `define_subagent` com `EnableWriteTools: false` + `invoke_subagent` em `pro` seguindo o contrato de `.opencode/agents/reviewer.md`; no OpenCode via `.opencode/agents/reviewer.md`).
   - Release Rust Windows: `cargo build --release --locked -p salinha-desktop` em `rust/`; Electron: `npm run dist:linux` ou `dist:mac`; tags exigem `VITE_SIGNALING_URL`.
 
 ### Arquitetura, Contratos e Regras de Negócio
@@ -235,10 +236,9 @@ Fórmula operacional:
 ### Infraestrutura de IA do Repositório
 
 - **Isolamento:** editar em `git worktree` próprio; remover somente após integração/commit ou autorização explícita, nunca com alterações não integradas.
-- **Guarda OpenCode:** `opencode.jsonc` aplica permissões nativas `deny` a `.env*` (exceto `.env.example`) e padrões Git destrutivos/force push; não há evento, processo externo ou timeout. Falha = operação correspondente negada antes de executar.
-- **Hook legado versionado:** `.agents/hooks.json` (`PreToolUse`, matcher `run_command`, timeout `5s`) chama `node ./hooks/pretool-guard.mjs`; não é o mecanismo nativo do OpenCode V2. Bloqueia padrões perigosos e faz fail-open em entrada ausente/inválida.
-- **Revisor independente:** `.opencode/agents/reviewer.md`, subagent isolado e somente leitura para risco médio/alto; modelo `opencode-go/kimi-k3.1-pro#high`; shell limitado a `git diff`/`git status`.
-  - Saída obrigatória: `fatos`, `evidências`, `blocking_issues`, `non_blocking_issues`, `verdict` (`approved` | `changes_requested`) e `próximo_passo`.
-- **Delegação e tiers:** `explore` nativo para pesquisas independentes, escolhendo modelo rápido/barato por chamada quando extenso; implementação herda o modelo principal; revisão crítica usa o reviewer acima. Não delegar leituras pontuais.
-- **Scripts determinísticos:** `scripts/sync-version.mjs` e `scripts/generate-release-notes.mjs`; gates permanecem nos manifests/CI, sem hooks de suíte completa por edição.
-- Não há skills ou evals de LLM específicos do repositório; criar somente de forma reativa, com necessidade recorrente comprovada.
+- **Descoberta nativa (Antigravity CLI e OpenCode):** `AGENTS.md` na raiz é carregado nativamente por ambas as ferramentas (sem ponteiros `GEMINI.md`/`CLAUDE.md`).
+- **Hook nativo Antigravity CLI:** `.agents/hooks.json` (`PreToolUse`, matcher `run_command|read_file`, timeout `5s`) executa `node ./hooks/pretool-guard.mjs`. Bloqueia comandos Git destrutivos (`reset --hard`, `clean -f/--force`, `checkout -- .`, `push -f/--force/--force-with-lease/+refspec`) e leitura de `.env`/`.env.*` (permitindo `.env.example` / `.env.*.example`) em shell Unix/PowerShell ou `read_file`; faz fail-open em entrada ausente/inválida ou erro de execução.
+- **Compatibilidade OpenCode (preservada):** `opencode.jsonc` aplica `deny` nativo equivalente a `.env*` (exceto `.env.example`) e padrões Git destrutivos; `.opencode/agents/reviewer.md` define o subagent somente-leitura para OpenCode e o contrato canônico de revisão (`fatos`, `evidências`, `blocking_issues`, `non_blocking_issues`, `verdict`, `próximo_passo`).
+- **Delegação e tiers (Antigravity CLI):** subagent embutido `research` (`flash`/`flash_lite`, somente-leitura, sem rede) para fan-out de pesquisa independente; revisão crítica via `define_subagent` (`EnableWriteTools: false`) + `invoke_subagent` (`pro`) usando o contrato de `.opencode/agents/reviewer.md`. Não delegar leituras pontuais rápidas.
+- **Scripts determinísticos:** `scripts/sync-version.mjs` e `scripts/generate-release-notes.mjs`; gates permanecem nos manifests/CI, sem hooks `PostToolUse` por edição.
+- **Skills:** `.agents/skills/` suportado nativamente pelo Antigravity CLI; nenhuma skill criada ainda (evolução reativa conforme Seção 11).
