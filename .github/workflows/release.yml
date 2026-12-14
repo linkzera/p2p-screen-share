@@ -201,15 +201,18 @@ jobs:
           github-token: ${{ secrets.RELEASES_REPO_TOKEN }}
           script: |
             const tag = process.env.TAG_NAME;
-            const rel = await github.rest.repos.getReleaseByTag({
+            // getReleaseByTag retorna 404 para rascunhos; listar e filtrar pelo tag.
+            const releases = await github.paginate(github.rest.repos.listReleases, {
               owner: 'linkzera',
               repo: 'salinha-p2p-releases',
-              tag,
+              per_page: 100,
             });
+            const rel = releases.find((r) => r.tag_name === tag && r.draft);
+            if (!rel) throw new Error(`Rascunho da release ${tag} não encontrado`);
             await github.rest.repos.updateRelease({
               owner: 'linkzera',
               repo: 'salinha-p2p-releases',
-              release_id: rel.data.id,
+              release_id: rel.id,
               draft: false,
             });
         env:
