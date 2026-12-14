@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.7.3
+
+- **TURN embutido nos builds oficiais**: os releases passam a incluir servidores TURN configurados via `VITE_ICE_SERVERS`, permitindo conexão entre usuários atrás de CGNAT/NAT simétrico, que o STUN sozinho não atravessa.
+- **Correção de interoperabilidade TURN no Windows (Rust)**: o atributo `REQUESTED-TRANSPORT` era codificado com o número do protocolo UDP no último byte; servidores estritos rejeitavam a alocação com erro 442. A codificação agora segue a RFC 8656 (protocolo no primeiro byte), verificada contra um servidor TURN real.
+- **Serviço de sinalização sempre acordado**: workflow agendado a cada 10 min faz ping no `/healthz`, evitando o cold-start do plano Free após sala vazia.
+
 ## v0.7.2
 
 - **Fim das quedas periódicas de sinalização em provedores free-tier**: os clientes enviam keep-alive a cada 4 min enquanto estão na sala, impedindo que serviços como o Render (plano Free) derrubem o WebSocket após ~15 min sem mensagens; o servidor ignora estados repetidos sem gerar broadcast.
