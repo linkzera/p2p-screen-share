@@ -43,12 +43,41 @@ jobs:
       - name: Build
         run: npm run build
 
+  # Draft criado antes dos builds: cada job de plataforma anexa seu asset
+  # direto no repo de releases (sem artifacts do Actions, cuja cota estourou
+  # em 2026-12-14) e o publish-release tira o rascunho ao final.
+  create-release:
+    name: create-draft-release
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Generate release notes
+        run: node scripts/generate-release-notes.mjs --tag "${{ github.ref_name }}" --out release-notes.md
+
+      - name: Create draft release
+        uses: softprops/action-gh-release@v3
+        with:
+          repository: linkzera/salinha-p2p-releases
+          token: ${{ secrets.RELEASES_REPO_TOKEN }}
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          body_path: release-notes.md
+
   # Rust (fmt/clippy/test) já é validado pelo workflow "CI Rust" no push da master;
   # não repetimos aqui para economizar ~12 min de runner Windows (2x o custo do Linux).
   # Mesmo job ID (`windows-rust`) de `ci-rust.yml` para compartilhar chave primária
   # e restore-keys do Swatinem/rust-cache sem sofrer com o bug #239 de `shared-key`.
   windows-rust:
     name: build-windows-rust
+    needs: create-release
+    if: ${{ !cancelled() && needs.create-release.result != 'failure' }}
     runs-on: windows-latest
     timeout-minutes: 40
 
@@ -90,13 +119,24 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-win | Out-Null
           Copy-Item rust/target/release/salinha-desktop.exe "release-win/Salinha-P2P-$version-windows-x86_64.exe"
 
-      - name: Upload Windows build artifact
-        uses: actions/upload-artifact@v5
+      - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: node scripts/generate-release-notes.mjs --tag "${{ github.ref_name }}" --out release-notes.md
+
+      - name: Attach Windows asset to draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
         with:
-          name: salinha-p2p-windows
-          path: release-win/*
+          repository: linkzera/salinha-p2p-releases
+          token: ${{ secrets.RELEASES_REPO_TOKEN }}
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          body_path: release-notes.md
+          files: release-win/*
 
   build-linux-electron:
+    needs: create-release
+    if: ${{ !cancelled() && needs.create-release.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -130,38 +170,47 @@ jobs:
           VITE_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
-      - name: Upload Linux build artifact
-        uses: actions/upload-artifact@v5
-        with:
-          name: salinha-p2p-linux
-          path: |
-            apps/desktop/release/*.AppImage
-            apps/desktop/release/latest-linux.yml
-
-  attach-release:
-    needs: [verify, windows-rust, build-linux-electron]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Download all platform artifacts
-        uses: actions/download-artifact@v5
-        with:
-          pattern: salinha-p2p-*
-          merge-multiple: true
-          path: release-assets
-
       - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/generate-release-notes.mjs --tag "${{ github.ref_name }}" --out release-notes.md
 
-      - name: Attach to Public Releases Repo
+      - name: Attach Linux assets to draft release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           repository: linkzera/salinha-p2p-releases
           token: ${{ secrets.RELEASES_REPO_TOKEN }}
+          tag_name: ${{ github.ref_name }}
+          draft: true
           body_path: release-notes.md
-          files: release-assets/*
+          files: |
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/latest-linux.yml
+
+  publish-release:
+    name: publish-release
+    needs: [create-release, windows-rust, build-linux-electron]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Publish draft release
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.RELEASES_REPO_TOKEN }}
+          script: |
+            const tag = process.env.TAG_NAME;
+            const rel = await github.rest.repos.getReleaseByTag({
+              owner: 'linkzera',
+              repo: 'salinha-p2p-releases',
+              tag,
+            });
+            await github.rest.repos.updateRelease({
+              owner: 'linkzera',
+              repo: 'salinha-p2p-releases',
+              release_id: rel.data.id,
+              draft: false,
+            });
+        env:
+          TAG_NAME: ${{ github.ref_name }}
