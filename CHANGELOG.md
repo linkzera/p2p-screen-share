@@ -2,6 +2,21 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.8.0
+
+- **Usabilidade e acessibilidade (Rust e Electron)**:
+  - Lobby Rust com `ScrollArea` (sem cortes em janelas menores), navegação por `Enter` em sala/senha, aviso visível de URL inválida e toasts exibidos também no lobby e junto a erros.
+  - Participantes conectados sem transmitir agora exibem `"assistindo"` em vez de `"conectando"`, grade com rolagem automática e limpeza do foco ao sair de tela cheia.
+  - Electron com estados de carregamento distintos (`Entrar e Transmitir` / `Transmitir de novo`), chips de histórico acessíveis por `Tab`, `aria-label` nos tiles e correção da busca de aplicativos de áudio.
+- **Performance e confiabilidade de mídia/RTC**:
+  - Corrigido o tamanho de frame do `mixer_mode` em `salinha-media` (`1920` amostras = 20 ms estéreo @ 48 kHz em vez de `3840`) e pré-alocados buffers nos callbacks real-time `cpal`.
+  - Canal de controle dedicado em `salinha-rtc` separado do tráfego de mídia (evitando descarte de `Close`/`AcceptAnswer`/`SetPaused`/`AddRemoteCandidate`) e descoberta STUN IPv4/IPv6 em paralelo.
+  - Removido I/O síncrono de disco e clone do histórico de diagnóstico por frame no cliente Rust, além de upload de textura fora do `Mutex` de frame e coleta paralela de stats WebRTC no Electron.
+  - Protocolo TS alinhado por code points e `broadcastToRoom` com serialização única por broadcast; visibilidade de falhas de sinalização/TURN e robustez do heartbeat no servidor Rust.
+- **CI, Docker e espaço em disco**:
+  - `ci.yml` com filtro `paths-ignore`, remoção de notas duplicadas em `release.yml`, `.dockerignore` enxuto e `strip = true` em release Rust.
+  - Removido o keepalive agendado do GitHub Actions e adicionado `[profile.dev] debug = "line-tables-only"` + `npm run gc:rust` para evitar crescimento excessivo de `rust/target/`.
+
 ## v0.7.3
 
 - **TURN embutido nos builds oficiais**: os releases passam a incluir servidores TURN configurados via `VITE_ICE_SERVERS`, permitindo conexão entre usuários atrás de CGNAT/NAT simétrico, que o STUN sozinho não atravessa.
