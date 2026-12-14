@@ -61,12 +61,19 @@ impl PeerDecodeWorker {
         let handle = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                let Ok(mut decoder) = H264Decoder::new() else {
-                    return;
+                let mut decoder = match H264Decoder::new() {
+                    Ok(dec) => dec,
+                    Err(err) => {
+                        tracing::error!(
+                            "Falha ao criar decoder H.264 para {peer_id}: {err}; transmissão remota parada"
+                        );
+                        return;
+                    }
                 };
                 let mut rgba_buf = Vec::new();
                 let mut revision = 0_u64;
                 let mut last_dims = (0_u32, 0_u32);
+                let mut decode_errs = 0_u32;
 
                 while let Ok(mut frame) = rx.recv() {
                     if stop_clone.load(Ordering::Relaxed) {
@@ -79,20 +86,37 @@ impl PeerDecodeWorker {
                             frame = newer;
                         } else if frame.is_keyframe {
                             // Keep keyframe first, decode this P-frame right after by decoding frame first
-                            if let Ok(Some((w, h))) =
-                                decoder.decode_into(&frame.data, &mut rgba_buf)
-                            {
-                                revision += 1;
-                                rgba_buf = swap_shared_frame(&frame_slot, w, h, revision, rgba_buf);
-                                if last_dims != (w, h) {
-                                    last_dims = (w, h);
-                                    update_peer_dims(&snapshot, &peer_id, w, h);
+                            match decoder.decode_into(&frame.data, &mut rgba_buf) {
+                                Ok(Some((w, h))) => {
+                                    revision += 1;
+                                    rgba_buf =
+                                        swap_shared_frame(&frame_slot, w, h, revision, rgba_buf);
+                                    if last_dims != (w, h) {
+                                        last_dims = (w, h);
+                                        update_peer_dims(&snapshot, &peer_id, w, h);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    decode_errs += 1;
+                                    if decode_errs == 1 || decode_errs.is_multiple_of(50) {
+                                        tracing::warn!(
+                                            "decode H.264 falhou para {peer_id} ({decode_errs}x): {err}"
+                                        );
+                                    }
                                 }
                             }
                             frame = newer;
                         } else {
                             // Decode intermediate P-frame in sequence before `newer`
-                            let _ = decoder.decode_into(&frame.data, &mut rgba_buf);
+                            if let Err(err) = decoder.decode_into(&frame.data, &mut rgba_buf) {
+                                decode_errs += 1;
+                                if decode_errs == 1 || decode_errs.is_multiple_of(50) {
+                                    tracing::warn!(
+                                        "decode H.264 falhou para {peer_id} ({decode_errs}x): {err}"
+                                    );
+                                }
+                            }
                             frame = newer;
                         }
                     }
@@ -101,14 +125,25 @@ impl PeerDecodeWorker {
                         break;
                     }
 
-                    if let Ok(Some((w, h))) = decoder.decode_into(&frame.data, &mut rgba_buf) {
-                        revision += 1;
-                        rgba_buf = swap_shared_frame(&frame_slot, w, h, revision, rgba_buf);
-                        if last_dims != (w, h) {
-                            last_dims = (w, h);
-                            update_peer_dims(&snapshot, &peer_id, w, h);
+                    match decoder.decode_into(&frame.data, &mut rgba_buf) {
+                        Ok(Some((w, h))) => {
+                            revision += 1;
+                            rgba_buf = swap_shared_frame(&frame_slot, w, h, revision, rgba_buf);
+                            if last_dims != (w, h) {
+                                last_dims = (w, h);
+                                update_peer_dims(&snapshot, &peer_id, w, h);
+                            }
+                            egui_ctx.request_repaint();
                         }
-                        egui_ctx.request_repaint();
+                        Ok(None) => {}
+                        Err(err) => {
+                            decode_errs += 1;
+                            if decode_errs == 1 || decode_errs.is_multiple_of(50) {
+                                tracing::warn!(
+                                    "decode H.264 falhou para {peer_id} ({decode_errs}x): {err}"
+                                );
+                            }
+                        }
                     }
                 }
             })
@@ -277,19 +312,39 @@ pub(super) fn spawn_media_capture_worker(
                                 }
                             };
                             let Ok(mut opus) = OpusAudioEncoder::new() else {
+                                tracing::error!(
+                                    "Falha ao criar encoder Opus; áudio da transmissão encerrado"
+                                );
+                                let _ = audio_tx.try_send(InternalMediaMsg::Error(
+                                    "Falha ao iniciar o codificador de áudio (Opus).".into(),
+                                ));
                                 return;
                             };
                             let started = Instant::now();
+                            let mut opus_encode_errs = 0_u32;
                             while !stop_audio.load(Ordering::Relaxed) {
                                 match pcm_rx.recv_timeout(Duration::from_millis(50)) {
                                     Ok(pcm) => {
-                                        if let Ok(pkt) = opus.encode_frame(&pcm) {
-                                            let frame = Arc::new(EncodedAudioFrame {
-                                                timestamp_us: started.elapsed().as_micros() as u64,
-                                                data: Arc::from(pkt),
-                                            });
-                                            let _ =
-                                                audio_tx.try_send(InternalMediaMsg::Audio(frame));
+                                        match opus.encode_frame(&pcm) {
+                                            Ok(pkt) => {
+                                                let frame = Arc::new(EncodedAudioFrame {
+                                                    timestamp_us: started.elapsed().as_micros()
+                                                        as u64,
+                                                    data: Arc::from(pkt),
+                                                });
+                                                let _ = audio_tx
+                                                    .try_send(InternalMediaMsg::Audio(frame));
+                                            }
+                                            Err(err) => {
+                                                opus_encode_errs += 1;
+                                                if opus_encode_errs == 1
+                                                    || opus_encode_errs.is_multiple_of(50)
+                                                {
+                                                    tracing::warn!(
+                                                        "encode Opus falhou ({opus_encode_errs}x): {err}"
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                     Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
@@ -307,6 +362,8 @@ pub(super) fn spawn_media_capture_worker(
             let mut i420 = I420Buffer::default();
             let mut preview_rev = 0_u64;
             let mut last_preview_at = Instant::now();
+            let mut convert_errs = 0_u32;
+            let mut encode_errs = 0_u32;
 
             while !stop_clone.load(Ordering::Relaxed) {
                 if capture.is_capture_closed() {
@@ -331,6 +388,14 @@ pub(super) fn spawn_media_capture_worker(
                         )
                         .is_err()
                         {
+                            convert_errs += 1;
+                            if convert_errs == 1 || convert_errs.is_multiple_of(50) {
+                                tracing::warn!(
+                                    "conversão RGBA→I420 falhou ({convert_errs}x, {}x{})",
+                                    frame.width,
+                                    frame.height
+                                );
+                            }
                             continue;
                         }
 
@@ -341,15 +406,31 @@ pub(super) fn spawn_media_capture_worker(
                             h264.force_keyframe();
                         }
 
-                        if let Ok(Some(encoded)) =
-                            h264.encode_i420(&i420, frame.timestamp_us / 1000)
-                        {
-                            let packet = Arc::new(EncodedVideoFrame {
-                                timestamp_us: frame.timestamp_us,
-                                is_keyframe: encoded.is_keyframe,
-                                data: Arc::from(encoded.data),
-                            });
-                            let _ = media_tx.try_send(InternalMediaMsg::Video(packet));
+                        match h264.encode_i420(&i420, frame.timestamp_us / 1000) {
+                            Ok(Some(encoded)) => {
+                                let packet = Arc::new(EncodedVideoFrame {
+                                    timestamp_us: frame.timestamp_us,
+                                    is_keyframe: encoded.is_keyframe,
+                                    data: Arc::from(encoded.data),
+                                });
+                                let _ = media_tx.try_send(InternalMediaMsg::Video(packet));
+                            }
+                            Ok(None) => {
+                                encode_errs += 1;
+                                if encode_errs == 1 || encode_errs.is_multiple_of(50) {
+                                    tracing::warn!(
+                                        "encoder H.264 não produziu quadro ({encode_errs}x)"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                encode_errs += 1;
+                                if encode_errs == 1 || encode_errs.is_multiple_of(50) {
+                                    tracing::warn!(
+                                        "encode H.264 falhou ({encode_errs}x): {err}"
+                                    );
+                                }
+                            }
                         }
 
                         // Update local preview at <= 30fps to save UI upload bandwidth.

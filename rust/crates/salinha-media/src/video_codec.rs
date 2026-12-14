@@ -324,19 +324,41 @@ fn decode_openh264(
     annex_b: &[u8],
     out_rgba: &mut Vec<u8>,
 ) -> Result<Option<(u32, u32)>, MediaError> {
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+    // Quadros com todos os NALs rejeitados = vídeo congelado sem erro visível;
+    // loga throttled para não spammar o arquivo de log.
+    static ALL_NALS_FAILED_LOGS: AtomicU32 = AtomicU32::new(0);
+
     let mut latest_dims: Option<(u32, u32)> = None;
+    let mut nals = 0_u32;
+    let mut failed = 0_u32;
 
     for nal in nal_units(annex_b) {
-        if let Ok(Some(yuv)) = decoder.decode(nal) {
-            let (w, h) = yuv.dimensions();
-            if w > 0 && h > 0 {
-                let needed = w * h * 4;
-                if out_rgba.len() != needed {
-                    out_rgba.resize(needed, 255);
+        nals += 1;
+        match decoder.decode(nal) {
+            Ok(Some(yuv)) => {
+                let (w, h) = yuv.dimensions();
+                if w > 0 && h > 0 {
+                    let needed = w * h * 4;
+                    if out_rgba.len() != needed {
+                        out_rgba.resize(needed, 255);
+                    }
+                    yuv.write_rgba8(out_rgba);
+                    latest_dims = Some((w as u32, h as u32));
                 }
-                yuv.write_rgba8(out_rgba);
-                latest_dims = Some((w as u32, h as u32));
             }
+            Ok(None) => {}
+            Err(_) => failed += 1,
+        }
+    }
+
+    if nals > 0 && failed == nals {
+        let count = ALL_NALS_FAILED_LOGS.fetch_add(1, AtomicOrdering::Relaxed);
+        if count == 0 || count.is_multiple_of(50) {
+            tracing::warn!(
+                "OpenH264 rejeitou todos os NALs de um quadro ({}x)",
+                count + 1
+            );
         }
     }
 

@@ -113,6 +113,42 @@ struct PeerGuard {
     peer_id: String,
 }
 
+/// Decide o que fazer no tick de heartbeat do servidor, tolerando rajadas em
+/// que o Ping nem chega a ser enfileirado na fila de saída do peer.
+///
+/// - Ping enfileirado e sem mensagem do cliente até o próximo tick: conexão
+///   morta, encerra (comportamento original).
+/// - Ping não enfileirado (fila cheia): tolera até 2 ticks consecutivos,
+///   encerrando só quando o cliente de fato parece congelado.
+#[derive(Default)]
+struct HeartbeatTracker {
+    pending_ping: bool,
+    missed_pings: u32,
+}
+
+impl HeartbeatTracker {
+    /// Retorna `false` quando a conexão deve ser encerrada.
+    fn on_tick(&mut self, received_since_tick: bool, enqueue_ok: bool) -> bool {
+        if received_since_tick {
+            // Cliente vivo (qualquer mensagem conta, como Pong); limpa pendências.
+            self.pending_ping = false;
+            self.missed_pings = 0;
+        } else if self.pending_ping {
+            // Ping anterior foi enfileirado e não houve resposta: conexão morta.
+            return false;
+        }
+        if enqueue_ok {
+            self.pending_ping = true;
+            self.missed_pings = 0;
+        } else {
+            self.pending_ping = false;
+            self.missed_pings += 1;
+            return self.missed_pings < 2;
+        }
+        true
+    }
+}
+
 impl PeerGuard {
     async fn cleanup(self) {
         let mut guard = self.state.lock().await;
@@ -150,6 +186,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<SignalingState>>, ip:
     let send_abort = send_task.abort_handle();
 
     let mut is_alive = true;
+    // Fila de saída cheia em um tick é transitório (rajada de relay); só
+    // encerra a conexão se não conseguir nem enfileirar o Ping em 2 ticks
+    // consecutivos (cliente de fato congelado).
+    let mut heartbeat_state = HeartbeatTracker::default();
     let mut heartbeat = if heartbeat_interval_ms > 0 {
         let mut interval = tokio::time::interval(Duration::from_millis(heartbeat_interval_ms));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -172,19 +212,18 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<SignalingState>>, ip:
                     std::future::pending::<()>().await;
                 }
             } => {
-                if !is_alive {
-                    break;
-                }
-                is_alive = false;
+                let received_since_tick = is_alive;
+                is_alive = true;
                 let tx_opt = {
                     let guard = state.lock().await;
                     guard.peers.get(&peer_id).map(|p| p.tx.clone())
                 };
-                if let Some(tx) = tx_opt {
-                    if tx.try_send(Message::Ping(Bytes::new())).is_err() {
-                        break;
-                    }
-                } else {
+                let Some(tx) = tx_opt else {
+                    break;
+                };
+                let enqueue_ok = tx.try_send(Message::Ping(Bytes::new())).is_ok();
+                if !heartbeat_state.on_tick(received_since_tick, enqueue_ok) {
+                    warn!("[signaling] heartbeat perdido; encerrando conexão do peer {peer_id}");
                     break;
                 }
             }
@@ -247,5 +286,44 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<SignalingState>>, ip:
         .is_err()
     {
         send_abort.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_survives_enqueue_burst_without_pending_ping() {
+        let mut tracker = HeartbeatTracker::default();
+        // Tick 1: fila cheia logo de cara (rajada), sem ping pendente — tolera.
+        assert!(tracker.on_tick(false, false));
+        // Tick 2: fila liberada e ping entra.
+        assert!(tracker.on_tick(false, true));
+    }
+
+    #[test]
+    fn heartbeat_breaks_after_two_consecutive_enqueue_failures() {
+        let mut tracker = HeartbeatTracker::default();
+        // Sem mensagens do cliente e fila cheia duas vezes seguidas.
+        assert!(tracker.on_tick(false, false));
+        assert!(!tracker.on_tick(false, false));
+    }
+
+    #[test]
+    fn heartbeat_breaks_when_enqueued_ping_goes_unanswered() {
+        let mut tracker = HeartbeatTracker::default();
+        assert!(tracker.on_tick(true, true));
+        // Ping enfileirado e nenhuma mensagem até o próximo tick: morte.
+        assert!(!tracker.on_tick(false, true));
+    }
+
+    #[test]
+    fn heartbeat_continues_while_client_sends_messages() {
+        let mut tracker = HeartbeatTracker::default();
+        assert!(tracker.on_tick(false, false));
+        // Mensagens chegando = cliente vivo: zera pendências mesmo com ping travado.
+        assert!(tracker.on_tick(true, false));
+        assert!(tracker.on_tick(true, false));
     }
 }

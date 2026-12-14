@@ -69,6 +69,9 @@ const PERMISSION_LIFETIME: Duration = Duration::from_secs(300);
 const CHANNEL_LIFETIME: Duration = Duration::from_secs(600);
 const CONTROL_TIMEOUT: Duration = Duration::from_millis(1500);
 const CONTROL_RETRIES: u32 = 1;
+/// Após uma falha de permission/channel-bind, não repete a transação de
+/// controle (até 3 s de estalo no loop do peer) antes deste intervalo.
+const CONTROL_RETRY_BACKOFF: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
 pub enum TurnError {
@@ -1210,6 +1213,10 @@ pub struct TurnSession {
     permissions: HashMap<IpAddr, Instant>,
     channels: HashMap<SocketAddr, ChannelState>,
     channel_by_number: HashMap<u16, SocketAddr>,
+    /// Backoff após falha de CREATE-CHANNEL-BIND/PERMISSION por alvo
+    /// (evita estolos de 3 s por pacote/indicativo contra servidor adverso).
+    permission_backoff: HashMap<IpAddr, Instant>,
+    channel_backoff: HashMap<SocketAddr, Instant>,
     next_channel: u32,
     expired: bool,
     /// Transporte sobre stream (`turns:`/TCP); `None` = UDP no socket da sessão ICE.
@@ -1300,6 +1307,8 @@ impl TurnSession {
             permissions: HashMap::new(),
             channels: HashMap::new(),
             channel_by_number: HashMap::new(),
+            permission_backoff: HashMap::new(),
+            channel_backoff: HashMap::new(),
             next_channel: 0,
             expired: false,
             tcp_parts: None,
@@ -1472,10 +1481,30 @@ impl TurnSession {
         {
             return Ok(());
         }
+        if self
+            .permission_backoff
+            .get(&peer_ip)
+            .is_some_and(|&retry| retry > now)
+        {
+            // Falha recente: não repete a transação (até 3 s de estalo no
+            // loop do peer) antes do fim do backoff.
+            return Err(TurnError::Protocol(
+                "permission em backoff após falha recente".into(),
+            ));
+        }
         let mut io = self.io(socket);
-        create_permission(&mut io, self, peer_ip, buffered).await?;
-        self.permissions.insert(peer_ip, now + PERMISSION_LIFETIME);
-        Ok(())
+        match create_permission(&mut io, self, peer_ip, buffered).await {
+            Ok(()) => {
+                self.permission_backoff.remove(&peer_ip);
+                self.permissions.insert(peer_ip, now + PERMISSION_LIFETIME);
+                Ok(())
+            }
+            Err(err) => {
+                self.permission_backoff
+                    .insert(peer_ip, now + CONTROL_RETRY_BACKOFF);
+                Err(err)
+            }
+        }
     }
 
     /// Envia mídia ao peer via relay (ChannelData; Send indication se o bind
@@ -1499,17 +1528,36 @@ impl TurnSession {
             .channels
             .get(peer)
             .is_some_and(|ch| ch.refresh_at > now + Duration::from_secs(30));
-        if !channel_ok {
+        let bind_in_backoff = self
+            .channel_backoff
+            .get(peer)
+            .is_some_and(|&retry| retry > now);
+        if !channel_ok && !bind_in_backoff {
             match self.bind_channel(socket, peer, buffered).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    self.channel_backoff.remove(peer);
+                }
                 Err(err) => {
+                    self.channel_backoff
+                        .insert(*peer, now + CONTROL_RETRY_BACKOFF);
+                    // Canal antigo (se restar) está inválido/expirado: remove
+                    // para os envios caírem em Send indication durante o backoff.
+                    if let Some(old) = self.channels.remove(peer) {
+                        self.channel_by_number.remove(&old.number);
+                    }
                     warn!("[turn] channel bind falhou ({err}); usando Send indication");
                     let mut io = self.io(socket);
                     return send_indication(&mut io, self, peer, data).await;
                 }
             }
         }
-        if let Some(ch) = self.channels.get(peer) {
+        // Só usa ChannelData com canal válido; durante backoff (ou sem canal)
+        // cai em Send indication, como após falha de bind.
+        if let Some(ch) = self
+            .channels
+            .get(peer)
+            .filter(|ch| ch.refresh_at > now + Duration::from_secs(30))
+        {
             let mut pkt = encode_channel_data(ch.number, data);
             // RFC 8656 §11: sobre stream, ChannelData é preenchido até
             // múltiplo de 4 (o padding não entra no campo length).
@@ -1834,6 +1882,8 @@ async fn allocate_on_server(
                 permissions: HashMap::new(),
                 channels: HashMap::new(),
                 channel_by_number: HashMap::new(),
+                permission_backoff: HashMap::new(),
+                channel_backoff: HashMap::new(),
                 next_channel: 0,
                 expired: false,
                 tcp_parts,
@@ -1947,6 +1997,8 @@ async fn allocate_with_nonce(
         permissions: HashMap::new(),
         channels: HashMap::new(),
         channel_by_number: HashMap::new(),
+        permission_backoff: HashMap::new(),
+        channel_backoff: HashMap::new(),
         next_channel: 0,
         expired: false,
         tcp_parts,

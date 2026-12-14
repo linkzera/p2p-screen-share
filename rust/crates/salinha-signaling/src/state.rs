@@ -10,6 +10,7 @@ use salinha_protocol::{
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::SignalingConfig;
@@ -158,7 +159,7 @@ impl SignalingState {
         let Some(peer) = self.peers.get(peer_id) else {
             return;
         };
-        send_msg(&peer.tx, msg);
+        send_msg(peer_id, &peer.tx, msg);
     }
 
     fn send_to_peers(&self, peer_ids: &[String], msg: &ServerMessage) {
@@ -167,7 +168,15 @@ impl SignalingState {
         };
         for id in peer_ids {
             if let Some(peer) = self.peers.get(id) {
-                let _ = peer.tx.try_send(Message::Text(json.clone().into()));
+                if peer
+                    .tx
+                    .try_send(Message::Text(json.clone().into()))
+                    .is_err()
+                {
+                    // Fila cheia = cliente lento/desconectando; o relay de
+                    // mensagens críticas (offers/ICE) não pode cair em silêncio.
+                    warn!("[signaling] fila do peer {id} cheia; mensagem descartada");
+                }
             }
         }
     }
@@ -748,9 +757,11 @@ impl SignalingState {
     }
 }
 
-fn send_msg(tx: &PeerSender, msg: &ServerMessage) {
+fn send_msg(peer_id: &str, tx: &PeerSender, msg: &ServerMessage) {
     if let Ok(json) = serde_json::to_string(msg) {
-        let _ = tx.try_send(Message::Text(json.into()));
+        if tx.try_send(Message::Text(json.into())).is_err() {
+            warn!("[signaling] fila do peer {peer_id} cheia; mensagem descartada");
+        }
     }
 }
 

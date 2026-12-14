@@ -20,6 +20,27 @@ fn main() -> eframe::Result<()> {
         .with_writer(diagnostics::FileLogMakeWriter)
         .init();
 
+    // Panics em qualquer thread caem apenas no stderr invisível da GUI
+    // Windows; registra thread/local/mensagem em salinha.log antes do hook
+    // padrão, para que crashs tenham trilha no diagnóstico.
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic sem mensagem".to_owned());
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<sem nome>");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "local desconhecido".to_owned());
+        tracing::error!("panic na thread '{thread_name}' em {location}: {msg}");
+        default_panic_hook(info);
+    }));
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Salinha P2P")
