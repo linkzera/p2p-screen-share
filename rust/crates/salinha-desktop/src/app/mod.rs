@@ -14,7 +14,8 @@ use salinha_rtc::QualityPreset;
 
 use crate::config::{load_prefs, save_prefs, UserPrefs};
 use crate::session::{
-    ConnectionStatus, SessionCommand, SessionController, SessionSnapshot, SharedVideoFrame,
+    ConnectionStatus, PeerRtcState, SessionCommand, SessionController, SessionSnapshot,
+    SharedVideoFrame,
 };
 use crate::theme::{
     self, ACCENT, ACCENT_BG, ACCENT_TEXT, BG_SECONDARY, BG_TERTIARY, BORDER, DANGER, DANGER_BG,
@@ -468,8 +469,13 @@ impl SalinhaApp {
                 }
                 Action::Connecting => {
                     if in_room {
-                        let connecting_count =
-                            snap.peers.iter().filter(|p| !p.is_streaming).count();
+                        // Conta transmissões em negociação (declaredas, sem
+                        // conexão ainda), não participantes apenas assistindo.
+                        let connecting_count = snap
+                            .peers
+                            .iter()
+                            .filter(|p| p.is_streaming && p.rtc_state == PeerRtcState::Connecting)
+                            .count();
                         if connecting_count > 0 {
                             theme::pill_badge(
                                 ui,

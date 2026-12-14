@@ -397,7 +397,10 @@ impl SalinhaApp {
                 }
 
                 let show_preview = snap.is_streaming && self.show_local_preview;
-                let total_tiles = snap.peers.len() + usize::from(show_preview);
+                // A grade mostra apenas transmissões ativas: quem está apenas
+                // assistindo fica só na barra de participantes, sem um card
+                // "conectando" que não corresponde a nenhuma transmissão.
+                let total_tiles = streaming_peers.len() + usize::from(show_preview);
 
                 if total_tiles == 0 {
                     ui.centered_and_justified(|ui| {
@@ -440,7 +443,7 @@ impl SalinhaApp {
                     LocalPreview,
                 }
                 let mut tiles: Vec<TileKind<'_>> =
-                    snap.peers.iter().map(TileKind::Remote).collect();
+                    streaming_peers.iter().copied().map(TileKind::Remote).collect();
                 if show_preview {
                     tiles.push(TileKind::LocalPreview);
                 }
