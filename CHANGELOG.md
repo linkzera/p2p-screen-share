@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.7.1
+
+- **Fim da presença "presa" na sala**: clientes não reentram sozinhos numa sala após quedas longas de sinalização — depois de 10 tentativas contíguas de reconexão (~2 min) o app desiste da reentrada, volta ao lobby com o aviso "Conexão com a sala perdida" e só volta se o usuário pedir (Electron e desktop Rust, mesma política).
+- **Tombstone de sala encerrada (servidores TS e Rust)**: quando o último participante sai com **Sair da sala** (`leave-room` explícito), o código fica bloqueado por 10 minutos; tentativas de reentrar nesse período recebem o erro novo `ROOM_ENDED` ("A sala foi encerrada. Crie ou entre em outra sala.") e os clientes voltam ao lobby em vez de reconstruir a sala sozinhos. Quedas de conexão e troca de sala continuam liberando o código na hora (código fixo permanente segue funcionando após o TTL). Configurável por `endedRoomTtlMs` (TS) e `ended_room_ttl` (Rust).
+- **Robustez do encerramento no cliente Rust**: `leave-room` enfileirado durante o backoff de reconexão agora encerra a task de sinalização na hora (antes era descartado em silêncio); threads de mídia do caminho de sair (captura/encode e decodificação) agora são aguardadas com teto de 5 s, para um hang de driver (WGC/WASAPI) não congelar o botão **Sair** nem deixar o processo vivo mantendo presença na sala.
+- **Documentação**: seção de solução de problemas do README atualizada com o novo comportamento de reconexão e do código encerrado.
+
 ## v0.7.0
 
 - **Aceleração de vídeo H.264 por hardware no Windows**: codificação e decodificação H.264 via Windows Media Foundation (MFT de hardware) com fallback automático para OpenH264 e opção persistente na interface (no lobby e no seletor de fontes) para desativar a aceleração de hardware em máquinas mais fracas ou GPUs instáveis.
