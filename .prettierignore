@@ -6,3 +6,4 @@ coverage
 bin
 package-lock.json
 CHANGELOG.md
+android

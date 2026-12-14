@@ -389,56 +389,56 @@ export class RoomPeerManager {
     return this.enqueuePeerOp(this.outboundOfferQueues, targetPeerId, async () => {
       if (this.localStream !== stream || !this.remotePeerIds.has(targetPeerId)) return;
       try {
-      this.closeOutbound(targetPeerId);
+        this.closeOutbound(targetPeerId);
 
-      const pc = new RTCPeerConnection(RTC_CONFIG);
-      const entry: PeerConnectionEntry = {
-        pc,
-        pendingCandidates: [],
-        remoteDescriptionSet: false,
-      };
-      this.outboundPeers.set(targetPeerId, entry);
+        const pc = new RTCPeerConnection(RTC_CONFIG);
+        const entry: PeerConnectionEntry = {
+          pc,
+          pendingCandidates: [],
+          remoteDescriptionSet: false,
+        };
+        this.outboundPeers.set(targetPeerId, entry);
 
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          try {
-            this.signaling.send({
-              type: 'ice-candidate',
-              targetPeerId,
-              streamPeerId: this.localPeerId,
-              candidate: event.candidate.toJSON() as IceCandidatePayload,
-            });
-          } catch {
-            // Ignore ICE trickling errors while signaling is reconnecting.
+        pc.onicecandidate = (event) => {
+          if (event.candidate) {
+            try {
+              this.signaling.send({
+                type: 'ice-candidate',
+                targetPeerId,
+                streamPeerId: this.localPeerId,
+                candidate: event.candidate.toJSON() as IceCandidatePayload,
+              });
+            } catch {
+              // Ignore ICE trickling errors while signaling is reconnecting.
+            }
           }
-        }
-      };
+        };
 
-      pc.onconnectionstatechange = () => {
-        this.callbacks.onOutboundStateChange?.(targetPeerId, pc.connectionState);
-        if (pc.connectionState === 'connected') {
-          this.outboundRestartAttempts.delete(targetPeerId);
-          return;
-        }
-        if (this.outboundPeers.get(targetPeerId)?.pc !== pc) return;
-        if (pc.connectionState === 'failed') {
-          void this.restartOutboundAfterFailure(targetPeerId);
-        } else if (pc.connectionState === 'closed') {
-          this.closeOutbound(targetPeerId);
-        }
-      };
+        pc.onconnectionstatechange = () => {
+          this.callbacks.onOutboundStateChange?.(targetPeerId, pc.connectionState);
+          if (pc.connectionState === 'connected') {
+            this.outboundRestartAttempts.delete(targetPeerId);
+            return;
+          }
+          if (this.outboundPeers.get(targetPeerId)?.pc !== pc) return;
+          if (pc.connectionState === 'failed') {
+            void this.restartOutboundAfterFailure(targetPeerId);
+          } else if (pc.connectionState === 'closed') {
+            this.closeOutbound(targetPeerId);
+          }
+        };
 
-      for (const track of stream.getTracks()) {
-        pc.addTrack(track, stream);
+        for (const track of stream.getTracks()) {
+          pc.addTrack(track, stream);
+        }
+
+        this.applyLightweightVideoCodecPreferences(pc, 'sender');
+        this.applyPausedOutboundState(targetPeerId);
+        await this.createAndSendOffer(targetPeerId, entry);
+        await this.reapplyAllOutboundVideoEncodings();
+      } catch (err) {
+        this.reportError(targetPeerId, err, 'Falha ao iniciar envio para participante');
       }
-
-      this.applyLightweightVideoCodecPreferences(pc, 'sender');
-      this.applyPausedOutboundState(targetPeerId);
-      await this.createAndSendOffer(targetPeerId, entry);
-      await this.reapplyAllOutboundVideoEncodings();
-    } catch (err) {
-      this.reportError(targetPeerId, err, 'Falha ao iniciar envio para participante');
-    }
     });
   }
 
