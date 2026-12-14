@@ -115,10 +115,14 @@ jobs:
           workspaces: rust -> target
           save-if: false
 
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
       - name: Build Windows Rust desktop
         working-directory: rust
         run: cargo build --release --locked -p salinha-desktop
         env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: 'true'
           VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
           VITE_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
 

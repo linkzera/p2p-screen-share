@@ -47,13 +47,21 @@ jobs:
           workspaces: rust -> target
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
 
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
       - name: Clippy
         working-directory: rust
-        run: cargo clippy --workspace --all-targets --release --locked
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: 'true'
+        run: cargo clippy --workspace --all-targets --locked
 
       - name: Test Rust workspace
         working-directory: rust
-        run: cargo test --workspace --release --locked
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: 'true'
+        run: cargo test --workspace --locked
 
   linux-cross-platform:
     name: verify-rust-linux

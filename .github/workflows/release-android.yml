@@ -1,0 +1,89 @@
+name: Release Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag da release em salinha-p2p-releases (deixe vazio para usar v<versão atual>)'
+        required: false
+        default: ''
+
+jobs:
+  build-and-publish-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Require signaling URL
+        shell: bash
+        env:
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+        run: |
+          if [ -z "$VITE_SIGNALING_URL" ]; then
+            echo "::error::Variável VITE_SIGNALING_URL não configurada."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-35 build-tools;35.0.0
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Prepare release keystore
+        id: keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${{ runner.temp }}/salinha-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
+          echo "path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
+          echo "alias=$(printf '%s' "$ANDROID_KEY_ALIAS" | tr -d '\r\n')" >> "$GITHUB_OUTPUT"
+          echo "store_pass=$(printf '%s' "$ANDROID_STORE_PASSWORD" | tr -d '\r\n')" >> "$GITHUB_OUTPUT"
+          echo "key_pass=$(printf '%s' "$ANDROID_KEY_PASSWORD" | tr -d '\r\n')" >> "$GITHUB_OUTPUT"
+
+      - name: Build Android release APK
+        working-directory: android
+        run: gradle assembleRelease --no-daemon
+        env:
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+          VITE_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          ANDROID_KEY_ALIAS: ${{ steps.keystore.outputs.alias }}
+          ANDROID_STORE_PASSWORD: ${{ steps.keystore.outputs.store_pass }}
+          ANDROID_KEY_PASSWORD: ${{ steps.keystore.outputs.key_pass }}
+
+      - name: Prepare Android release asset
+        id: meta
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./apps/desktop/package.json').version")
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v${VERSION}"
+          fi
+          mkdir -p release-android
+          cp android/app/build/outputs/apk/release/app-release.apk "release-android/Salinha-P2P-${VERSION}-android-arm64.apk"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Android APK to releases repo
+        uses: softprops/action-gh-release@v3
+        with:
+          repository: linkzera/salinha-p2p-releases
+          token: ${{ secrets.RELEASES_REPO_TOKEN }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          draft: false
+          files: release-android/*.apk
