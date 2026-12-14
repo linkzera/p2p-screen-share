@@ -29,6 +29,7 @@ jobs:
           SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
         run: |
           base="${SIGNALING_URL:-wss://salinha-p2p-signaling.onrender.com}"
-          url="https://${base#wss://}"
-          url="http://${url#ws://}"
-          curl -fsS --max-time 25 --retry 2 --retry-delay 5 "$url/healthz"
+          host="${base##*://}"
+          url="https://${host%/}/healthz"
+          echo "GET $url"
+          curl -fsS --max-time 25 --retry 2 --retry-delay 5 "$url"
