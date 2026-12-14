@@ -451,7 +451,10 @@ fn encode_attr(attr: &Attr<'_>, tx_id: &[u8; 12], out: &mut Vec<u8>) {
         Attr::Realm(v) => put_attr(out, ATTR_REALM, v),
         Attr::Nonce(v) => put_attr(out, ATTR_NONCE, v),
         Attr::RequestedTransportUdp => {
-            put_attr(out, ATTR_REQUESTED_TRANSPORT, &17u32.to_be_bytes())
+            // O número do protocolo (17 = UDP) vai no PRIMEIRO byte; os
+            // outros três são reservados (RFC 8656 §7.3). Servidores
+            // estritos rejeitam `[0,0,0,17]` com 442.
+            put_attr(out, ATTR_REQUESTED_TRANSPORT, &[17, 0, 0, 0])
         }
         Attr::RequestedAddressFamily(family) => {
             put_attr(out, ATTR_REQUESTED_ADDRESS_FAMILY, &[*family, 0, 0, 0])
@@ -2098,6 +2101,13 @@ mod tests {
     }
 
     #[test]
+    fn requested_transport_udp_encodes_protocol_in_first_byte() {
+        let mut out = Vec::new();
+        encode_attr(&Attr::RequestedTransportUdp, &[0u8; 12], &mut out);
+        assert_eq!(out, vec![0x00, 0x19, 0x00, 0x04, 17, 0, 0, 0]);
+    }
+
+    #[test]
     fn parses_rfc5769_vectors_structurally() {
         // Vetor reqltc (§2.4) completo, incluindo a MI real da RFC.
         let reqltc_full: [u8; 116] = [
@@ -2569,8 +2579,8 @@ mod tests {
             find_attr(&parsed, ATTR_MESSAGE_INTEGRITY),
             Some(
                 &[
-                    0xf0, 0x8e, 0xd5, 0xa7, 0x8e, 0xce, 0x5c, 0x1e, 0x87, 0x0a, 0xde, 0xff, 0x4f,
-                    0xca, 0x71, 0xab, 0x3a, 0xbb, 0x7c, 0xea,
+                    0x71, 0xcd, 0x6d, 0x78, 0x8d, 0xf3, 0x17, 0x06, 0xaf, 0x9e, 0xd4, 0x17, 0x2f,
+                    0x5a, 0xae, 0x96, 0xd1, 0x8f, 0x5d, 0x84,
                 ][..]
             )
         );
