@@ -10,6 +10,19 @@ function allow() {
   process.exit(0);
 }
 
+function isBlockedEnvPath(rawValue) {
+  if (typeof rawValue !== 'string') {
+    return false;
+  }
+  let cleaned = rawValue.trim().replace(/^["'`]+|["'`]+$/g, '');
+  cleaned = cleaned.replace(/^-{1,2}[a-zA-Z0-9_-]+[=:]/, '').replace(/^["'`]+|["'`]+$/g, '');
+  if (!cleaned) {
+    return false;
+  }
+  const base = cleaned.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  return base === '.env' || (base.startsWith('.env.') && !base.endsWith('.example'));
+}
+
 let raw = '';
 try {
   raw = readFileSync(0, 'utf8');
@@ -24,7 +37,20 @@ try {
   allow();
 }
 
-const commandLine = payload?.toolCall?.args?.CommandLine;
+const toolName = payload?.toolCall?.name;
+const args = payload?.toolCall?.args ?? {};
+
+if (toolName === 'read_file') {
+  const filePath = args.Path ?? args.path;
+  if (isBlockedEnvPath(filePath)) {
+    deny(
+      'Bloqueado: leitura direta de arquivos .env pode expor segredos (use .env.example para referência).',
+    );
+  }
+  allow();
+}
+
+const commandLine = args.CommandLine;
 if (typeof commandLine !== 'string' || commandLine.trim() === '') {
   allow();
 }
@@ -47,6 +73,10 @@ const destructiveGitRules = [
       /\bgit\s+(?:[^\n;&|]*\s)?push\b[^\n;&|]*(?:\s-f\b|\s--force\b|\s--force-with-lease\b)/i,
     reason: 'Bloqueado: force push exige autorização explícita.',
   },
+  {
+    pattern: /\bgit\s+(?:[^\n;&|]*\s)?push\b[^\n;&|]*\s\+[^\s;&|]+/i,
+    reason: 'Bloqueado: force push por refspec (+...) exige autorização explícita.',
+  },
 ];
 
 for (const rule of destructiveGitRules) {
@@ -55,11 +85,21 @@ for (const rule of destructiveGitRules) {
   }
 }
 
-const envReadPattern =
-  /(?:^|[;&|(\s])(?:cat|head|tail|less|more|bat|sed|awk|grep|rg|source|\.)\b[^\n;&|]*(?:^|\s|\/)\.env(?:\.local)?(?:\s|$|[;&|])/i;
+const readCommandPattern =
+  /^\s*(?:&\s*)?(?:(?:cat|head|tail|less|more|bat|sed|awk|grep|rg|source|get-content|gc|type|select-string|sls|findstr)\b|\.(?=\s))/i;
 
-if (envReadPattern.test(commandLine)) {
-  deny('Bloqueado: leitura ou carregamento direto de .env/.env.local pode expor segredos.');
+for (const segment of commandLine.split(/\r?\n|&&|\|\||[;|&]/)) {
+  if (!readCommandPattern.test(segment)) {
+    continue;
+  }
+  const tokens = segment.match(/(?:[^\s"';&|()]+|"[^"]*"|'[^']*')/g) ?? [];
+  for (let i = 1; i < tokens.length; i++) {
+    if (isBlockedEnvPath(tokens[i])) {
+      deny(
+        'Bloqueado: leitura ou carregamento direto de arquivos .env pode expor segredos (use .env.example para referência).',
+      );
+    }
+  }
 }
 
 allow();
