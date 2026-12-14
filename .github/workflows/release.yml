@@ -177,9 +177,95 @@ jobs:
             apps/desktop/release/*.AppImage
             apps/desktop/release/latest-linux.yml
 
+  build-android-apk:
+    needs: create-release
+    if: ${{ !cancelled() && needs.create-release.result != 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Require signaling URL for tagged releases
+        shell: bash
+        env:
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+        run: |
+          if [ -z "$VITE_SIGNALING_URL" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::Variável VITE_SIGNALING_URL não configurada. Configure-a em Settings > Variables."
+              exit 1
+            fi
+            echo "::warning::VITE_SIGNALING_URL vazia; este build usará fallback de debug."
+          fi
+
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Prepare release keystore
+        id: keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${{ runner.temp }}/salinha-release.jks"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
+            echo "alias=$ANDROID_KEY_ALIAS" >> "$GITHUB_OUTPUT"
+            echo "store_pass=$ANDROID_STORE_PASSWORD" >> "$GITHUB_OUTPUT"
+            echo "key_pass=$ANDROID_KEY_PASSWORD" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 ausente; gerando keystore efêmera (atualizações futuras exigirão reinstalar o APK). Configure os secrets ANDROID_KEYSTORE_BASE64/ALIAS/PASSWORD."
+            keytool -genkeypair -v -keystore "$KEYSTORE_FILE" -alias salinha -keyalg RSA -keysize 2048 -validity 10000 -storepass salinha123 -keypass salinha123 -dname "CN=Salinha P2P, O=Salinha, C=BR"
+            echo "path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
+            echo "alias=salinha" >> "$GITHUB_OUTPUT"
+            echo "store_pass=salinha123" >> "$GITHUB_OUTPUT"
+            echo "key_pass=salinha123" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Android release APK
+        working-directory: android
+        run: gradle assembleRelease --no-daemon
+        env:
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+          VITE_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          ANDROID_KEY_ALIAS: ${{ steps.keystore.outputs.alias }}
+          ANDROID_STORE_PASSWORD: ${{ steps.keystore.outputs.store_pass }}
+          ANDROID_KEY_PASSWORD: ${{ steps.keystore.outputs.key_pass }}
+
+      - name: Prepare Android release asset
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./apps/desktop/package.json').version")
+          mkdir -p release-android
+          cp android/app/build/outputs/apk/release/app-release.apk "release-android/Salinha-P2P-${VERSION}-android-arm64.apk"
+
+      - name: Attach Android APK to draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          repository: linkzera/salinha-p2p-releases
+          token: ${{ secrets.RELEASES_REPO_TOKEN }}
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          files: release-android/*.apk
+
   publish-release:
     name: publish-release
-    needs: [create-release, windows-rust, build-linux-electron]
+    needs: [create-release, windows-rust, build-linux-electron, build-android-apk]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10

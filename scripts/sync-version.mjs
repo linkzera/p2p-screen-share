@@ -6,6 +6,7 @@ const checkOnly = process.argv.includes('--check');
 
 const DESKTOP_PKG = 'apps/desktop/package.json';
 const RUST_WORKSPACE_TOML = 'rust/Cargo.toml';
+const ANDROID_VERSION_PROPS = 'android/version.properties';
 const SYNC_TARGETS = [
   'package.json',
   'packages/shared/package.json',
@@ -79,6 +80,32 @@ if (fs.existsSync(rustTomlPath)) {
       const updated = rustToml.replace(workspaceVersionRegex, `$1${version}$3`);
       fs.writeFileSync(rustTomlPath, updated, 'utf8');
       console.log(`[sync-version] ${RUST_WORKSPACE_TOML}: version -> ${version}`);
+    }
+  }
+}
+
+const androidVersionPath = path.join(rootDir, ANDROID_VERSION_PROPS);
+if (fs.existsSync(androidVersionPath)) {
+  const [major, minor, patch] = version.split('.').map(Number);
+  const expectedCode = String(major * 10000 + minor * 100 + patch);
+  const propsRaw = fs.readFileSync(androidVersionPath, 'utf8');
+  const nameMatch = /^VERSION_NAME=(.+)$/m.exec(propsRaw);
+  const codeMatch = /^VERSION_CODE=(.+)$/m.exec(propsRaw);
+  const currentName = nameMatch?.[1]?.trim();
+  const currentCode = codeMatch?.[1]?.trim();
+
+  if (currentName !== version || currentCode !== expectedCode) {
+    if (checkOnly) {
+      console.error(
+        `[sync-version] ${ANDROID_VERSION_PROPS}: ${currentName} (${currentCode}) != ${version} (${expectedCode})`,
+      );
+      process.exitCode = 1;
+    } else {
+      const updated = `VERSION_NAME=${version}\nVERSION_CODE=${expectedCode}\n`;
+      fs.writeFileSync(androidVersionPath, updated, 'utf8');
+      console.log(
+        `[sync-version] ${ANDROID_VERSION_PROPS}: version -> ${version} (${expectedCode})`,
+      );
     }
   }
 }

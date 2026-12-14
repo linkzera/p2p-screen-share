@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Salinha P2P</string>
+    <string name="notification_channel_name">Transmissão de Tela</string>
+    <string name="notification_channel_desc">Mantém a transmissão de tela ativa em segundo plano</string>
+</resources>
