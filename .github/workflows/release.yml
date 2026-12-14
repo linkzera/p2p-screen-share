@@ -242,11 +242,11 @@ jobs:
         run: |
           KEYSTORE_FILE="${{ runner.temp }}/salinha-release.jks"
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
             echo "path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
-            echo "alias=$ANDROID_KEY_ALIAS" >> "$GITHUB_OUTPUT"
-            echo "store_pass=$ANDROID_STORE_PASSWORD" >> "$GITHUB_OUTPUT"
-            echo "key_pass=$ANDROID_KEY_PASSWORD" >> "$GITHUB_OUTPUT"
+            echo "alias=$(printf '%s' "$ANDROID_KEY_ALIAS" | tr -d '\r\n')" >> "$GITHUB_OUTPUT"
+            echo "store_pass=$(printf '%s' "$ANDROID_STORE_PASSWORD" | tr -d '\r\n')" >> "$GITHUB_OUTPUT"
+            echo "key_pass=$(printf '%s' "$ANDROID_KEY_PASSWORD" | tr -d '\r\n')" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::ANDROID_KEYSTORE_BASE64 ausente; gerando keystore efêmera (atualizações futuras exigirão reinstalar o APK). Configure os secrets ANDROID_KEYSTORE_BASE64/ALIAS/PASSWORD."
             keytool -genkeypair -v -keystore "$KEYSTORE_FILE" -alias salinha -keyalg RSA -keysize 2048 -validity 10000 -storepass salinha123 -keypass salinha123 -dname "CN=Salinha P2P, O=Salinha, C=BR"
