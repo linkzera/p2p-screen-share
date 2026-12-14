@@ -208,6 +208,7 @@ pub(super) struct ActiveStreamWorker {
     stop_flag: Arc<AtomicBool>,
     pub(super) force_keyframe: Arc<AtomicBool>,
     pub(super) target_bitrate: Arc<std::sync::atomic::AtomicU32>,
+    pub(super) target_scale_thousandths: Arc<std::sync::atomic::AtomicU32>,
     _capture_thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -257,6 +258,7 @@ pub(super) fn spawn_media_capture_worker(
     stop_flag: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
     target_bitrate: Arc<std::sync::atomic::AtomicU32>,
+    target_scale_thousandths: Arc<std::sync::atomic::AtomicU32>,
     local_preview_slot: Arc<Mutex<Option<SharedVideoFrame>>>,
     media_tx: mpsc::Sender<InternalMediaMsg>,
     egui_ctx: egui::Context,
@@ -264,6 +266,7 @@ pub(super) fn spawn_media_capture_worker(
     let stop_clone = Arc::clone(&stop_flag);
     let fk_clone = Arc::clone(&force_keyframe);
     let bitrate_clone = Arc::clone(&target_bitrate);
+    let scale_clone = Arc::clone(&target_scale_thousandths);
 
     let capture_thread = thread::Builder::new()
         .name("salinha-capture-encode".into())
@@ -376,8 +379,11 @@ pub(super) fn spawn_media_capture_worker(
                             frame = newer;
                         }
 
+                        let scale_thousandths = scale_clone.load(Ordering::Relaxed).max(1000);
+                        let eff_w = ((max_w as u64 * 1000) / scale_thousandths as u64).max(320) as u32;
+                        let eff_h = ((max_h as u64 * 1000) / scale_thousandths as u64).max(180) as u32;
                         let (dst_w, dst_h) =
-                            fit_even_dimensions(frame.width, frame.height, max_w, max_h);
+                            fit_even_dimensions(frame.width, frame.height, eff_w, eff_h);
                         if rgba_to_i420_scaled(
                             &frame.data,
                             frame.width,
@@ -485,6 +491,7 @@ pub(super) fn spawn_media_capture_worker(
         stop_flag,
         force_keyframe,
         target_bitrate,
+        target_scale_thousandths,
         _capture_thread: Some(capture_thread),
     }
 }

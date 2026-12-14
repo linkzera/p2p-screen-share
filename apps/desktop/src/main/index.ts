@@ -20,7 +20,7 @@ import {
 } from './ipcValidation';
 import { appLogger } from './logger';
 import { menuShortcutAction } from './menuShortcuts';
-import { isAllowedNavigation, resolveDisplayMediaSource } from './navigation';
+import { isAllowedNavigation, RENDERER_CSP, resolveDisplayMediaSource } from './navigation';
 import { setupAutoUpdater } from './updater';
 import { applyCommandLineSwitches } from './hardwareAccel';
 
@@ -111,9 +111,18 @@ function createWindow(): BrowserWindow {
     }
   });
 
+  win.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [RENDERER_CSP],
+      },
+    });
+  });
+
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, url) => {
-    if (!isAllowedNavigation(url, { isPackaged: app.isPackaged })) {
+    if (!isAllowedNavigation(url, { isPackaged: app.isPackaged, appPath: app.getAppPath() })) {
       event.preventDefault();
     }
   });

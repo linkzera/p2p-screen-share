@@ -524,7 +524,8 @@ export function App() {
     if (isLocalStreaming && localStream) {
       tiles.push({
         id: 'local',
-        label: `${localDisplayName || 'Você'} (Você)`,
+        label:
+        localDisplayName && localDisplayName !== 'Você' ? `${localDisplayName} (Você)` : 'Você',
         stream: localStream,
         isLocal: true,
         audioBadge: activeAudioLabel || undefined,

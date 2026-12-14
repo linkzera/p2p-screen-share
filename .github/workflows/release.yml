@@ -58,6 +58,16 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Verify tag matches package version
+        shell: bash
+        run: |
+          pkg_version=$(node -p "require('./apps/desktop/package.json').version")
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME não corresponde à versão $pkg_version de apps/desktop/package.json."
+            exit 1
+          fi
+
       - name: Generate release notes
         run: node scripts/generate-release-notes.mjs --tag "${{ github.ref_name }}" --out release-notes.md
 
@@ -76,8 +86,8 @@ jobs:
   # e restore-keys do Swatinem/rust-cache sem sofrer com o bug #239 de `shared-key`.
   windows-rust:
     name: build-windows-rust
-    needs: create-release
-    if: ${{ !cancelled() && needs.create-release.result != 'failure' }}
+    needs: [verify, create-release]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.create-release.result != 'failure' }}
     runs-on: windows-latest
     timeout-minutes: 40
 
@@ -130,8 +140,8 @@ jobs:
           files: release-win/*
 
   build-linux-electron:
-    needs: create-release
-    if: ${{ !cancelled() && needs.create-release.result != 'failure' }}
+    needs: [verify, create-release]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.create-release.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -155,6 +165,15 @@ jobs:
         with:
           node-version: 24
           cache: npm
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: ${{ runner.os }}-electron-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-
 
       - run: npm ci
 

@@ -38,11 +38,11 @@ export const ParticipantChip = memo(function ParticipantChip({
       : hasStream
         ? 'live-dot'
         : 'idle-dot';
-  const suffix = `${hidden ? ' · oculta' : ''}${pausedByMe ? ' · vídeo pausado p/ ele' : ''}`;
+  const suffix = `${hidden ? ' · oculta' : ''}${pausedByMe ? ' · vídeo pausado' : ''}`;
   const title = [
     displayName,
     hidden ? 'transmissão oculta para você' : '',
-    pausedByMe ? 'ocultou sua tela; envio de vídeo pausado só para ela (áudio segue)' : '',
+    pausedByMe ? 'ocultou sua tela; envio de vídeo pausado para este participante (áudio segue)' : '',
   ]
     .filter(Boolean)
     .join(' — ');

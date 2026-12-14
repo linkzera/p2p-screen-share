@@ -49,6 +49,7 @@ export const DEFAULT_JOIN_ATTEMPTS_PER_MINUTE = 60;
  */
 export const DEFAULT_ENDED_ROOM_TTL_MS = 10 * 60_000;
 const JOIN_WINDOW_MS = 60_000;
+const MAX_ENDED_ROOMS = 10_000;
 
 function generateRoomCode(existing: Map<string, Room>, isEnded: (code: string) => boolean): string {
   for (let attempt = 0; attempt < 20; attempt++) {
@@ -259,6 +260,10 @@ export async function createSignalingServer(
         // Encerramento deliberado ("Sair da sala"): bloqueia o código por um
         // TTL para que reconectores automáticos não recriem a sala sozinhos.
         pruneEndedRooms();
+        if (endedRooms.size >= MAX_ENDED_ROOMS) {
+          const oldestKey = endedRooms.keys().next().value;
+          if (oldestKey !== undefined) endedRooms.delete(oldestKey);
+        }
         endedRooms.set(oldRoomCode, Date.now() + endedRoomTtlMs);
       }
       return;
@@ -287,6 +292,10 @@ export async function createSignalingServer(
   function recordJoinAttempt(ip: string): boolean {
     const now = Date.now();
     const recent = (joinAttemptsByIp.get(ip) ?? []).filter((t) => now - t < JOIN_WINDOW_MS);
+    if (recent.length >= joinAttemptsPerMinute) {
+      joinAttemptsByIp.set(ip, recent);
+      return false;
+    }
     recent.push(now);
     joinAttemptsByIp.set(ip, recent);
     // Bound memory under IP rotation: evict fully-expired entries when the map grows large.
@@ -298,7 +307,7 @@ export async function createSignalingServer(
         }
       }
     }
-    return recent.length <= joinAttemptsPerMinute;
+    return true;
   }
 
   wss.on('connection', (ws, req) => {
@@ -375,7 +384,6 @@ export async function createSignalingServer(
               });
               return;
             }
-            leaveCurrentRoom(peer);
             if (rooms.size >= maxRooms) {
               send(ws, {
                 type: 'error',
@@ -384,6 +392,7 @@ export async function createSignalingServer(
               });
               return;
             }
+            leaveCurrentRoom(peer);
             const roomCode = generateRoomCode(rooms, isRoomEnded);
             const room: Room = {
               code: roomCode,
@@ -457,17 +466,17 @@ export async function createSignalingServer(
               });
               return;
             }
+            if (!room && rooms.size >= maxRooms) {
+              send(ws, {
+                type: 'error',
+                code: 'SERVER_FULL',
+                message: 'Servidor cheio no momento. Tente novamente mais tarde.',
+              });
+              return;
+            }
             leaveCurrentRoom(peer);
 
             if (!room) {
-              if (rooms.size >= maxRooms) {
-                send(ws, {
-                  type: 'error',
-                  code: 'SERVER_FULL',
-                  message: 'Servidor cheio no momento. Tente novamente mais tarde.',
-                });
-                return;
-              }
               room = {
                 code: msg.roomCode,
                 participants: new Set(),

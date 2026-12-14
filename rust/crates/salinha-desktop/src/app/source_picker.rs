@@ -397,14 +397,18 @@ impl SalinhaApp {
             .iter()
             .filter(|s| s.kind == SourceKind::Window)
             .count();
-        let mut should_confirm = false;
+        let mut should_confirm = !ctx.egui_wants_keyboard_input()
+            && self.picker_selected_id.is_some()
+            && ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let mut should_cancel = false;
 
+        let max_h = (ctx.content_rect().height() - 40.0).max(320.0);
         egui::Window::new("Escolher fonte para transmitir")
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
             .resizable(true)
             .default_width(760.0)
+            .max_height(max_h)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui

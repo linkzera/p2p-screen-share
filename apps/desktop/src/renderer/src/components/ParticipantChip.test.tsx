@@ -30,6 +30,6 @@ describe('ParticipantChip', () => {
         onToggle={vi.fn()}
       />,
     );
-    expect(screen.getByText(/Bob · vídeo pausado p\/ ele/)).toBeTruthy();
+    expect(screen.getByText(/Bob · vídeo pausado/)).toBeTruthy();
   });
 });

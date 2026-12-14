@@ -166,13 +166,18 @@ impl SalinhaApp {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                let vol_color = if peer.muted {
+                    TEXT_MUTED.gamma_multiply(0.55)
+                } else {
+                    TEXT_MUTED
+                };
                 ui.label(
                     RichText::new(format!(
                         "{}%",
                         (peer.volume.clamp(0.0, 1.0) * 100.0).round() as u32
                     ))
                     .size(12.0)
-                    .color(TEXT_MUTED),
+                    .color(vol_color),
                 );
                 let mut vol = peer.volume.clamp(0.0, 1.0);
                 ui.spacing_mut().slider_width = 84.0;
@@ -218,7 +223,7 @@ impl SalinhaApp {
                 // (actions right-aligned); narrower tiles (e.g. the 2-up
                 // grid) move the actions to a second row instead of letting
                 // them collide with the name/stats and squeeze the slider.
-                let compact_header = avail.x < 1400.0;
+                let compact_header = avail.x < 1080.0;
                 egui::Frame::new()
                     .fill(BG_SECONDARY)
                     .corner_radius(CornerRadius {
@@ -242,7 +247,15 @@ impl SalinhaApp {
                             });
                         } else {
                             ui.horizontal(|ui| {
-                                Self::render_peer_header_info(ui, peer, false);
+                                let info_max_w = (avail.x - 540.0).max(160.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(info_max_w, 32.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_clip_rect(ui.max_rect());
+                                        Self::render_peer_header_info(ui, peer, false);
+                                    },
+                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {

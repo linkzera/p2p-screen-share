@@ -76,6 +76,7 @@ export const StreamTile = memo(function StreamTile({
   onHide,
 }: StreamTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const sliderRef = useRef<HTMLInputElement | null>(null);
   const [previewHidden, setPreviewHidden] = useState(false);
   const [volumeDraft, setVolumeDraft] = useState(volume);
@@ -115,10 +116,23 @@ export const StreamTile = memo(function StreamTile({
 
   useEffect(() => {
     const videoEl = videoRef.current;
-    if (!videoEl) return;
-    videoEl.volume = isLocal ? 0 : volume;
-    videoEl.muted = isLocal || muted;
-  }, [isLocal, volume, muted]);
+    if (videoEl) {
+      videoEl.volume = 0;
+      videoEl.muted = true;
+    }
+    const audioEl = audioRef.current;
+    if (!audioEl) return;
+    if (audioEl.srcObject !== stream) {
+      audioEl.srcObject = stream;
+    }
+    audioEl.volume = volume;
+    audioEl.muted = isLocal || muted;
+    if (stream && !isLocal) {
+      void audioEl.play().catch(() => {});
+    } else {
+      audioEl.pause();
+    }
+  }, [stream, isLocal, volume, muted]);
 
   const commitVolume = () => {
     if (volumeDraft !== volume) {
@@ -241,7 +255,8 @@ export const StreamTile = memo(function StreamTile({
       </div>
 
       <div className="stream-tile-video">
-        <video ref={videoRef} autoPlay playsInline muted={isLocal || muted} />
+        <video ref={videoRef} autoPlay playsInline muted />
+        {!isLocal && <audio ref={audioRef} autoPlay playsInline hidden />}
         {!stream &&
           (statusText === 'Falha na conexão' ? (
             <div className="video-placeholder">
