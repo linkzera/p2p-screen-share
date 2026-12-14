@@ -1,0 +1,34 @@
+name: Keepalive sinalização
+
+# O serviço de sinalização roda no plano Free do Render e dorme após 15 min
+# sem tráfego de entrada. Este ping a cada 10 min no endpoint de healthcheck
+# mantém a instância acordada, eliminando o cold-start da primeira conexão
+# após sala vazia. Intervalo de 10 min (e não 5) para caber na cota mensal
+# de minutos do Actions em repositório privado; com sala ocupada, o
+# keep-alive dos próprios clientes já mantém o serviço acordado.
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keepalive-signaling
+  cancel-in-progress: true
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Ping healthz
+        env:
+          SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+        run: |
+          base="${SIGNALING_URL:-wss://salinha-p2p-signaling.onrender.com}"
+          url="https://${base#wss://}"
+          url="http://${url#ws://}"
+          curl -fsS --max-time 25 --retry 2 --retry-delay 5 "$url/healthz"
