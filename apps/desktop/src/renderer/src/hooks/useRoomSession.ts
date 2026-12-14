@@ -56,6 +56,16 @@ export interface UseRoomSessionOptions {
   recordSignalingUrl: (url: string) => void;
 }
 
+/**
+ * Paridade com o desktop Rust (`AUTO_REJOIN_MAX_ATTEMPTS` em
+ * rust/crates/salinha-desktop/src/session/signaling_loop.rs): após esta
+ * quantidade de tentativas contíguas de reconexão, o app desiste de reentrar
+ * sozinho na sala. Sem esse limite, uma queda longa (sono do notebook, restart
+ * do servidor) faz o cliente ressuscitar a sala pelo código e manter o
+ * usuário "preso" nela sem nenhuma ação sua.
+ */
+export const AUTO_REJOIN_MAX_ATTEMPTS = 10;
+
 export function useRoomSession(options: UseRoomSessionOptions) {
   const { recordSignalingUrl } = options;
 
@@ -547,6 +557,12 @@ export function useRoomSession(options: UseRoomSessionOptions) {
             case 'error': {
               logRenderer('warn', 'signaling', `${msg.code}: ${msg.message}`);
               setError(msg.message);
+              if (msg.code === 'ROOM_ENDED') {
+                // A sala foi encerrada deliberadamente no servidor: nada a
+                // reconstruir — volta ao lobby em vez de ficar preso na sala.
+                void cleanupSession();
+                break;
+              }
               if (!inRoomRef.current) {
                 void cleanupSession();
               }
@@ -562,6 +578,23 @@ export function useRoomSession(options: UseRoomSessionOptions) {
         });
 
         client.onReconnecting((attempt, delayMs) => {
+          if (
+            inRoomRef.current &&
+            activeRoomCodeRef.current &&
+            attempt > AUTO_REJOIN_MAX_ATTEMPTS
+          ) {
+            // Queda longa demais: para de reentrar sozinho. O usuário volta ao
+            // lobby e só reentra se quiser (a sala pode ser recriada pelo
+            // código ao entrar de novo — comportamento do código fixo).
+            logRenderer(
+              'warn',
+              'signaling',
+              `Desistindo da reentrada automática na sala após ${attempt - 1} tentativas.`,
+            );
+            setError('Conexão com a sala perdida. Entre novamente quando quiser.');
+            void cleanupSession();
+            return;
+          }
           isReconnectingRef.current = true;
           setReconnectInfo({ attempt, delayMs });
           setIsSignalingConnected(false);

@@ -504,3 +504,189 @@ async fn unsupported_protocol_and_rate_limiting() {
 
     srv.close().await.expect("close server");
 }
+
+#[tokio::test]
+async fn room_ended_by_explicit_leave_is_blocked_until_ttl_expires() {
+    let srv = spawn_test_server(SignalingConfig {
+        ended_room_ttl: Duration::from_millis(500),
+        ..Default::default()
+    })
+    .await;
+    let port = srv.port();
+
+    let mut host = connect_ws(port).await;
+    send_client(
+        &mut host,
+        &ClientMessage::CreateRoom {
+            display_name: Some("Host".into()),
+            password: None,
+            protocol_version: Some(PROTOCOL_VERSION),
+        },
+    )
+    .await;
+    let room_code = match recv_server(&mut host).await {
+        ServerMessage::RoomCreated { room_code, .. } => room_code,
+        other => panic!("expected RoomCreated, got {other:?}"),
+    };
+
+    // Último participante encerra a sala com leave-room explícito.
+    send_client(&mut host, &ClientMessage::LeaveRoom).await;
+
+    let mut rejoiner = connect_ws(port).await;
+    let join_msg = || ClientMessage::JoinRoom {
+        room_code: room_code.clone(),
+        display_name: Some("Rejoiner".into()),
+        password: None,
+        protocol_version: Some(PROTOCOL_VERSION),
+    };
+    send_client(&mut rejoiner, &join_msg()).await;
+    match recv_server(&mut rejoiner).await {
+        ServerMessage::Error { code, message } => {
+            assert_eq!(code, "ROOM_ENDED");
+            assert_eq!(
+                message,
+                "A sala foi encerrada. Crie ou entre em outra sala."
+            );
+        }
+        other => panic!("expected ROOM_ENDED, got {other:?}"),
+    }
+
+    // Depois do TTL, o código volta a poder recriar a sala.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    send_client(&mut rejoiner, &join_msg()).await;
+    match recv_server(&mut rejoiner).await {
+        ServerMessage::RoomJoined {
+            room_code: code,
+            peers,
+            ..
+        } => {
+            assert_eq!(code, room_code);
+            assert!(peers.is_empty());
+        }
+        other => panic!("expected RoomJoined, got {other:?}"),
+    }
+
+    srv.close().await.expect("close server");
+}
+
+#[tokio::test]
+async fn room_abandoned_by_socket_close_is_not_blocked() {
+    let srv = spawn_test_server(SignalingConfig::default()).await;
+    let port = srv.port();
+
+    let mut host = connect_ws(port).await;
+    send_client(
+        &mut host,
+        &ClientMessage::CreateRoom {
+            display_name: Some("Host".into()),
+            password: None,
+            protocol_version: Some(PROTOCOL_VERSION),
+        },
+    )
+    .await;
+    let room_code = match recv_server(&mut host).await {
+        ServerMessage::RoomCreated { room_code, .. } => room_code,
+        other => panic!("expected RoomCreated, got {other:?}"),
+    };
+    drop(host); // queda de conexão, não um encerramento deliberado
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut joiner = connect_ws(port).await;
+    send_client(
+        &mut joiner,
+        &ClientMessage::JoinRoom {
+            room_code: room_code.clone(),
+            display_name: Some("Joiner".into()),
+            password: None,
+            protocol_version: Some(PROTOCOL_VERSION),
+        },
+    )
+    .await;
+    match recv_server(&mut joiner).await {
+        ServerMessage::RoomJoined {
+            room_code: code, ..
+        } => assert_eq!(code, room_code),
+        other => panic!("expected RoomJoined, got {other:?}"),
+    }
+
+    srv.close().await.expect("close server");
+}
+
+#[tokio::test]
+async fn joining_an_ended_room_keeps_the_current_one() {
+    let srv = spawn_test_server(SignalingConfig::default()).await;
+    let port = srv.port();
+
+    // Alice cria a sala A e a encerra sozinha (leave-room explícito).
+    let mut alice = connect_ws(port).await;
+    send_client(
+        &mut alice,
+        &ClientMessage::CreateRoom {
+            display_name: Some("Alice".into()),
+            password: None,
+            protocol_version: Some(PROTOCOL_VERSION),
+        },
+    )
+    .await;
+    let room_a = match recv_server(&mut alice).await {
+        ServerMessage::RoomCreated { room_code, .. } => room_code,
+        other => panic!("expected RoomCreated, got {other:?}"),
+    };
+    send_client(&mut alice, &ClientMessage::LeaveRoom).await;
+
+    // Bob entra na sala B (viva) e tenta trocar para a sala A encerrada.
+    let mut bob = connect_ws(port).await;
+    send_client(
+        &mut bob,
+        &ClientMessage::JoinRoom {
+            room_code: "SALAB".into(),
+            display_name: Some("Bob".into()),
+            password: None,
+            protocol_version: Some(PROTOCOL_VERSION),
+        },
+    )
+    .await;
+    let bob_id = match recv_server(&mut bob).await {
+        ServerMessage::RoomJoined { peer_id, .. } => peer_id,
+        other => panic!("expected RoomJoined, got {other:?}"),
+    };
+
+    send_client(
+        &mut bob,
+        &ClientMessage::JoinRoom {
+            room_code: room_a.clone(),
+            display_name: None,
+            password: None,
+            protocol_version: Some(PROTOCOL_VERSION),
+        },
+    )
+    .await;
+    match recv_server(&mut bob).await {
+        ServerMessage::Error { code, .. } => assert_eq!(code, "ROOM_ENDED"),
+        other => panic!("expected ROOM_ENDED, got {other:?}"),
+    }
+
+    // O join recusado não pode ter derrubado Bob da sala B.
+    let mut carol = connect_ws(port).await;
+    send_client(
+        &mut carol,
+        &ClientMessage::JoinRoom {
+            room_code: "SALAB".into(),
+            display_name: Some("Carol".into()),
+            password: None,
+            protocol_version: Some(PROTOCOL_VERSION),
+        },
+    )
+    .await;
+    match recv_server(&mut carol).await {
+        ServerMessage::RoomJoined { peers, .. } => {
+            assert!(
+                peers.iter().any(|p| p.peer_id == bob_id),
+                "Bob deveria continuar na sala B: {peers:?}"
+            );
+        }
+        other => panic!("expected RoomJoined, got {other:?}"),
+    }
+
+    srv.close().await.expect("close server");
+}

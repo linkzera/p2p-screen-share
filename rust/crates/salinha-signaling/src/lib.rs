@@ -3,6 +3,7 @@ pub mod state;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::connect_info::ConnectInfo;
 use axum::routing::get;
@@ -23,6 +24,10 @@ pub const DEFAULT_RATE_CAPACITY: f64 = 240.0;
 pub const DEFAULT_RATE_REFILL_PER_SECOND: f64 = 120.0;
 pub const DEFAULT_MAX_RATE_VIOLATIONS: u32 = 10;
 pub const DEFAULT_JOIN_ATTEMPTS_PER_MINUTE: usize = 60;
+/// TTL do "tombstone" de sala encerrada (paridade com
+/// `DEFAULT_ENDED_ROOM_TTL_MS` do servidor TS): o código fica bloqueado por
+/// este período após o último `leave-room` explícito.
+pub const DEFAULT_ENDED_ROOM_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
 pub struct RateLimitConfig {
@@ -50,6 +55,9 @@ pub struct SignalingConfig {
     pub max_connections_per_ip: usize,
     pub join_attempts_per_minute: usize,
     pub rate_limit: RateLimitConfig,
+    /// How long a room code stays blocked after its last member leaves via
+    /// explicit `leave-room`.
+    pub ended_room_ttl: Duration,
     /// Trust `X-Forwarded-For` header (only enable behind a trusted reverse proxy).
     pub trust_proxy: bool,
 }
@@ -64,6 +72,7 @@ impl Default for SignalingConfig {
             max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
             join_attempts_per_minute: DEFAULT_JOIN_ATTEMPTS_PER_MINUTE,
             rate_limit: RateLimitConfig::default(),
+            ended_room_ttl: DEFAULT_ENDED_ROOM_TTL,
             trust_proxy: false,
         }
     }

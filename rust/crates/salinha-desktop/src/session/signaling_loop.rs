@@ -24,6 +24,75 @@ use super::state::{
     RemotePeerView, SessionCommand, SessionSnapshot, SharedVideoFrame,
 };
 
+/// Paridade com `AUTO_REJOIN_MAX_ATTEMPTS` do cliente Electron
+/// (apps/desktop/src/renderer/src/hooks/useRoomSession.ts): depois deste
+/// número de tentativas contíguas de reconexão, o app desiste de reentrar
+/// sozinho na sala — sem isso, uma queda longa (sono do notebook, restart do
+/// servidor) mantém o usuário "preso" numa sala ressuscitada pelo código.
+const AUTO_REJOIN_MAX_ATTEMPTS: u32 = 10;
+
+/// Decide se o loop de sessão deve desistir da reentrada automática.
+fn should_give_up_auto_rejoin(attempt: u32, in_room: bool) -> bool {
+    in_room && attempt > AUTO_REJOIN_MAX_ATTEMPTS
+}
+
+/// Desmonta a sessão de sala (LeaveRoom, ROOM_ENDED e desistência da
+/// reentrada automática): para a mídia, encerra a sinalização e devolve o
+/// snapshot ao lobby com a mensagem de status informada.
+#[allow(clippy::too_many_arguments)]
+fn teardown_room_session(
+    stream_worker: &mut Option<ActiveStreamWorker>,
+    sig_handle: &mut Option<SignalingClientHandle>,
+    sig_rx: &mut Option<mpsc::Receiver<SignalingEvent>>,
+    rtc_mgr: &mut Option<RoomRtcManager>,
+    rtc_rx: &mut Option<mpsc::Receiver<RtcEvent>>,
+    active_join: &mut Option<ActiveRoomJoin>,
+    decode_workers: &mut HashMap<String, PeerDecodeWorker>,
+    audio_decoders: &mut HashMap<String, OpusAudioDecoder>,
+    hidden_peers: &mut HashSet<String>,
+    peer_frames: &mut HashMap<String, Arc<Mutex<Option<SharedVideoFrame>>>>,
+    session_audio: &mut HashMap<String, PeerAudioSetting>,
+    local_preview_slot: &Arc<Mutex<Option<SharedVideoFrame>>>,
+    snapshot: &Arc<Mutex<SessionSnapshot>>,
+    egui_ctx: &egui::Context,
+    status_error: Option<String>,
+    diagnostic: String,
+) {
+    if let Some(worker) = stream_worker.take() {
+        worker.stop();
+    }
+    if let Some(handle) = sig_handle.take() {
+        // No caso ROOM_ENDED o socket pode estar aberto: o leave-room é um
+        // no-op seguro se o peer já não estiver em sala alguma.
+        let _ = handle.send(ClientMessage::LeaveRoom);
+        handle.disconnect();
+    }
+    *sig_rx = None;
+    if let Some(mut mgr) = rtc_mgr.take() {
+        mgr.close_all();
+    }
+    *rtc_rx = None;
+    *active_join = None;
+    decode_workers.clear();
+    audio_decoders.clear();
+    hidden_peers.clear();
+    peer_frames.clear();
+    session_audio.clear();
+    if let Ok(mut preview) = local_preview_slot.lock() {
+        *preview = None;
+    }
+    if let Ok(mut s) = snapshot.lock() {
+        s.connection = ConnectionStatus::Disconnected;
+        s.room_code = None;
+        s.local_peer_id = None;
+        s.peers.clear();
+        s.is_streaming = false;
+        s.status_error = status_error;
+        s.diagnostics.push(diagnostic);
+    }
+    egui_ctx.request_repaint();
+}
+
 pub(super) async fn run_session_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
@@ -117,38 +186,24 @@ pub(super) async fn run_session_loop(
                         sig_rx = Some(rx);
                     }
                     Some(SessionCommand::LeaveRoom) => {
-                        if let Some(worker) = stream_worker.take() {
-                            worker.stop();
-                        }
-                        if let Some(handle) = sig_handle.take() {
-                            let _ = handle.send(ClientMessage::LeaveRoom);
-                            handle.disconnect();
-                        }
-                        sig_rx = None;
-                        if let Some(mut mgr) = rtc_mgr.take() {
-                            mgr.close_all();
-                        }
-                        rtc_rx = None;
-                        active_join = None;
-                        decode_workers.clear();
-                        audio_decoders.clear();
-                        hidden_peers.clear();
-                        peer_frames.clear();
-                        session_audio.clear();
-                        if let Ok(mut preview) = local_preview_slot.lock() {
-                            *preview = None;
-                        }
-                        {
-                            let mut s = snapshot.lock().unwrap();
-                            s.connection = ConnectionStatus::Disconnected;
-                            s.room_code = None;
-                            s.local_peer_id = None;
-                            s.peers.clear();
-                            s.is_streaming = false;
-                            s.status_error = None;
-                            s.diagnostics.push("Saiu da sala");
-                        }
-                        egui_ctx.request_repaint();
+                        teardown_room_session(
+                            &mut stream_worker,
+                            &mut sig_handle,
+                            &mut sig_rx,
+                            &mut rtc_mgr,
+                            &mut rtc_rx,
+                            &mut active_join,
+                            &mut decode_workers,
+                            &mut audio_decoders,
+                            &mut hidden_peers,
+                            &mut peer_frames,
+                            &mut session_audio,
+                            &local_preview_slot,
+                            &snapshot,
+                            &egui_ctx,
+                            None,
+                            "Saiu da sala".into(),
+                        );
                     }
                     Some(SessionCommand::StartStream {
                         source_id,
@@ -320,12 +375,41 @@ pub(super) async fn run_session_loop(
                         egui_ctx.request_repaint();
                     }
                     Some(SignalingEvent::Reconnecting { attempt, delay_ms }) => {
-                        {
+                        // Queda longa demais: desiste de reentrar sozinho na
+                        // sala; o usuário só volta se pedir de novo.
+                        let in_room = snapshot
+                            .lock()
+                            .map(|s| s.room_code.is_some())
+                            .unwrap_or(false);
+                        if should_give_up_auto_rejoin(attempt, in_room) {
+                            teardown_room_session(
+                                &mut stream_worker,
+                                &mut sig_handle,
+                                &mut sig_rx,
+                                &mut rtc_mgr,
+                                &mut rtc_rx,
+                                &mut active_join,
+                                &mut decode_workers,
+                                &mut audio_decoders,
+                                &mut hidden_peers,
+                                &mut peer_frames,
+                                &mut session_audio,
+                                &local_preview_slot,
+                                &snapshot,
+                                &egui_ctx,
+                                Some("Conexão com a sala perdida. Entre novamente quando quiser.".into()),
+                                format!(
+                                    "Reentrada automática interrompida após {} tentativas",
+                                    attempt.saturating_sub(1)
+                                ),
+                            );
+                        } else {
                             let mut s = snapshot.lock().unwrap();
                             s.connection = ConnectionStatus::Reconnecting { attempt, delay_ms };
-                            s.diagnostics.push(format!("Reconectando (#{attempt}) em {delay_ms}ms"));
+                            s.diagnostics
+                                .push(format!("Reconectando (#{attempt}) em {delay_ms}ms"));
+                            egui_ctx.request_repaint();
                         }
-                        egui_ctx.request_repaint();
                     }
                     Some(SignalingEvent::Disconnected) => {
                         {
@@ -486,9 +570,33 @@ pub(super) async fn run_session_loop(
                                 }
                             }
                             ServerMessage::Error { code, message } => {
-                                let mut s = snapshot.lock().unwrap();
-                                s.status_error = Some(message.clone());
-                                s.diagnostics.push(format!("Erro [{code}]: {message}"));
+                                if code == "ROOM_ENDED" {
+                                    // Sala encerrada deliberadamente no
+                                    // servidor: volta ao lobby em vez de ficar
+                                    // preso tentando reconstruir a sala.
+                                    teardown_room_session(
+                                        &mut stream_worker,
+                                        &mut sig_handle,
+                                        &mut sig_rx,
+                                        &mut rtc_mgr,
+                                        &mut rtc_rx,
+                                        &mut active_join,
+                                        &mut decode_workers,
+                                        &mut audio_decoders,
+                                        &mut hidden_peers,
+                                        &mut peer_frames,
+                                        &mut session_audio,
+                                        &local_preview_slot,
+                                        &snapshot,
+                                        &egui_ctx,
+                                        Some(message.clone()),
+                                        format!("Erro [{code}]: {message}"),
+                                    );
+                                } else {
+                                    let mut s = snapshot.lock().unwrap();
+                                    s.status_error = Some(message.clone());
+                                    s.diagnostics.push(format!("Erro [{code}]: {message}"));
+                                }
                             }
                             _ => {}
                         }
@@ -649,6 +757,11 @@ pub(super) async fn run_session_loop(
                         s.diagnostics.push(format!("Erro de mídia: {msg}"));
                     }
                     Some(InternalMediaMsg::StreamStopped(err_msg)) => {
+                        if stream_worker.is_none() && rtc_mgr.is_none() {
+                            // Eco tardio de thread de captura abandonada depois
+                            // de encerrar a sessão: nada a fazer.
+                            continue;
+                        }
                         stop_local_stream(
                             &mut stream_worker,
                             &mut rtc_mgr,
@@ -667,5 +780,24 @@ pub(super) async fn run_session_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_rejoin_gives_up_only_in_room_after_the_cap() {
+        assert!(!should_give_up_auto_rejoin(1, true));
+        assert!(!should_give_up_auto_rejoin(AUTO_REJOIN_MAX_ATTEMPTS, true));
+        assert!(should_give_up_auto_rejoin(
+            AUTO_REJOIN_MAX_ATTEMPTS + 1,
+            true
+        ));
+        assert!(!should_give_up_auto_rejoin(
+            AUTO_REJOIN_MAX_ATTEMPTS + 1,
+            false
+        ));
     }
 }

@@ -42,6 +42,9 @@ pub struct SignalingState {
     pub config: SignalingConfig,
     pub peers: HashMap<String, Peer>,
     pub rooms: HashMap<String, Room>,
+    /// Códigos encerrados deliberadamente (último `leave-room` explícito) até
+    /// o instante de expiração — paridade com `endedRooms` do servidor TS.
+    pub ended_rooms: HashMap<String, Instant>,
     pub connections_by_ip: HashMap<String, usize>,
     pub join_attempts_by_ip: HashMap<String, Vec<Instant>>,
 }
@@ -52,6 +55,7 @@ impl SignalingState {
             config,
             peers: HashMap::new(),
             rooms: HashMap::new(),
+            ended_rooms: HashMap::new(),
             connections_by_ip: HashMap::new(),
             join_attempts_by_ip: HashMap::new(),
         }
@@ -84,7 +88,7 @@ impl SignalingState {
     }
 
     pub fn unregister_peer(&mut self, peer_id: &str) {
-        self.leave_current_room(peer_id);
+        self.leave_current_room(peer_id, false);
         if let Some(peer) = self.peers.remove(peer_id) {
             if let Some(count) = self.connections_by_ip.get_mut(&peer.ip) {
                 if *count <= 1 {
@@ -96,7 +100,7 @@ impl SignalingState {
         }
     }
 
-    pub fn leave_current_room(&mut self, peer_id: &str) {
+    pub fn leave_current_room(&mut self, peer_id: &str, mark_ended: bool) {
         let old_room_code = {
             let Some(peer) = self.peers.get_mut(peer_id) else {
                 return;
@@ -116,6 +120,16 @@ impl SignalingState {
             room.participants.remove(peer_id);
             if room.participants.is_empty() {
                 self.rooms.remove(&room_code);
+                if mark_ended {
+                    // Encerramento deliberado ("Sair da sala"): bloqueia o
+                    // código por um TTL para que reconectores automáticos não
+                    // recriem a sala sozinhos.
+                    let now = Instant::now();
+                    self.ended_rooms
+                        .retain(|_, &mut expires_at| expires_at > now);
+                    self.ended_rooms
+                        .insert(room_code, now + self.config.ended_room_ttl);
+                }
                 return;
             }
             room.participants.iter().cloned().collect()
@@ -125,6 +139,19 @@ impl SignalingState {
             peer_id: peer_id.to_owned(),
         };
         self.send_to_peers(&remaining_peers, &msg);
+    }
+
+    /// True quando o código foi encerrado com `leave-room` explícito e o TTL
+    /// ainda não expirou (remove entradas vencidas na consulta).
+    fn is_ended_room(&mut self, room_code: &str) -> bool {
+        let Some(&expires_at) = self.ended_rooms.get(room_code) else {
+            return false;
+        };
+        if expires_at > Instant::now() {
+            return true;
+        }
+        self.ended_rooms.remove(room_code);
+        false
     }
 
     fn send_to_peer(&self, peer_id: &str, msg: &ServerMessage) {
@@ -193,6 +220,7 @@ impl SignalingState {
 
     fn generate_room_code(&self) -> Result<String, ()> {
         let mut rng = rand::rng();
+        let now = Instant::now();
         for _ in 0..20 {
             let code: String = (0..ROOM_CODE_LENGTH)
                 .map(|_| {
@@ -200,7 +228,13 @@ impl SignalingState {
                     ROOM_ALPHABET[idx] as char
                 })
                 .collect();
-            if !self.rooms.contains_key(&code) {
+            // Tombstone já expirado não bloqueia o código novo (paridade com
+            // o `isRoomEnded` do servidor TS na geração).
+            let ended = self
+                .ended_rooms
+                .get(&code)
+                .is_some_and(|&expires_at| expires_at > now);
+            if !self.rooms.contains_key(&code) && !ended {
                 return Ok(code);
             }
         }
@@ -270,7 +304,7 @@ impl SignalingState {
                 candidate,
             } => self.handle_relay_ice(peer_id, target_peer_id, stream_peer_id, candidate),
             ClientMessage::LeaveRoom => {
-                self.leave_current_room(peer_id);
+                self.leave_current_room(peer_id, true);
             }
         }
 
@@ -311,7 +345,7 @@ impl SignalingState {
             return;
         }
 
-        self.leave_current_room(peer_id);
+        self.leave_current_room(peer_id, false);
 
         if self.rooms.len() >= self.config.max_rooms {
             self.send_to_peer(
@@ -430,7 +464,21 @@ impl SignalingState {
             }
         }
 
-        self.leave_current_room(peer_id);
+        // Código encerrado é rejeitado ANTES de sair da sala atual: um join
+        // recusado não pode derrubar o participante da sala em que já está
+        // (paridade com a ordem de validação do servidor TS).
+        if !self.rooms.contains_key(&room_code) && self.is_ended_room(&room_code) {
+            self.send_to_peer(
+                peer_id,
+                &ServerMessage::Error {
+                    code: "ROOM_ENDED".into(),
+                    message: "A sala foi encerrada. Crie ou entre em outra sala.".into(),
+                },
+            );
+            return;
+        }
+
+        self.leave_current_room(peer_id, false);
 
         if !self.rooms.contains_key(&room_code) {
             if self.rooms.len() >= self.config.max_rooms {

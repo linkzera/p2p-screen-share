@@ -621,4 +621,125 @@ describe('signaling server', () => {
     // Different forwarded IP: admitted even from the same socket address.
     await expect(connectWithForwardedFor('203.0.113.2')).resolves.toBeInstanceOf(WebSocket);
   });
+
+  it('blocks rejoining a room code ended by explicit leave-room until the TTL expires', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1', { endedRoomTtlMs: 500 });
+    handles.push(srv);
+
+    const host = await connectClient(srv.port);
+    sockets.push(host);
+    const createdPromise = nextMessage(host);
+    host.send(JSON.stringify({ type: 'create-room', displayName: 'Alice' }));
+    const created = await createdPromise;
+    if (created.type !== 'room-created') throw new Error('Expected room-created');
+
+    // Último participante encerra a sala com leave-room explícito.
+    host.send(JSON.stringify({ type: 'leave-room' }));
+
+    const rejoiner = await connectClient(srv.port);
+    sockets.push(rejoiner);
+    const rejectedPromise = nextMessage(rejoiner);
+    rejoiner.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
+    const rejected = await rejectedPromise;
+    expect(rejected).toEqual({
+      type: 'error',
+      code: 'ROOM_ENDED',
+      message: 'A sala foi encerrada. Crie ou entre em outra sala.',
+    });
+
+    // Após o TTL, o código volta a poder recriar a sala.
+    await new Promise((r) => setTimeout(r, 650));
+    const joiner = await connectClient(srv.port);
+    sockets.push(joiner);
+    const joinedPromise = nextMessage(joiner);
+    joiner.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
+    const joined = await joinedPromise;
+    expect(joined.type).toBe('room-joined');
+    if (joined.type === 'room-joined') {
+      expect(joined.roomCode).toBe(created.roomCode);
+      expect(joined.peers).toEqual([]);
+    }
+  });
+
+  it('does not block a room code when the last participant leaves by disconnecting', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1');
+    handles.push(srv);
+
+    const host = await connectClient(srv.port);
+    sockets.push(host);
+    const createdPromise = nextMessage(host);
+    host.send(JSON.stringify({ type: 'create-room', displayName: 'Alice' }));
+    const created = await createdPromise;
+    if (created.type !== 'room-created') return;
+    host.close(); // queda de conexão: não é um encerramento deliberado
+
+    await new Promise((r) => setTimeout(r, 30));
+    const joiner = await connectClient(srv.port);
+    sockets.push(joiner);
+    const joinedPromise = nextMessage(joiner);
+    joiner.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
+    const joined = await joinedPromise;
+    expect(joined.type).toBe('room-joined');
+  });
+
+  it('does not tombstone a room abandoned by switching to another room', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1');
+    handles.push(srv);
+
+    const host = await connectClient(srv.port);
+    sockets.push(host);
+    const createdPromise = nextMessage(host);
+    host.send(JSON.stringify({ type: 'create-room', displayName: 'Alice' }));
+    const created = await createdPromise;
+    if (created.type !== 'room-created') return;
+
+    // Troca de sala via join-room: a antiga morre sem tombstone.
+    const switchPromise = nextMessage(host);
+    host.send(JSON.stringify({ type: 'join-room', roomCode: 'OUTRAS', displayName: 'Alice' }));
+    const switched = await switchPromise;
+    expect(switched.type).toBe('room-joined');
+
+    const rejoinPromise = nextMessage(host);
+    host.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
+    const rejoined = await rejoinPromise;
+    expect(rejoined.type).toBe('room-joined');
+  });
+
+  it('rejects joining an ended room without dropping the current one', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1');
+    handles.push(srv);
+
+    // Alice cria a sala A e a encerra sozinha (leave-room explícito).
+    const alice = await connectClient(srv.port);
+    sockets.push(alice);
+    const createdPromise = nextMessage(alice);
+    alice.send(JSON.stringify({ type: 'create-room', displayName: 'Alice' }));
+    const created = await createdPromise;
+    if (created.type !== 'room-created') throw new Error('Expected room-created');
+    alice.send(JSON.stringify({ type: 'leave-room' }));
+
+    // Bob entra na sala B (viva) e tenta trocar para a sala A encerrada.
+    const bob = await connectClient(srv.port);
+    sockets.push(bob);
+    const bJoinedPromise = nextMessage(bob);
+    bob.send(JSON.stringify({ type: 'join-room', roomCode: 'SALAB', displayName: 'Bob' }));
+    const bJoined = await bJoinedPromise;
+    expect(bJoined.type).toBe('room-joined');
+    if (bJoined.type !== 'room-joined') return;
+
+    const rejectedPromise = nextMessage(bob);
+    bob.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
+    const rejected = await rejectedPromise;
+    expect(rejected).toMatchObject({ type: 'error', code: 'ROOM_ENDED' });
+
+    // O join recusado não pode ter derrubado Bob da sala B.
+    const carol = await connectClient(srv.port);
+    sockets.push(carol);
+    const cJoinedPromise = nextMessage(carol);
+    carol.send(JSON.stringify({ type: 'join-room', roomCode: 'SALAB', displayName: 'Carol' }));
+    const cJoined = await cJoinedPromise;
+    expect(cJoined.type).toBe('room-joined');
+    if (cJoined.type !== 'room-joined') return;
+    expect(cJoined.peers.map((p) => p.peerId)).toContain(bJoined.peerId);
+  });
 });

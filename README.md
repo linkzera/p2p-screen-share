@@ -87,7 +87,7 @@ Sem elas, a captura de áudio fica indisponível (só vídeo). Se você instalou
 
 **“Senha da sala inválida ou ausente”.** A sala foi criada com senha; informe exatamente a mesma no campo “Senha da sala” ao entrar. Senhas não são salvas no histórico local.
 
-**Sala sumiu após reiniciar o servidor.** As salas vivem apenas em memória: reiniciar o servidor as zera. Os clientes reconectam automaticamente e recriam a sala pelo código (com a senha, se houver).
+**Sala sumiu após reiniciar o servidor.** As salas vivem apenas em memória: reiniciar o servidor as zera. Clientes que caíram voltam à sala automaticamente por até 10 tentativas de reconexão (~2 min); depois disso o app volta ao lobby com um aviso e só reentra se você pedir. Um código encerrado com **Sair da sala** (último participante) fica bloqueado por 10 minutos antes de poder ser recriado (`ROOM_ENDED`).
 
 **Windows: áudio isolado indisponível no Electron.** O release Windows é o cliente Rust portátil único (`rust/crates/salinha-media`); o desktop Electron (Linux/macOS) não é o alvo de distribuição para Windows.
 

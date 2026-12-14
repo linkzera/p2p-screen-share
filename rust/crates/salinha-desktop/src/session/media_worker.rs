@@ -14,8 +14,31 @@ use salinha_rtc::{
     EncodedAudioFrame, EncodedVideoFrame, QualityPreset, RoomRtcManager, SignalingClientHandle,
 };
 use tokio::sync::mpsc;
+use tracing::warn;
 
 use super::state::{InternalMediaMsg, SessionSnapshot, SharedVideoFrame};
+
+/// Teto para aguardar threads de mídia no encerramento: um hang de driver
+/// (WGC/WASAPI) não pode congelar o loop de sessão — o processo ficaria
+/// vivo "segurando" a presença na sala sem janela para sair.
+const MEDIA_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Espera uma thread de mídia terminar com teto de espera. Em timeout, a
+/// thread é abandonada (ela já recebeu o sinal de parada e termina sozinha
+/// quando o driver liberar); o `JoinHandle` segue com a thread auxiliar.
+fn join_media_thread_with_timeout(handle: thread::JoinHandle<()>, label: &str) {
+    let (done_tx, done_rx) = std_mpsc::sync_channel::<()>(1);
+    thread::spawn(move || {
+        let _ = handle.join();
+        let _ = done_tx.send(());
+    });
+    if done_rx.recv_timeout(MEDIA_JOIN_TIMEOUT).is_err() {
+        warn!(
+            "[media] thread {label} não encerrou em {:?}; seguindo sem ela",
+            MEDIA_JOIN_TIMEOUT
+        );
+    }
+}
 
 pub(super) struct PeerDecodeWorker {
     tx: Option<std_mpsc::SyncSender<EncodedVideoFrame>>,
@@ -110,7 +133,7 @@ impl Drop for PeerDecodeWorker {
         self.stop.store(true, Ordering::Relaxed);
         self.tx.take();
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            join_media_thread_with_timeout(handle, "salinha-dec");
         }
     }
 }
@@ -157,7 +180,7 @@ impl ActiveStreamWorker {
     pub(super) fn stop(mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(handle) = self._capture_thread.take() {
-            let _ = handle.join();
+            join_media_thread_with_timeout(handle, "salinha-capture-encode");
         }
     }
 }

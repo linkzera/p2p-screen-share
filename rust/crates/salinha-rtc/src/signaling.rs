@@ -209,6 +209,13 @@ impl SignalingClient {
                                     let _ = evt_tx.send(SignalingEvent::Disconnected).await;
                                     break 'outer;
                                 }
+                                Some(SignalingCommand::Send(ClientMessage::LeaveRoom)) => {
+                                    // Sessão encerrada enquanto offline: termina a
+                                    // task na hora para o loop de reconexão não
+                                    // reentrar na sala depois.
+                                    let _ = evt_tx.send(SignalingEvent::Disconnected).await;
+                                    break 'outer;
+                                }
                                 Some(SignalingCommand::Send(_)) => {
                                     // Drop outbound messages queued while disconnected; caller resyncs on Connected.
                                 }
@@ -256,5 +263,44 @@ mod tests {
             "expected Connected, got {ev:?}"
         );
         handle.disconnect();
+    }
+
+    #[tokio::test]
+    async fn leave_room_queued_while_disconnected_ends_the_client_task() {
+        // Porta sem servidor: a conexão falha e a task entra no backoff.
+        let (handle, mut rx) =
+            SignalingClient::connect(SignalingClientConfig::new("ws://127.0.0.1:9"));
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting first event");
+        assert!(
+            matches!(ev, Some(SignalingEvent::Error(_))),
+            "expected Error, got {ev:?}"
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting reconnecting event");
+        match ev {
+            Some(SignalingEvent::Reconnecting { attempt, .. }) => assert_eq!(attempt, 1),
+            other => panic!("expected Reconnecting, got {other:?}"),
+        }
+
+        // Leave-room enfileirado durante o backoff encerra a task na hora.
+        handle
+            .send(ClientMessage::LeaveRoom)
+            .expect("enqueue leave-room");
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting disconnected event");
+        assert!(
+            matches!(ev, Some(SignalingEvent::Disconnected)),
+            "expected Disconnected, got {ev:?}"
+        );
+
+        // A task terminou: o canal de eventos fecha em seguida.
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("channel should close");
+        assert!(ev.is_none(), "expected channel closed, got {ev:?}");
     }
 }

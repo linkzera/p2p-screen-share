@@ -41,16 +41,22 @@ export const DEFAULT_RATE_CAPACITY = 240;
 export const DEFAULT_RATE_REFILL_PER_SECOND = 120;
 export const DEFAULT_MAX_RATE_VIOLATIONS = 10;
 export const DEFAULT_JOIN_ATTEMPTS_PER_MINUTE = 60;
+/**
+ * TTL do "tombstone" de sala encerrada: quando o último participante sai com
+ * `leave-room` explícito, o código fica bloqueado por este período para que
+ * clientes reconectando em segundo plano não ressuscitem a sala sozinhos.
+ */
+export const DEFAULT_ENDED_ROOM_TTL_MS = 10 * 60_000;
 const JOIN_WINDOW_MS = 60_000;
 
-function generateRoomCode(existing: Map<string, Room>): string {
+function generateRoomCode(existing: Map<string, Room>, isEnded: (code: string) => boolean): string {
   for (let attempt = 0; attempt < 20; attempt++) {
     const bytes = randomBytes(ROOM_CODE_LENGTH);
     let code = '';
     for (let i = 0; i < ROOM_CODE_LENGTH; i++) {
       code += ROOM_ALPHABET[bytes[i]! % ROOM_ALPHABET.length];
     }
-    if (!existing.has(code)) {
+    if (!existing.has(code) && !isEnded(code)) {
       return code;
     }
   }
@@ -107,6 +113,8 @@ export interface SignalingServerOptions {
   rateLimit?: RateLimitOptions;
   /** Trust X-Forwarded-For (only behind a trusted reverse proxy, e.g. TRUST_PROXY=1). */
   trustProxy?: boolean;
+  /** How long a room code stays blocked after its last member leaves via explicit leave-room. */
+  endedRoomTtlMs?: number;
 }
 
 export interface SignalingServerHandle {
@@ -128,6 +136,7 @@ export async function createSignalingServer(
 ): Promise<SignalingServerHandle> {
   const peers = new Map<string, Peer>();
   const rooms = new Map<string, Room>();
+  const endedRooms = new Map<string, number>();
   const connectionsByIp = new Map<string, number>();
   const joinAttemptsByIp = new Map<string, number[]>();
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
@@ -139,6 +148,7 @@ export async function createSignalingServer(
   const rateRefillPerSecond = options.rateLimit?.refillPerSecond ?? DEFAULT_RATE_REFILL_PER_SECOND;
   const maxRateViolations = options.rateLimit?.maxViolations ?? DEFAULT_MAX_RATE_VIOLATIONS;
   const trustProxy = options.trustProxy ?? false;
+  const endedRoomTtlMs = options.endedRoomTtlMs ?? DEFAULT_ENDED_ROOM_TTL_MS;
 
   function getClientIp(req: IncomingMessage): string {
     if (trustProxy) {
@@ -215,7 +225,23 @@ export async function createSignalingServer(
     }
   }
 
-  function leaveCurrentRoom(peer: Peer): void {
+  function pruneEndedRooms(now = Date.now()): void {
+    for (const [code, expiresAt] of endedRooms) {
+      if (expiresAt <= now) endedRooms.delete(code);
+    }
+  }
+
+  function isRoomEnded(code: string): boolean {
+    const expiresAt = endedRooms.get(code);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= Date.now()) {
+      endedRooms.delete(code);
+      return false;
+    }
+    return true;
+  }
+
+  function leaveCurrentRoom(peer: Peer, markEnded = false): void {
     if (!peer.roomCode) return;
     const room = rooms.get(peer.roomCode);
     const oldRoomCode = peer.roomCode;
@@ -227,6 +253,12 @@ export async function createSignalingServer(
     room.participants.delete(peer.id);
     if (room.participants.size === 0) {
       rooms.delete(oldRoomCode);
+      if (markEnded) {
+        // Encerramento deliberado ("Sair da sala"): bloqueia o código por um
+        // TTL para que reconectores automáticos não recriem a sala sozinhos.
+        pruneEndedRooms();
+        endedRooms.set(oldRoomCode, Date.now() + endedRoomTtlMs);
+      }
       return;
     }
 
@@ -350,7 +382,7 @@ export async function createSignalingServer(
               });
               return;
             }
-            const roomCode = generateRoomCode(rooms);
+            const roomCode = generateRoomCode(rooms, isRoomEnded);
             const room: Room = {
               code: roomCode,
               participants: new Set([peer.id]),
@@ -414,6 +446,14 @@ export async function createSignalingServer(
                 });
                 return;
               }
+            }
+            if (!room && isRoomEnded(msg.roomCode)) {
+              send(ws, {
+                type: 'error',
+                code: 'ROOM_ENDED',
+                message: 'A sala foi encerrada. Crie ou entre em outra sala.',
+              });
+              return;
             }
             leaveCurrentRoom(peer);
 
@@ -582,7 +622,7 @@ export async function createSignalingServer(
           }
 
           case 'leave-room': {
-            leaveCurrentRoom(peer);
+            leaveCurrentRoom(peer, true);
             break;
           }
         }
@@ -645,6 +685,7 @@ export async function createSignalingServer(
       ]);
       peers.clear();
       rooms.clear();
+      endedRooms.clear();
       connectionsByIp.clear();
       joinAttemptsByIp.clear();
     },
