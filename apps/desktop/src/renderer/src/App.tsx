@@ -525,7 +525,7 @@ export function App() {
       tiles.push({
         id: 'local',
         label:
-        localDisplayName && localDisplayName !== 'Você' ? `${localDisplayName} (Você)` : 'Você',
+          localDisplayName && localDisplayName !== 'Você' ? `${localDisplayName} (Você)` : 'Você',
         stream: localStream,
         isLocal: true,
         audioBadge: activeAudioLabel || undefined,

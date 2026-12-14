@@ -43,9 +43,7 @@ export function isAllowedNavigation(url: string, options: NavigationOptions): bo
   if (!pathname.endsWith('/dist/index.html')) return false;
   if (options.appPath) {
     const normalizedRoot = options.appPath.replace(/\\/g, '/').replace(/\/+$/, '');
-    const withLeadingSlash = normalizedRoot.startsWith('/')
-      ? normalizedRoot
-      : `/${normalizedRoot}`;
+    const withLeadingSlash = normalizedRoot.startsWith('/') ? normalizedRoot : `/${normalizedRoot}`;
     return pathname.startsWith(`${withLeadingSlash}/`);
   }
   return true;

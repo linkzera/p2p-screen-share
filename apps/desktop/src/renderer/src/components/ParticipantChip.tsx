@@ -42,7 +42,9 @@ export const ParticipantChip = memo(function ParticipantChip({
   const title = [
     displayName,
     hidden ? 'transmissão oculta para você' : '',
-    pausedByMe ? 'ocultou sua tela; envio de vídeo pausado para este participante (áudio segue)' : '',
+    pausedByMe
+      ? 'ocultou sua tela; envio de vídeo pausado para este participante (áudio segue)'
+      : '',
   ]
     .filter(Boolean)
     .join(' — ');
