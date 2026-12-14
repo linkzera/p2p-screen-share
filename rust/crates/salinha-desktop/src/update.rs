@@ -6,7 +6,9 @@ use serde::Deserialize;
 #[cfg(target_os = "windows")]
 use sha2::{Digest, Sha256};
 #[cfg(target_os = "windows")]
-use std::process::Command;
+use std::os::windows::process::CommandExt;
+#[cfg(target_os = "windows")]
+use std::process::{Command, Stdio};
 #[cfg(target_os = "windows")]
 use std::thread;
 use std::time::Duration;
@@ -22,6 +24,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_UPDATE_SIZE: usize = 100 * 1024 * 1024;
 #[cfg(target_os = "windows")]
 const UPDATER_START_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +238,10 @@ pub fn download_and_schedule_update_with_progress(
             .arg(&staged)
             .arg(&executable)
             .arg(&ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|_| {
                 let _ = std::fs::remove_file(&staged);
