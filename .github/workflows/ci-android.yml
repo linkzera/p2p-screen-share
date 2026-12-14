@@ -1,6 +1,7 @@
 name: CI Android
 
 on:
+  workflow_dispatch:
   push:
     branches: [master]
     paths:
