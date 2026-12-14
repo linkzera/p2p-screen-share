@@ -5,7 +5,10 @@ WORKDIR /app
 
 COPY rust ./rust
 WORKDIR /app/rust
-RUN cargo build --release --locked -p salinha-signaling
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/app/rust/target \
+    cargo build --release --locked -p salinha-signaling \
+    && cp /app/rust/target/release/salinha-signaling /tmp/salinha-signaling
 
 FROM debian:bookworm-slim AS runner
 WORKDIR /app
@@ -19,7 +22,7 @@ ENV PORT=8787
 ENV HOST=0.0.0.0
 ENV RUST_LOG=info
 
-COPY --from=builder /app/rust/target/release/salinha-signaling /usr/local/bin/salinha-signaling
+COPY --from=builder /tmp/salinha-signaling /usr/local/bin/salinha-signaling
 
 USER salinha
 EXPOSE 8787

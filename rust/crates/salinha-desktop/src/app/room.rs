@@ -268,7 +268,7 @@ impl SalinhaApp {
                     // Right-aligned buttons only fit on very wide windows;
                     // otherwise they flow inline and wrap instead of
                     // overlapping the source/audio controls on the left.
-                    let dock_wide = ui.available_width() >= 1500.0;
+                    let dock_wide = ui.available_width() >= 1460.0;
                     let mut render_stream_buttons = |ui: &mut egui::Ui| {
                         if snap.is_streaming {
                             if ui
@@ -294,14 +294,18 @@ impl SalinhaApp {
                         } else {
                             let can_start = !self.selected_source_id.is_empty()
                                 && !matches!(self.audio_mode, AudioCaptureMode::App(0));
-                            if ui
+                            let start_resp = ui
                                 .add_enabled(
                                     can_start,
                                     theme::success_button("Transmitir")
-                                        .min_size(Vec2::new(118.0, 32.0)),
+                                        .min_size(Vec2::new(108.0, 32.0)),
                                 )
-                                .clicked()
-                            {
+                                .on_disabled_hover_text(if self.selected_source_id.is_empty() {
+                                    "Selecione uma tela ou janela para transmitir."
+                                } else {
+                                    "Selecione um aplicativo ativo para o áudio isolado."
+                                });
+                            if start_resp.clicked() {
                                 let source_id = self.selected_source_id.clone();
                                 self.remember_capture(
                                     &source_id,
@@ -322,8 +326,17 @@ impl SalinhaApp {
                                 if let Some(source) =
                                     resolve_retransmit_source(&last, &self.sources).cloned()
                                 {
-                                    let label = format!("Transmitir de novo: {}", source.name);
-                                    if ui.add(theme::success_button(&label)).clicked() {
+                                    let short_name =
+                                        super::tiles::truncate_for_header(&source.name, 20);
+                                    let label = format!("De novo: {short_name}");
+                                    if ui
+                                        .add(theme::secondary_button(&label))
+                                        .on_hover_text(format!(
+                                            "Transmitir de novo: {}",
+                                            source.name
+                                        ))
+                                        .clicked()
+                                    {
                                         self.selected_source_id = source.id.clone();
                                         self.audio_mode = last.audio_mode;
                                         if let AudioCaptureMode::App(pid) = last.audio_mode {

@@ -84,11 +84,36 @@ impl Write for FileLogWriter {
     }
 }
 
+static SHARED_LOG_WRITER: std::sync::OnceLock<std::sync::Mutex<FileLogWriter>> =
+    std::sync::OnceLock::new();
+
+pub struct LockedFileLogWriter;
+
+impl Write for LockedFileLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let writer = SHARED_LOG_WRITER.get_or_init(|| std::sync::Mutex::new(FileLogWriter::new()));
+        if let Ok(mut guard) = writer.lock() {
+            guard.write(buf)
+        } else {
+            Ok(buf.len())
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(writer) = SHARED_LOG_WRITER.get() {
+            if let Ok(mut guard) = writer.lock() {
+                return guard.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<'a> MakeWriter<'a> for FileLogMakeWriter {
-    type Writer = FileLogWriter;
+    type Writer = LockedFileLogWriter;
 
     fn make_writer(&'a self) -> Self::Writer {
-        FileLogWriter::new()
+        LockedFileLogWriter
     }
 }
 

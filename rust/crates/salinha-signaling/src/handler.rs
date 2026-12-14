@@ -159,6 +159,7 @@ impl PeerGuard {
 async fn handle_socket(socket: WebSocket, state: Arc<Mutex<SignalingState>>, ip: String) {
     let (tx, mut rx) = mpsc::channel::<Message>(256);
 
+    let heartbeat_tx = tx.clone();
     let (peer_id, heartbeat_interval_ms) = {
         let mut guard = state.lock().await;
         if !guard.can_accept_connection(&ip) {
@@ -213,15 +214,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<SignalingState>>, ip:
                 }
             } => {
                 let received_since_tick = is_alive;
-                is_alive = true;
-                let tx_opt = {
-                    let guard = state.lock().await;
-                    guard.peers.get(&peer_id).map(|p| p.tx.clone())
-                };
-                let Some(tx) = tx_opt else {
-                    break;
-                };
-                let enqueue_ok = tx.try_send(Message::Ping(Bytes::new())).is_ok();
+                is_alive = false;
+                let enqueue_ok = heartbeat_tx.try_send(Message::Ping(Bytes::new())).is_ok();
                 if !heartbeat_state.on_tick(received_since_tick, enqueue_ok) {
                     warn!("[signaling] heartbeat perdido; encerrando conexão do peer {peer_id}");
                     break;
@@ -243,20 +237,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<SignalingState>>, ip:
                             }
                             Message::Binary(bin) => {
                                 is_alive = true;
-                                match std::str::from_utf8(&bin) {
-                                    Ok(text) => {
-                                        let should_disconnect = {
-                                            let mut guard = state.lock().await;
-                                            guard.handle_raw_message(&peer_id, text)
-                                        };
-                                        if should_disconnect {
-                                            break;
-                                        }
-                                    }
-                                    Err(_) => {
-                                        let mut guard = state.lock().await;
-                                        guard.handle_raw_message(&peer_id, "");
-                                    }
+                                let raw = std::str::from_utf8(&bin).unwrap_or("");
+                                let should_disconnect = {
+                                    let mut guard = state.lock().await;
+                                    guard.handle_raw_message(&peer_id, raw)
+                                };
+                                if should_disconnect {
+                                    break;
                                 }
                             }
                             Message::Pong(_) => {

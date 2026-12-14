@@ -201,9 +201,12 @@ impl RoomRtcManager {
         }
     }
 
-    /// Zero-copy fan-out of an already-encoded Opus audio frame to all outbound peers.
+    /// Zero-copy fan-out of an already-encoded Opus audio frame to active outbound peers.
     pub fn broadcast_audio_frame(&self, frame: Arc<EncodedAudioFrame>) {
-        for handle in self.outbound_peers.values() {
+        for (peer_id, handle) in &self.outbound_peers {
+            if self.paused_outbound_peers.contains(peer_id) {
+                continue;
+            }
             let _ = handle
                 .media_tx
                 .try_send(PeerMediaCmd::SendAudio(Arc::clone(&frame)));

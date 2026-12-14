@@ -262,7 +262,9 @@ export class RoomPeerManager {
   private inboundPeers = new Map<string, PeerConnectionEntry>();
   private outboundRestartAttempts = new Map<string, number>();
   private pausedOutboundPeers = new Set<string>();
-  private watchedLocalTracks = new Set<MediaStreamTrack>();
+  private watchedLocalTrackHandlers = new Map<MediaStreamTrack, () => void>();
+  private inboundOfferQueues = new Map<string, Promise<void>>();
+  private outboundOfferQueues = new Map<string, Promise<void>>();
   private inboundStatsCache = new Map<
     string,
     { bytes: number; frames: number; lost: number; packetTotal: number; at: number }
@@ -308,15 +310,32 @@ export class RoomPeerManager {
     }
   }
 
+  private enqueuePeerOp(
+    queues: Map<string, Promise<void>>,
+    peerId: string,
+    op: () => Promise<void>,
+  ): Promise<void> {
+    const prev = queues.get(peerId);
+    // Run synchronously up to the first await when idle so inbound/outbound
+    // entries are registered immediately for early ICE candidates.
+    const next = (prev ? prev.then(op, op) : op()).finally(() => {
+      if (queues.get(peerId) === next) {
+        queues.delete(peerId);
+      }
+    });
+    queues.set(peerId, next);
+    return next;
+  }
+
   private watchLocalTrack(track: MediaStreamTrack): void {
-    if (track.kind !== 'video' || this.watchedLocalTracks.has(track)) return;
-    this.watchedLocalTracks.add(track);
+    if (track.kind !== 'video' || this.watchedLocalTrackHandlers.has(track)) return;
     const handler = () => {
-      if (!this.watchedLocalTracks.has(track)) return;
+      if (!this.watchedLocalTrackHandlers.has(track)) return;
       if (this.localStream?.getTracks().includes(track)) {
         this.callbacks.onLocalTrackEnded?.(track);
       }
     };
+    this.watchedLocalTrackHandlers.set(track, handler);
     if (typeof track.addEventListener === 'function') {
       track.addEventListener('ended', handler);
     } else {
@@ -333,7 +352,16 @@ export class RoomPeerManager {
     if (stream && this.localStream && this.localStream !== stream) return;
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {
-        this.watchedLocalTracks.delete(track);
+        const handler = this.watchedLocalTrackHandlers.get(track);
+        if (handler) {
+          if (typeof track.removeEventListener === 'function') {
+            track.removeEventListener('ended', handler);
+          } else {
+            const legacy = track as MediaStreamTrack & { onended?: (() => void) | null };
+            if (legacy.onended === handler) legacy.onended = null;
+          }
+          this.watchedLocalTrackHandlers.delete(track);
+        }
       }
     }
     this.localStream = null;
@@ -357,8 +385,10 @@ export class RoomPeerManager {
     }
   }
 
-  private async ensureOutboundAndOffer(targetPeerId: string, stream: MediaStream): Promise<void> {
-    try {
+  private ensureOutboundAndOffer(targetPeerId: string, stream: MediaStream): Promise<void> {
+    return this.enqueuePeerOp(this.outboundOfferQueues, targetPeerId, async () => {
+      if (this.localStream !== stream || !this.remotePeerIds.has(targetPeerId)) return;
+      try {
       this.closeOutbound(targetPeerId);
 
       const pc = new RTCPeerConnection(RTC_CONFIG);
@@ -409,6 +439,7 @@ export class RoomPeerManager {
     } catch (err) {
       this.reportError(targetPeerId, err, 'Falha ao iniciar envio para participante');
     }
+    });
   }
 
   private async restartOutboundAfterFailure(targetPeerId: string): Promise<void> {
@@ -512,7 +543,7 @@ export class RoomPeerManager {
     if (!entry || typeof entry.pc.getSenders !== 'function') return;
     const active = !this.pausedOutboundPeers.has(targetPeerId);
     for (const sender of entry.pc.getSenders()) {
-      if (sender.track?.kind !== 'video') continue;
+      if (sender.track?.kind !== 'video' && sender.track?.kind !== 'audio') continue;
       if (
         typeof sender.getParameters !== 'function' ||
         typeof sender.setParameters !== 'function'
@@ -807,30 +838,34 @@ export class RoomPeerManager {
     }
   }
 
-  async handleOffer(
+  handleOffer(
     fromPeerId: string,
     streamPeerId: string,
     sdp: SessionDescriptionPayload,
   ): Promise<void> {
-    if (streamPeerId !== fromPeerId || fromPeerId === this.localPeerId) return;
-
-    // Register entry synchronously before any await so early ICE candidates are queued, not dropped.
-    const entry = this.getOrCreateInboundEntry(fromPeerId, streamPeerId);
-    try {
-      await this.answerOffer(entry, fromPeerId, streamPeerId, sdp);
-    } catch (err) {
-      // Stale/closed connection (e.g. sender restarted after ICE failure):
-      // drop it and retry once on a fresh RTCPeerConnection.
-      this.closeInboundEntry(streamPeerId);
-      try {
-        const fresh = this.getOrCreateInboundEntry(fromPeerId, streamPeerId);
-        await this.answerOffer(fresh, fromPeerId, streamPeerId, sdp);
-      } catch (retryErr) {
-        this.closeInboundEntry(streamPeerId);
-        this.reportError(fromPeerId, retryErr, 'Falha ao receber transmissão');
-        void err;
-      }
+    if (streamPeerId !== fromPeerId || fromPeerId === this.localPeerId) {
+      return Promise.resolve();
     }
+
+    return this.enqueuePeerOp(this.inboundOfferQueues, streamPeerId, async () => {
+      // Register entry synchronously before any await so early ICE candidates are queued, not dropped.
+      const entry = this.getOrCreateInboundEntry(fromPeerId, streamPeerId);
+      try {
+        await this.answerOffer(entry, fromPeerId, streamPeerId, sdp);
+      } catch (err) {
+        // Stale/closed connection (e.g. sender restarted after ICE failure):
+        // drop it and retry once on a fresh RTCPeerConnection.
+        this.closeInboundEntry(streamPeerId);
+        try {
+          const fresh = this.getOrCreateInboundEntry(fromPeerId, streamPeerId);
+          await this.answerOffer(fresh, fromPeerId, streamPeerId, sdp);
+        } catch (retryErr) {
+          this.closeInboundEntry(streamPeerId);
+          this.reportError(fromPeerId, retryErr, 'Falha ao receber transmissão');
+          void err;
+        }
+      }
+    });
   }
 
   async handleAnswer(
@@ -887,6 +922,7 @@ export class RoomPeerManager {
   }
 
   handlePeerStreamStopped(peerId: string): void {
+    this.inboundStatsCache.delete(peerId);
     this.closeInboundEntry(peerId);
     this.callbacks.onRemoteStreamRemoved(peerId);
   }

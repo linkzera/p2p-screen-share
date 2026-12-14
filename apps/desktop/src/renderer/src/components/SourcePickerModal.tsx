@@ -153,8 +153,6 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
     if (target) {
       target.focus();
       initialFocusDoneRef.current = true;
-    } else if (videoSources.length === 0) {
-      initialFocusDoneRef.current = true;
     }
   }, [isOpen, loading, videoSources]);
 
@@ -304,7 +302,10 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
     if (tileId && (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
       const source = videoSources.find((v) => v.id === tileId);
-      if (source) confirmSelection(source);
+      if (source) {
+        applySelection(source);
+        confirmSelection(source);
+      }
       return;
     }
     if (tileId && event.key.startsWith('Arrow')) {
@@ -348,8 +349,8 @@ export function SourcePickerModal({ isOpen, onClose, onConfirm }: SourcePickerMo
       >
         <div className="modal-header">
           <h2 id="source-picker-title">Selecionar Tela ou Aplicativo</h2>
-          <button className="btn btn-secondary" onClick={onClose}>
-            Cancelar
+          <button className="btn btn-secondary" aria-label="Fechar" onClick={onClose}>
+            ✕
           </button>
         </div>
 

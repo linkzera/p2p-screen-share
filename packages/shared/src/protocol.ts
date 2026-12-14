@@ -157,6 +157,8 @@ function isValidSdp(
   );
 }
 
+const MAX_ICE_METADATA_LENGTH = 256;
+
 function isValidIceCandidate(value: unknown): value is IceCandidatePayload {
   if (
     !isRecord(value) ||
@@ -165,20 +167,25 @@ function isValidIceCandidate(value: unknown): value is IceCandidatePayload {
   ) {
     return false;
   }
-  if (value.sdpMid !== undefined && value.sdpMid !== null && typeof value.sdpMid !== 'string') {
+  if (
+    value.sdpMid !== undefined &&
+    value.sdpMid !== null &&
+    (typeof value.sdpMid !== 'string' || value.sdpMid.length > MAX_ICE_METADATA_LENGTH)
+  ) {
     return false;
   }
   if (
     value.sdpMLineIndex !== undefined &&
     value.sdpMLineIndex !== null &&
-    typeof value.sdpMLineIndex !== 'number'
+    (typeof value.sdpMLineIndex !== 'number' || !Number.isInteger(value.sdpMLineIndex))
   ) {
     return false;
   }
   if (
     value.usernameFragment !== undefined &&
     value.usernameFragment !== null &&
-    typeof value.usernameFragment !== 'string'
+    (typeof value.usernameFragment !== 'string' ||
+      value.usernameFragment.length > MAX_ICE_METADATA_LENGTH)
   ) {
     return false;
   }

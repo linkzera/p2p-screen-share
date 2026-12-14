@@ -325,6 +325,8 @@ fn parse_optional_nullable_i64(obj: &Map<String, Value>, key: &str) -> Result<Op
     }
 }
 
+const MAX_ICE_METADATA_LENGTH: usize = 256;
+
 fn parse_ice_candidate(value: Option<&Value>) -> Option<IceCandidatePayload> {
     let obj = value?.as_object()?;
     let candidate = obj.get("candidate")?.as_str()?;
@@ -332,8 +334,20 @@ fn parse_ice_candidate(value: Option<&Value>) -> Option<IceCandidatePayload> {
         return None;
     }
     let sdp_mid = parse_optional_nullable_string(obj, "sdpMid").ok()?;
+    if sdp_mid
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_ICE_METADATA_LENGTH)
+    {
+        return None;
+    }
     let sdp_m_line_index = parse_optional_nullable_i64(obj, "sdpMLineIndex").ok()?;
     let username_fragment = parse_optional_nullable_string(obj, "usernameFragment").ok()?;
+    if username_fragment
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_ICE_METADATA_LENGTH)
+    {
+        return None;
+    }
 
     Some(IceCandidatePayload {
         candidate: candidate.to_owned(),

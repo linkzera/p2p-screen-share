@@ -54,3 +54,28 @@ jobs:
       - name: Test Rust workspace
         working-directory: rust
         run: cargo test --workspace --release --locked
+
+  linux-cross-platform:
+    name: verify-rust-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - name: Clippy cross-platform crates (Linux)
+        working-directory: rust
+        run: cargo clippy -p salinha-protocol -p salinha-signaling -p salinha-rtc --all-targets --locked
+
+      - name: Test cross-platform crates (Linux)
+        working-directory: rust
+        run: cargo test -p salinha-protocol -p salinha-signaling -p salinha-rtc --locked

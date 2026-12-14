@@ -9,7 +9,11 @@ use tracing::warn;
 use crate::audio_codec::{OPUS_CHANNELS, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE};
 use crate::types::MediaError;
 
-const MAX_PLAYBACK_QUEUE_SAMPLES: usize = OPUS_SAMPLE_RATE as usize * OPUS_CHANNELS / 8; // 125 ms
+const MAX_PLAYBACK_QUEUE_SAMPLES: usize = OPUS_SAMPLE_RATE as usize * OPUS_CHANNELS / 8; // 125 ms @ 48 kHz
+
+fn max_playback_queue_samples(sample_rate: u32) -> usize {
+    (sample_rate as usize * OPUS_CHANNELS / 8).max(MAX_PLAYBACK_QUEUE_SAMPLES)
+}
 
 #[derive(Default)]
 struct PeerPlaybackState {
@@ -141,7 +145,8 @@ impl AudioPlayer {
             );
         }
 
-        while peer.samples.len() > MAX_PLAYBACK_QUEUE_SAMPLES {
+        let max_queue = max_playback_queue_samples(target_rate);
+        while peer.samples.len() > max_queue {
             peer.samples.pop_front();
         }
     }

@@ -70,6 +70,8 @@ impl SalinhaApp {
                                 .color(TEXT_SECONDARY),
                             );
                             ui.add_space(18.0);
+                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                ui.set_width(ui.available_width());
 
                             let parsed_url = parse_signaling_url(&self.prefs.signaling_url);
                             let url_invalid = parsed_url.is_none();
@@ -102,8 +104,7 @@ impl SalinhaApp {
                             if name_resp.lost_focus()
                                 && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
                             {
-                                self.show_lobby_server = true;
-                                self.lobby_focus_target = Some("signaling_url");
+                                self.lobby_focus_target = Some("room_code");
                             }
                             ui.add_space(14.0);
 
@@ -231,8 +232,12 @@ impl SalinhaApp {
                             ui.add_space(18.0);
 
                             ui.columns(2, |cols| {
-                                let create_btn = theme::primary_button("Criar Vazia")
-                                    .min_size(Vec2::new(cols[0].available_width(), 38.0));
+                                let create_btn = (if room_blank {
+                                    theme::primary_button("Criar Vazia")
+                                } else {
+                                    theme::secondary_button("Criar Vazia")
+                                })
+                                .min_size(Vec2::new(cols[0].available_width(), 38.0));
                                 if cols[0].add_enabled(can_create, create_btn).clicked() {
                                     self.pending_auto_stream = None;
                                     self.record_entry_histories(None);
@@ -245,8 +250,12 @@ impl SalinhaApp {
                                     });
                                 }
 
-                                let join_btn = theme::secondary_button("Entrar")
-                                    .min_size(Vec2::new(cols[1].available_width(), 38.0));
+                                let join_btn = (if room_blank {
+                                    theme::secondary_button("Entrar")
+                                } else {
+                                    theme::primary_button("Entrar")
+                                })
+                                .min_size(Vec2::new(cols[1].available_width(), 38.0));
                                 if cols[1].add_enabled(can_join, join_btn).clicked() {
                                     self.pending_auto_stream = None;
                                     let join_code = self.room_input.clone();
@@ -262,9 +271,12 @@ impl SalinhaApp {
                             });
                             ui.add_space(8.0);
                             ui.columns(2, |cols| {
-                                let create_stream_btn =
+                                let create_stream_btn = (if room_blank {
                                     theme::success_button("Criar e Transmitir")
-                                        .min_size(Vec2::new(cols[0].available_width(), 38.0));
+                                } else {
+                                    theme::secondary_button("Criar e Transmitir")
+                                })
+                                .min_size(Vec2::new(cols[0].available_width(), 38.0));
                                 if cols[0]
                                     .add_enabled(can_create, create_stream_btn)
                                     .clicked()
@@ -274,8 +286,12 @@ impl SalinhaApp {
                                     self.open_picker(PickerIntent::CreateAndStream);
                                 }
 
-                                let join_stream_btn = theme::secondary_button("Entrar e Transmitir")
-                                    .min_size(Vec2::new(cols[1].available_width(), 38.0));
+                                let join_stream_btn = (if room_blank {
+                                    theme::secondary_button("Entrar e Transmitir")
+                                } else {
+                                    theme::success_button("Entrar e Transmitir")
+                                })
+                                .min_size(Vec2::new(cols[1].available_width(), 38.0));
                                 if cols[1].add_enabled(can_join, join_stream_btn).clicked() {
                                     let join_code = self.room_input.clone();
                                     self.record_entry_histories(Some(&join_code));
@@ -426,6 +442,7 @@ impl SalinhaApp {
                                         ui.label(RichText::new(err).color(DANGER_TEXT));
                                     });
                             }
+                            });
                         });
                 });
                 });

@@ -234,6 +234,9 @@ pub(super) async fn run_session_loop(
                         let stop_flag = Arc::new(AtomicBool::new(false));
                         let force_keyframe = Arc::new(AtomicBool::new(true));
                         let target_bitrate = Arc::new(std::sync::atomic::AtomicU32::new(encoding.max_bitrate));
+                        let target_scale_thousandths = Arc::new(std::sync::atomic::AtomicU32::new(
+                            (encoding.scale_resolution_down_by * 1000.0).round() as u32,
+                        ));
 
                         let worker = spawn_media_capture_worker(
                             source_id.clone(),
@@ -242,6 +245,7 @@ pub(super) async fn run_session_loop(
                             Arc::clone(&stop_flag),
                             Arc::clone(&force_keyframe),
                             Arc::clone(&target_bitrate),
+                            Arc::clone(&target_scale_thousandths),
                             Arc::clone(&local_preview_slot),
                             media_tx.clone(),
                             egui_ctx.clone(),
@@ -557,6 +561,10 @@ pub(super) async fn run_session_loop(
                                     let peer_count = snapshot.lock().unwrap().peers.len().max(1);
                                     let enc = compute_outbound_video_encoding(current_quality, peer_count);
                                     worker.target_bitrate.store(enc.max_bitrate, Ordering::Relaxed);
+                                    worker.target_scale_thousandths.store(
+                                        (enc.scale_resolution_down_by * 1000.0).round() as u32,
+                                        Ordering::Relaxed,
+                                    );
                                 }
                             }
                             ServerMessage::PeerLeft { peer_id } => {
@@ -577,6 +585,10 @@ pub(super) async fn run_session_loop(
                                     let peer_count = snapshot.lock().unwrap().peers.len().max(1);
                                     let enc = compute_outbound_video_encoding(current_quality, peer_count);
                                     worker.target_bitrate.store(enc.max_bitrate, Ordering::Relaxed);
+                                    worker.target_scale_thousandths.store(
+                                        (enc.scale_resolution_down_by * 1000.0).round() as u32,
+                                        Ordering::Relaxed,
+                                    );
                                 }
                             }
                             ServerMessage::PeerStreamState { peer_id, is_streaming } => {

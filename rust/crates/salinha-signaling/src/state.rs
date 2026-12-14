@@ -17,6 +17,7 @@ use crate::SignalingConfig;
 
 const ROOM_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const JOIN_WINDOW: Duration = Duration::from_secs(60);
+const MAX_ENDED_ROOMS: usize = 10_000;
 
 pub type PeerSender = mpsc::Sender<Message>;
 
@@ -128,6 +129,16 @@ impl SignalingState {
                     let now = Instant::now();
                     self.ended_rooms
                         .retain(|_, &mut expires_at| expires_at > now);
+                    if self.ended_rooms.len() >= MAX_ENDED_ROOMS {
+                        if let Some(oldest_code) = self
+                            .ended_rooms
+                            .iter()
+                            .min_by_key(|(_, &expires_at)| expires_at)
+                            .map(|(code, _)| code.clone())
+                        {
+                            self.ended_rooms.remove(&oldest_code);
+                        }
+                    }
                     self.ended_rooms
                         .insert(room_code, now + self.config.ended_room_ttl);
                 }
@@ -166,13 +177,10 @@ impl SignalingState {
         let Ok(json) = serde_json::to_string(msg) else {
             return;
         };
+        let payload: axum::extract::ws::Utf8Bytes = json.into();
         for id in peer_ids {
             if let Some(peer) = self.peers.get(id) {
-                if peer
-                    .tx
-                    .try_send(Message::Text(json.clone().into()))
-                    .is_err()
-                {
+                if peer.tx.try_send(Message::Text(payload.clone())).is_err() {
                     // Fila cheia = cliente lento/desconectando; o relay de
                     // mensagens críticas (offers/ICE) não pode cair em silêncio.
                     warn!("[signaling] fila do peer {id} cheia; mensagem descartada");
@@ -213,8 +221,12 @@ impl SignalingState {
             if let Some(cutoff) = cutoff {
                 entry.retain(|&t| t > cutoff);
             }
-            entry.push(now);
-            entry.len() <= self.config.join_attempts_per_minute
+            if entry.len() >= self.config.join_attempts_per_minute {
+                false
+            } else {
+                entry.push(now);
+                true
+            }
         };
 
         if self.join_attempts_by_ip.len() > 10_000 {
@@ -354,8 +366,6 @@ impl SignalingState {
             return;
         }
 
-        self.leave_current_room(peer_id, false);
-
         if self.rooms.len() >= self.config.max_rooms {
             self.send_to_peer(
                 peer_id,
@@ -366,6 +376,8 @@ impl SignalingState {
             );
             return;
         }
+
+        self.leave_current_room(peer_id, false);
 
         let Ok(room_code) = self.generate_room_code() else {
             self.send_to_peer(
@@ -487,19 +499,20 @@ impl SignalingState {
             return;
         }
 
+        if !self.rooms.contains_key(&room_code) && self.rooms.len() >= self.config.max_rooms {
+            self.send_to_peer(
+                peer_id,
+                &ServerMessage::Error {
+                    code: "SERVER_FULL".into(),
+                    message: "Servidor cheio no momento. Tente novamente mais tarde.".into(),
+                },
+            );
+            return;
+        }
+
         self.leave_current_room(peer_id, false);
 
         if !self.rooms.contains_key(&room_code) {
-            if self.rooms.len() >= self.config.max_rooms {
-                self.send_to_peer(
-                    peer_id,
-                    &ServerMessage::Error {
-                        code: "SERVER_FULL".into(),
-                        message: "Servidor cheio no momento. Tente novamente mais tarde.".into(),
-                    },
-                );
-                return;
-            }
             self.rooms.insert(
                 room_code.clone(),
                 Room {

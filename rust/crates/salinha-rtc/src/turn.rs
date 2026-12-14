@@ -948,6 +948,14 @@ type BoxStream = Pin<Box<dyn AsyncReadWriteBoxed + Send>>;
 trait AsyncReadWriteBoxed: AsyncRead + AsyncWrite {}
 impl<T: AsyncRead + AsyncWrite + ?Sized> AsyncReadWriteBoxed for T {}
 
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Transporte sobre stream de uma sessão TURN (`turns:`/TCP): leitura roda
 /// numa pump task que entrega frames crus; escrita é serializada por mutex.
 /// Handles são clonáveis para permitir `TurnIo` independente da sessão.
@@ -956,6 +964,7 @@ pub struct TcpParts {
     writer: Arc<Mutex<tokio::io::WriteHalf<BoxStream>>>,
     rx: Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
     notify: Arc<Notify>,
+    _pump_guard: Arc<AbortOnDrop>,
 }
 
 enum TcpFrameParse {
@@ -1042,13 +1051,14 @@ fn tcp_parts_from_stream(stream: BoxStream) -> TcpParts {
     let notify = Arc::new(Notify::new());
     let (tx, rx) = mpsc::channel::<Vec<u8>>(TCP_FRAME_CHANNEL_CAPACITY);
     let pump_notify = Arc::clone(&notify);
-    tokio::spawn(async move {
+    let pump_handle = tokio::spawn(async move {
         pump_tcp_reader(reader, tx, pump_notify).await;
     });
     TcpParts {
         writer: Arc::new(Mutex::new(writer)),
         rx: Arc::new(Mutex::new(rx)),
         notify,
+        _pump_guard: Arc::new(AbortOnDrop(pump_handle.abort_handle())),
     }
 }
 
@@ -1582,24 +1592,41 @@ impl TurnSession {
         buffered: &mut Vec<BufferedDatagram>,
     ) -> Result<(), TurnError> {
         let number = self.next_channel_number();
-        let tx_id: [u8; 12] = rand::random();
-        let mut attrs = vec![Attr::ChannelNumber(number), Attr::XorPeerAddress(*peer)];
-        self.append_session_auth_attrs(&mut attrs);
-        let req = encode_request_with_integrity(
-            CHANNEL_BIND_REQUEST,
-            tx_id,
-            &attrs,
-            &self.key,
-            self.integrity,
-        );
-        let mut io = self.io(socket);
-        let resp = io.transact(self.server, &req, tx_id, buffered).await?;
-        check_success_with_integrity(&resp, &tx_id, &self.key, self.integrity)?;
-        let refresh_at = Instant::now() + CHANNEL_LIFETIME - Duration::from_secs(60);
-        self.channels
-            .insert(*peer, ChannelState { number, refresh_at });
-        self.channel_by_number.insert(number, *peer);
-        Ok(())
+        // Uma tentativa + uma repetição após 401/438 (nonce/realm atualizados).
+        for _ in 0..2 {
+            let tx_id: [u8; 12] = rand::random();
+            let mut attrs = vec![Attr::ChannelNumber(number), Attr::XorPeerAddress(*peer)];
+            self.append_session_auth_attrs(&mut attrs);
+            let req = encode_request_with_integrity(
+                CHANNEL_BIND_REQUEST,
+                tx_id,
+                &attrs,
+                &self.key,
+                self.integrity,
+            );
+            let resp = {
+                let mut io = self.io(socket);
+                io.transact(self.server, &req, tx_id, buffered).await?
+            };
+            match check_success_with_integrity(&resp, &tx_id, &self.key, self.integrity) {
+                Ok(_) => {
+                    let refresh_at = Instant::now() + CHANNEL_LIFETIME - Duration::from_secs(60);
+                    self.channels
+                        .insert(*peer, ChannelState { number, refresh_at });
+                    self.channel_by_number.insert(number, *peer);
+                    return Ok(());
+                }
+                Err(TurnError::ServerError(438)) | Err(TurnError::AuthFailed) => {
+                    if let Some(parsed) = parse_message(&resp) {
+                        update_session_auth(self, &parsed)?;
+                        continue;
+                    }
+                    return Err(TurnError::ServerError(438));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(TurnError::ServerError(438))
     }
 
     fn next_channel_number(&mut self) -> u16 {

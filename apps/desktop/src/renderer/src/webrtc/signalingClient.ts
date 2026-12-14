@@ -199,6 +199,10 @@ export class SignalingClient {
       listener(this.reconnectAttempt, delayMs);
     }
 
+    if (this.manualDisconnect || !this.url) {
+      return;
+    }
+
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.attemptReconnect();

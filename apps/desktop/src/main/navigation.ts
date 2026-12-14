@@ -1,5 +1,6 @@
 export interface NavigationOptions {
   isPackaged: boolean;
+  appPath?: string;
 }
 
 /**
@@ -39,7 +40,15 @@ export function isAllowedNavigation(url: string, options: NavigationOptions): bo
   } catch {
     return false;
   }
-  return pathname.endsWith('/dist/index.html');
+  if (!pathname.endsWith('/dist/index.html')) return false;
+  if (options.appPath) {
+    const normalizedRoot = options.appPath.replace(/\\/g, '/').replace(/\/+$/, '');
+    const withLeadingSlash = normalizedRoot.startsWith('/')
+      ? normalizedRoot
+      : `/${normalizedRoot}`;
+    return pathname.startsWith(`${withLeadingSlash}/`);
+  }
+  return true;
 }
 
 export interface DisplayMediaSelection {

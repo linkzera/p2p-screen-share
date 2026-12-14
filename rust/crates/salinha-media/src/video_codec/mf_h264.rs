@@ -102,6 +102,7 @@ struct MftInstance {
     event_gen: Option<IMFMediaEventGenerator>,
     is_async: bool,
     pending_need_input: u32,
+    pending_have_output: u32,
     provides_samples: bool,
 }
 
@@ -139,6 +140,7 @@ impl MftInstance {
             event_gen,
             is_async,
             pending_need_input: 0,
+            pending_have_output: 0,
             provides_samples: false,
         })
     }
@@ -518,6 +520,8 @@ impl MfH264Encoder {
                         let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
                         if ev_type == METransformNeedInput.0 as u32 {
                             self.mft.pending_need_input += 1;
+                        } else if ev_type == METransformHaveOutput.0 as u32 {
+                            self.mft.pending_have_output += 1;
                         }
                     }
                     Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
@@ -543,31 +547,39 @@ impl MfH264Encoder {
         let mut is_keyframe = false;
 
         if self.mft.is_async {
-            let deadline = Instant::now() + Duration::from_millis(40);
-            while let Some(event_gen) = &self.mft.event_gen {
-                match unsafe { event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                    Ok(ev) => {
-                        let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
-                        if ev_type == METransformNeedInput.0 as u32 {
-                            self.mft.pending_need_input += 1;
-                        } else if ev_type == METransformHaveOutput.0 as u32 {
-                            if let Some((bytes, kf)) = self.pull_one_output()? {
-                                is_keyframe |= kf;
-                                out_data.extend_from_slice(&bytes);
+            if self.mft.pending_have_output > 0 {
+                self.mft.pending_have_output -= 1;
+                if let Some((bytes, kf)) = self.pull_one_output()? {
+                    is_keyframe |= kf;
+                    out_data.extend_from_slice(&bytes);
+                }
+            } else {
+                let deadline = Instant::now() + Duration::from_millis(40);
+                while let Some(event_gen) = &self.mft.event_gen {
+                    match unsafe { event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                        Ok(ev) => {
+                            let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                            if ev_type == METransformNeedInput.0 as u32 {
+                                self.mft.pending_need_input += 1;
+                            } else if ev_type == METransformHaveOutput.0 as u32 {
+                                if let Some((bytes, kf)) = self.pull_one_output()? {
+                                    is_keyframe |= kf;
+                                    out_data.extend_from_slice(&bytes);
+                                }
+                                break;
                             }
-                            break;
                         }
-                    }
-                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                        if Instant::now() >= deadline {
-                            break;
+                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
                         }
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(e) => {
-                        return Err(MediaError::VideoCodec(format!(
-                            "GetEvent output encoder falhou: {e}"
-                        )));
+                        Err(e) => {
+                            return Err(MediaError::VideoCodec(format!(
+                                "GetEvent output encoder falhou: {e}"
+                            )));
+                        }
                     }
                 }
             }
@@ -739,6 +751,8 @@ impl MfH264Decoder {
                         let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
                         if ev_type == METransformNeedInput.0 as u32 {
                             self.mft.pending_need_input += 1;
+                        } else if ev_type == METransformHaveOutput.0 as u32 {
+                            self.mft.pending_have_output += 1;
                         }
                     }
                     Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
@@ -766,30 +780,37 @@ impl MfH264Decoder {
         let mut latest_dims: Option<(u32, u32)> = None;
 
         if self.mft.is_async {
-            let deadline = Instant::now() + Duration::from_millis(40);
-            while let Some(event_gen) = &self.mft.event_gen {
-                match unsafe { event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                    Ok(ev) => {
-                        let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
-                        if ev_type == METransformNeedInput.0 as u32 {
-                            self.mft.pending_need_input += 1;
-                        } else if ev_type == METransformHaveOutput.0 as u32 {
-                            if let Some(dims) = self.pull_one_decoded_frame(out_rgba)? {
-                                latest_dims = Some(dims);
+            if self.mft.pending_have_output > 0 {
+                self.mft.pending_have_output -= 1;
+                if let Some(dims) = self.pull_one_decoded_frame(out_rgba)? {
+                    latest_dims = Some(dims);
+                }
+            } else {
+                let deadline = Instant::now() + Duration::from_millis(40);
+                while let Some(event_gen) = &self.mft.event_gen {
+                    match unsafe { event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                        Ok(ev) => {
+                            let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                            if ev_type == METransformNeedInput.0 as u32 {
+                                self.mft.pending_need_input += 1;
+                            } else if ev_type == METransformHaveOutput.0 as u32 {
+                                if let Some(dims) = self.pull_one_decoded_frame(out_rgba)? {
+                                    latest_dims = Some(dims);
+                                }
+                                break;
                             }
-                            break;
                         }
-                    }
-                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                        if Instant::now() >= deadline {
-                            break;
+                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
                         }
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(e) => {
-                        return Err(MediaError::VideoCodec(format!(
-                            "GetEvent output decoder falhou: {e}"
-                        )));
+                        Err(e) => {
+                            return Err(MediaError::VideoCodec(format!(
+                                "GetEvent output decoder falhou: {e}"
+                            )));
+                        }
                     }
                 }
             }
@@ -1009,10 +1030,11 @@ fn nv12_to_rgba(nv12: &[u8], w: usize, h: usize, stride: usize, out_rgba: &mut V
         let rgba_row = &mut out_rgba[y * w * 4..(y + 1) * w * 4];
         for (x, &y_px) in y_row.iter().enumerate() {
             let uv_idx = x & !1;
+            let uv_idx_v = (uv_idx + 1).min(w.saturating_sub(1));
             write_yuv_pixel_rgba(
                 y_px,
                 uv_row[uv_idx],
-                uv_row[uv_idx + 1],
+                uv_row[uv_idx_v],
                 &mut rgba_row[x * 4..x * 4 + 4],
             );
         }

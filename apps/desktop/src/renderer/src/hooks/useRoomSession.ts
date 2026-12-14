@@ -205,6 +205,7 @@ export function useRoomSession(options: UseRoomSessionOptions) {
   useEffect(() => {
     if (!inRoom) return;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const manager = peerManagerRef.current;
       if (!manager) return;
       void manager
@@ -466,6 +467,7 @@ export function useRoomSession(options: UseRoomSessionOptions) {
               setOutboundConnectionStates({});
               setRemotePausedBy({});
               setInboundStats({});
+              setFocusedStreamId(null);
               setReconnectInfo(null);
               const peerIdSet = new Set(msg.peers.map((p) => p.peerId));
               const nextHidden = hiddenStreamIdsRef.current.filter(
@@ -485,10 +487,13 @@ export function useRoomSession(options: UseRoomSessionOptions) {
               }
 
               const activeLocalStream = localStreamRef.current;
+              const videoTracks = activeLocalStream?.getVideoTracks() ?? [];
               const hasLiveLocalStream =
                 isLocalStreamingRef.current &&
                 activeLocalStream !== null &&
-                activeLocalStream.getTracks().some((t) => t.readyState === 'live');
+                (videoTracks.length > 0
+                  ? videoTracks.some((t) => t.readyState === 'live')
+                  : activeLocalStream.getTracks().some((t) => t.readyState === 'live'));
               if (hasLiveLocalStream) {
                 manager.setLocalStream(activeLocalStream, activeQualityRef.current);
                 updateIsLocalStreaming(true);
@@ -575,13 +580,15 @@ export function useRoomSession(options: UseRoomSessionOptions) {
             case 'error': {
               logRenderer('warn', 'signaling', `${msg.code}: ${msg.message}`);
               setError(msg.message);
-              if (msg.code === 'ROOM_ENDED') {
-                // A sala foi encerrada deliberadamente no servidor: nada a
-                // reconstruir — volta ao lobby em vez de ficar preso na sala.
-                void cleanupSession();
-                break;
-              }
-              if (!inRoomRef.current) {
+              const terminalInRoomCodes = new Set([
+                'ROOM_ENDED',
+                'INVALID_PASSWORD',
+                'ROOM_FULL',
+                'SERVER_FULL',
+                'UNSUPPORTED_PROTOCOL',
+                'INVALID_ROOM_CODE',
+              ]);
+              if (terminalInRoomCodes.has(msg.code) || !inRoomRef.current) {
                 void cleanupSession();
               }
               break;

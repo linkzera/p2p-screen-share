@@ -223,14 +223,15 @@ fn run_supervisor(stop_flag: Arc<AtomicBool>, frame_tx: SyncSender<Vec<f32>>) {
         }
 
         if mixer_mode {
+            let tick_start = Instant::now();
             let mut mix = silence_frame();
             // Remove sessões cujo canal foi desconectado (processo encerrado).
             let mut dead: Vec<u32> = Vec::new();
             for (pid, (_, rx)) in app_sessions.iter() {
-                let mut latest: Option<Vec<f32>> = None;
+                let mut frames: Vec<Vec<f32>> = Vec::new();
                 loop {
                     match rx.try_recv() {
-                        Ok(frame) => latest = Some(frame),
+                        Ok(frame) => frames.push(frame),
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                             dead.push(*pid);
@@ -238,8 +239,11 @@ fn run_supervisor(stop_flag: Arc<AtomicBool>, frame_tx: SyncSender<Vec<f32>>) {
                         }
                     }
                 }
-                if let Some(frame) = latest {
-                    sum_mix_frames(&mut mix, &frame);
+                // Evita descarte silencioso quando chegam múltiplos pacotes no mesmo tick;
+                // limita o backlog a 2 frames para não acumular latência em rajadas.
+                let start = frames.len().saturating_sub(2);
+                for frame in &frames[start..] {
+                    sum_mix_frames(&mut mix, frame);
                 }
             }
             for pid in dead {
@@ -249,7 +253,10 @@ fn run_supervisor(stop_flag: Arc<AtomicBool>, frame_tx: SyncSender<Vec<f32>>) {
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
-            thread::sleep(MIX_TICK);
+            let elapsed = tick_start.elapsed();
+            if elapsed < MIX_TICK {
+                thread::sleep(MIX_TICK - elapsed);
+            }
         } else if stop_flag.load(Ordering::Relaxed) {
             break;
         } else {

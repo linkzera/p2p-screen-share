@@ -185,6 +185,7 @@ export async function startPcmAudioStream(
       await audioCtx.resume();
     }
   } catch (err) {
+    await window.electronAPI.stopAudioCapture().catch(() => {});
     await cleanupAudioGraph();
     throw err;
   }
