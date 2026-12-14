@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.7.2
+
+- **Fim das quedas periódicas de sinalização em provedores free-tier**: os clientes enviam keep-alive a cada 4 min enquanto estão na sala, impedindo que serviços como o Render (plano Free) derrubem o WebSocket após ~15 min sem mensagens; o servidor ignora estados repetidos sem gerar broadcast.
+- **Correção de conexão IPv6 no Windows (Rust)**: datagramas recebidos no socket IPv6 eram entregues ao ICE com destino `[::]:porta`, que o agente descartava — pares IPv6-only nunca conectavam. O destino agora é normalizado para o IP local da família, como já ocorria no IPv4.
+- **Recuperação real de quedas de ICE**: a graça de 10s do estado `Disconnected` nunca expirava (o evento é emitido uma única vez), deixando a sessão morta pendurada para sempre. Agora a sessão é encerrada após a graça e o envio reinicia automaticamente, como no Electron.
+- **Limpeza na reconexão da sinalização**: workers de decodificação, decodificadores de áudio e frames de `peerId`s antigos são descartados ao reentrar na sala, evitando threads órfãs acumuladas a cada reconexão.
+
 ## v0.7.1
 
 - **Fim da presença "presa" na sala**: clientes não reentram sozinhos numa sala após quedas longas de sinalização — depois de 10 tentativas contíguas de reconexão (~2 min) o app desiste da reentrada, volta ao lobby com o aviso "Conexão com a sala perdida" e só volta se o usuário pedir (Electron e desktop Rust, mesma política).
