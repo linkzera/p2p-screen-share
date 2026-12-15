@@ -18,6 +18,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
@@ -67,6 +69,8 @@ fun RoomScreen(
     onToggleHideStream: (String) -> Unit,
     onVolumeChange: (String, Float) -> Unit,
     onStartScreenShare: () -> Unit,
+    onStartCameraShare: () -> Unit,
+    onSwitchCamera: () -> Unit,
     onStopScreenShare: () -> Unit,
     onSelectQuality: (MobileQualityPreset) -> Unit,
     onDismissError: () -> Unit = {},
@@ -158,6 +162,11 @@ fun RoomScreen(
 
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (uiState.isLocalStreaming) {
+                        if (uiState.isLocalCameraStreaming) {
+                            IconButton(onClick = onSwitchCamera) {
+                                Icon(Icons.Default.Cameraswitch, contentDescription = "Alternar câmera frontal ou traseira")
+                            }
+                        }
                         Button(
                             onClick = onStopScreenShare,
                             colors = ButtonDefaults.buttonColors(
@@ -171,6 +180,9 @@ fun RoomScreen(
                         OutlinedButton(onClick = onStartScreenShare) {
                             Icon(Icons.Default.Cast, contentDescription = null)
                             Text(" Transmitir")
+                        }
+                        IconButton(onClick = onStartCameraShare) {
+                            Icon(Icons.Default.CameraAlt, contentDescription = "Transmitir câmera")
                         }
                     }
                     IconButton(onClick = onLeaveRoom) {

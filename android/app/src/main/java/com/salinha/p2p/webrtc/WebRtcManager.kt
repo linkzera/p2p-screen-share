@@ -25,6 +25,8 @@ import org.webrtc.RtpReceiver
 import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
 import org.webrtc.ScreenCapturerAndroid
+import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraVideoCapturer
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
@@ -311,20 +313,46 @@ class WebRtcManager(
         onProjectionStopped: () -> Unit,
         onError: (Throwable) -> Unit = {},
     ) {
+        startVideoShare(localPeerId, quality, includeMicrophone, targetPeerIds, onProjectionStopped, onError) { onStopped ->
+            ScreenCapturerAndroid(mediaProjectionResultData, object : android.media.projection.MediaProjection.Callback() {
+                override fun onStop() = onStopped()
+            })
+        }
+    }
+
+    fun startCameraShare(
+        localPeerId: String,
+        quality: MobileQualityPreset,
+        targetPeerIds: List<String>,
+        onError: (Throwable) -> Unit = {},
+    ) {
+        startVideoShare(localPeerId, quality, false, targetPeerIds, {}, onError) { _ ->
+            val enumerator = Camera2Enumerator(appContext)
+            val names = enumerator.deviceNames
+            val cameraName = names.firstOrNull(enumerator::isFrontFacing)
+                ?: names.firstOrNull(enumerator::isBackFacing)
+                ?: throw IllegalStateException("Nenhuma câmera disponível neste dispositivo.")
+            enumerator.createCapturer(cameraName, null)
+                ?: throw IllegalStateException("Não foi possível iniciar a câmera.")
+        }
+    }
+
+    private fun startVideoShare(
+        localPeerId: String,
+        quality: MobileQualityPreset,
+        includeMicrophone: Boolean,
+        targetPeerIds: List<String>,
+        onCaptureStopped: () -> Unit,
+        onError: (Throwable) -> Unit,
+        createCapturer: (onStopped: () -> Unit) -> VideoCapturer,
+    ) {
         executor.execute {
             try {
                 stopScreenShareInternal()
                 this.localPeerId = localPeerId
                 this.currentQuality = quality
 
-                val capturer = ScreenCapturerAndroid(
-                    mediaProjectionResultData,
-                    object : android.media.projection.MediaProjection.Callback() {
-                        override fun onStop() {
-                            onProjectionStopped()
-                        }
-                    },
-                )
+                val capturer = createCapturer(onCaptureStopped)
                 val helper = SurfaceTextureHelper.create("SalinhaScreenCapture", eglBase.eglBaseContext)
                 val videoSource = peerConnectionFactory.createVideoSource(true)
                 localVideoCapturer = capturer
@@ -357,6 +385,12 @@ class WebRtcManager(
                 stopScreenShareInternal()
                 onError(t)
             }
+        }
+    }
+
+    fun switchCamera() {
+        executor.execute {
+            (localVideoCapturer as? CameraVideoCapturer)?.switchCamera(null)
         }
     }
 

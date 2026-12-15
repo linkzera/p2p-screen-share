@@ -55,6 +55,7 @@ data class RoomUiState(
     val hiddenStreamIds: Set<String> = emptySet(),
     val focusedStreamPeerId: String? = null,
     val isLocalStreaming: Boolean = false,
+    val isLocalCameraStreaming: Boolean = false,
     val qualityPreset: MobileQualityPreset = MobileQualityPreset.P720_30,
     val errorMessage: String? = null,
     val recentRooms: List<String> = emptyList(),
@@ -79,6 +80,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private val _hiddenIds = MutableStateFlow<Set<String>>(emptySet())
     private val _focusedId = MutableStateFlow<String?>(null)
     private val _isLocalStreaming = MutableStateFlow(false)
+    private val _isLocalCameraStreaming = MutableStateFlow(false)
     private val _quality = MutableStateFlow(MobileQualityPreset.P720_30)
     private val _error = MutableStateFlow<String?>(null)
     private val _recentRooms = MutableStateFlow(prefs.getRecentRooms())
@@ -97,6 +99,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _hiddenIds,
         _focusedId,
         _isLocalStreaming,
+        _isLocalCameraStreaming,
         _quality,
         _error,
         _recentRooms,
@@ -113,10 +116,11 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             hiddenStreamIds = values[6] as Set<String>,
             focusedStreamPeerId = values[7] as String?,
             isLocalStreaming = values[8] as Boolean,
-            qualityPreset = values[9] as MobileQualityPreset,
-            errorMessage = values[10] as String?,
-            recentRooms = values[11] as List<String>,
-            signalingUrl = values[12] as String,
+            isLocalCameraStreaming = values[9] as Boolean,
+            qualityPreset = values[10] as MobileQualityPreset,
+            errorMessage = values[11] as String?,
+            recentRooms = values[12] as List<String>,
+            signalingUrl = values[13] as String,
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, RoomUiState())
 
@@ -256,6 +260,27 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startScreenShare(resultData: Intent, includeMicrophone: Boolean = false) {
+        startStreaming(camera = false, resultData = resultData, includeMicrophone = includeMicrophone)
+    }
+
+    fun startCameraShare() {
+        val myId = _localPeerId.value ?: return
+        val manager = ensureRtcManager() ?: return
+        screenShareStartJob?.cancel()
+        screenShareStartJob = viewModelScope.launch {
+            _isLocalCameraStreaming.value = true
+            _isLocalStreaming.value = true
+            signaling.send(ClientMessage.StreamState(isStreaming = true))
+            manager.startCameraShare(myId, _quality.value, _peers.value.map { it.peerId }) { err ->
+                viewModelScope.launch {
+                    _error.value = "Erro ao iniciar câmera: ${err.message ?: err.javaClass.simpleName}"
+                    stopScreenShare()
+                }
+            }
+        }
+    }
+
+    private fun startStreaming(camera: Boolean, resultData: Intent, includeMicrophone: Boolean) {
         val myId = _localPeerId.value ?: return
         val manager = ensureRtcManager() ?: return
         screenShareStartJob?.cancel()
@@ -270,6 +295,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             _isLocalStreaming.value = true
+            _isLocalCameraStreaming.value = camera
             signaling.send(ClientMessage.StreamState(isStreaming = true))
             manager.startScreenShare(
                 localPeerId = myId,
@@ -308,9 +334,14 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _isLocalStreaming.value = false
+        _isLocalCameraStreaming.value = false
         rtcManager?.stopScreenShare()
         ScreenShareService.stop(getApplication())
         signaling.send(ClientMessage.StreamState(isStreaming = false))
+    }
+
+    fun switchCamera() {
+        if (_isLocalCameraStreaming.value) rtcManager?.switchCamera()
     }
 
     override fun onCleared() {
