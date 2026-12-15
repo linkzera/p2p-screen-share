@@ -1825,11 +1825,7 @@ async fn allocate_on_server(
                 .and_then(parse_error_code)
                 .unwrap_or(0);
             if code != 401 {
-                return Err(if code == 403 {
-                    TurnError::AuthFailed
-                } else {
-                    TurnError::ServerError(code)
-                });
+                return Err(TurnError::ServerError(code));
             }
             let realm = find_attr(&resp, ATTR_REALM)
                 .ok_or_else(|| TurnError::Protocol("401 sem REALM".into()))?
@@ -1949,7 +1945,7 @@ async fn allocate_on_server(
                 }
                 return Err(TurnError::ServerError(438));
             }
-            if code == 401 || code == 403 {
+            if code == 401 {
                 return Err(TurnError::AuthFailed);
             }
             Err(TurnError::ServerError(code))
@@ -2115,7 +2111,7 @@ fn check_success_with_integrity<'a>(
             let code = find_attr(&resp, ATTR_ERROR_CODE)
                 .and_then(parse_error_code)
                 .unwrap_or(0);
-            Err(if code == 401 || code == 403 {
+            Err(if code == 401 {
                 TurnError::AuthFailed
             } else {
                 TurnError::ServerError(code)
@@ -2721,6 +2717,37 @@ mod tests {
         );
         let enc6 = encode_xor_address(v6, &tx);
         assert_eq!(decode_xor_address(&enc6, &tx), Some(v6));
+    }
+
+    #[test]
+    fn authenticated_errors_keep_403_distinct_from_auth_and_stale_nonce() {
+        let key = [0x42u8; 16];
+        let tx_id = [0x5Au8; 12];
+        let error_response = |code: u16| {
+            let mut raw = Vec::new();
+            let number = (code % 100) as u8;
+            put_attr(
+                &mut raw,
+                ATTR_ERROR_CODE,
+                &[0, 0, (code / 100) as u8, number],
+            );
+            build_response_with_integrity(0x0113, tx_id, &raw, &key)
+        };
+        let response_401 = error_response(401);
+        assert!(matches!(
+            check_success_with_integrity(&response_401, &tx_id, &key, IntegrityAlgorithm::Sha1),
+            Err(TurnError::AuthFailed)
+        ));
+        let response_403 = error_response(403);
+        assert!(matches!(
+            check_success_with_integrity(&response_403, &tx_id, &key, IntegrityAlgorithm::Sha1),
+            Err(TurnError::ServerError(403))
+        ));
+        let response_438 = error_response(438);
+        assert!(matches!(
+            check_success_with_integrity(&response_438, &tx_id, &key, IntegrityAlgorithm::Sha1),
+            Err(TurnError::ServerError(438))
+        ));
     }
 
     #[test]
