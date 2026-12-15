@@ -1,7 +1,7 @@
 name: Sugestão de Funcionalidade
 description: Propor uma melhoria ou novo recurso para o Salinha P2P
-title: "[Feat]: "
-labels: ["enhancement"]
+title: '[Feat]: '
+labels: ['enhancement']
 body:
   - type: dropdown
     id: area

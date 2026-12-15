@@ -1,7 +1,7 @@
 name: Relato de Bug
 description: Reportar um erro no app desktop, cliente Windows/Android ou servidor de sinalização
-title: "[Bug]: "
-labels: ["bug"]
+title: '[Bug]: '
+labels: ['bug']
 body:
   - type: markdown
     attributes:
@@ -26,8 +26,8 @@ body:
     id: version
     attributes:
       label: Versão do app / commit
-      description: Informe a versão instalada (ex.: v0.8.4) ou o hash do commit.
-      placeholder: "v0.8.4"
+      description: 'Informe a versão instalada (ex.: v0.8.4) ou o hash do commit.'
+      placeholder: 'v0.8.4'
     validations:
       required: true
   - type: textarea

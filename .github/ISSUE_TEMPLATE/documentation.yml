@@ -1,14 +1,14 @@
 name: Melhoria de Documentação
 description: Reportar documentação desatualizada, incompleta ou confusa
-title: "[Docs]: "
-labels: ["documentation"]
+title: '[Docs]: '
+labels: ['documentation']
 body:
   - type: input
     id: location
     attributes:
       label: Arquivo ou seção
       description: Onde está o problema?
-      placeholder: "README.md, CONTRIBUTING.md, SECURITY.md..."
+      placeholder: 'README.md, CONTRIBUTING.md, SECURITY.md...'
     validations:
       required: true
   - type: textarea
