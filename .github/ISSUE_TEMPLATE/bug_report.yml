@@ -1,0 +1,63 @@
+name: Relato de Bug
+description: Reportar um erro no app desktop, cliente Windows/Android ou servidor de sinalização
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Obrigado por reportar! Antes de enviar, verifique se já não existe uma issue aberta para o mesmo problema.
+        **Atenção:** nunca inclua senhas de sala, tokens ou dados sensíveis nos logs. Revise o diagnóstico antes de colar.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Plataforma / Componente afetado
+      options:
+        - Linux (Desktop Electron)
+        - Windows (Cliente Rust)
+        - macOS (Desktop Electron)
+        - Android
+        - Servidor de sinalização (apps/signaling)
+        - Protocolo / Shared (packages/shared)
+        - Outro
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versão do app / commit
+      description: Informe a versão instalada (ex.: v0.8.4) ou o hash do commit.
+      placeholder: "v0.8.4"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Descrição do bug
+      description: O que aconteceu?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Passos para reproduzir
+      description: Como podemos reproduzir o problema?
+      placeholder: |
+        1. Abrir o app...
+        2. Entrar na sala...
+        3. Iniciar transmissão...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Comportamento esperado vs. atual
+      description: O que deveria acontecer e o que aconteceu de fato?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Diagnóstico (opcional)
+      description: Cole trechos relevantes de log (sem senhas ou dados privados).
+      render: text

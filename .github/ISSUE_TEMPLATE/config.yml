@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Reportar vulnerabilidade de segurança
+    url: https://github.com/linkzera/p2p-screen-share/security/advisories/new
+    about: Não abra issues públicas para falhas de segurança. Use GitHub Security Advisories (veja SECURITY.md).

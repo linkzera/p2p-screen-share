@@ -1,0 +1,38 @@
+name: Sugestão de Funcionalidade
+description: Propor uma melhoria ou novo recurso para o Salinha P2P
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Área afetada
+      options:
+        - Desktop (Linux / macOS)
+        - Windows (Cliente Rust)
+        - Android
+        - Servidor de sinalização (apps/signaling)
+        - Protocolo / Shared (packages/shared)
+        - UI / UX
+        - Outro
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Qual problema ou necessidade isso resolve?
+      description: Descreva o cenário de uso e por que essa melhoria seria útil.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Solução proposta
+      description: Como você imagina que isso deveria funcionar?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternativas consideradas ou contexto adicional (opcional)
+      description: Outras abordagens, referências ou limitações conhecidas.
