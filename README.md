@@ -67,7 +67,7 @@ Baixe o APK `Salinha-P2P-<versão>-android-arm64.apk` do release.
 - Node.js >= 20 e npm para o workspace TypeScript (CI usa Node 24).
 - Rust stable e Cargo para o cliente e servidor Rust. O build Linux precisa das bibliotecas de desenvolvimento GStreamer, GLib e ALSA, além de `pkg-config`; consulte `.github/workflows/ci-rust.yml`.
 - Java 17, Android SDK (platform 35/build-tools 35.0.0) e Gradle 8.11.1 para Android; consulte `.github/workflows/ci-android.yml`.
-- Para captura de tela no Linux: `xdg-desktop-portal` (com backend da sessão), PipeWire e o plugin GStreamer `pipewiresrc` (`gstreamer1.0-pipewire`). A captura de áudio do sistema/por aplicativo no Linux ainda não está disponível (SAL-17); o áudio remoto recebido tem volume/mudo por participante.
+- Para captura de tela e áudio no Linux: `xdg-desktop-portal` (com backend da sessão), PipeWire e o plugin GStreamer `pipewiresrc` (`gstreamer1.0-pipewire`), além das ferramentas de áudio PipeWire (`pw-record`, `pw-dump`, `pw-link`) ou PulseAudio (`parecord`, `pactl`) para captura do sistema e por aplicativo com exclusão de eco.
 - Para gerar pacotes Linux: `appimagetool`, `dpkg-deb`, `desktop-file-validate` e, para Flatpak, `flatpak-builder` com o runtime `org.freedesktop.Platform//25.08`.
 
 ## Papéis dos servidores de sinalização
@@ -115,7 +115,7 @@ cargo clippy --workspace --all-targets --locked
 cargo test --workspace --locked
 ```
 
-O cliente desktop Rust é distribuído para Windows e Linux. As dependências de captura e áudio variam por sistema operacional; o CI compila/testa no Windows e valida também no Linux. O Linux usa o portal ScreenCast + PipeWire para captura de tela; a captura de áudio no Linux está pendente (SAL-17).
+O cliente desktop Rust é distribuído para Windows e Linux. As dependências de captura e áudio variam por sistema operacional; o CI compila/testa no Windows e valida também no Linux. O Linux usa o portal ScreenCast + PipeWire para captura de tela e PipeWire (`pw-record`/`pw-dump`/`pw-link`) ou PulseAudio (`parecord`/`pactl`) para captura de áudio do sistema e por aplicativo com exclusão de eco.
 
 ### Pacotes Linux
 

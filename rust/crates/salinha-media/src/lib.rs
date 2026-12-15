@@ -3,6 +3,7 @@ pub mod audio_codec;
 pub mod audio_io;
 pub mod capture;
 pub mod excluded_apps;
+pub mod linux_audio;
 pub mod selective_system;
 pub mod types;
 pub mod video_codec;

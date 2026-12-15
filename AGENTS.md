@@ -171,7 +171,7 @@ Fórmula operacional:
 - Node.js >= 20 e npm; CI/release Node 24. TypeScript estrito, Vitest 5 e sinalização `ws` sobre `node:http`.
 - Rust edition 2021 com toolchain stable no CI; desktop nativo `eframe`/`egui` (Linux e Windows), WebRTC `str0m`, sinalização `axum`, mídia H.264/Opus, captura de tela Linux via `ashpd` + GStreamer/PipeWire; aplicativo Android nativo Kotlin/Compose em `android/`.
 - Desktop distribuído: executável portátil único no Windows; **AppImage, .deb e Flatpak** no Linux; Android via APK. O cliente Electron foi removido do repositório (v0.8.5).
-- Áudio: Windows via WASAPI nativo Rust (`rust/crates/salinha-media`), inclusive por aplicativo e exclusão de eco; Linux recebe áudio remoto com volume/mudo por peer, mas a captura de áudio do sistema/por app está pendente em SAL-17.
+- Áudio: Windows via WASAPI nativo Rust (`rust/crates/salinha-media`), inclusive por aplicativo e exclusão de eco; Linux via PipeWire (`pw-record`/`pw-dump`/`pw-link`) ou PulseAudio (`parecord`/`pactl`) com captura de sistema, por aplicativo e exclusão de eco (`excluded_apps`).
 - Versão sincronizada a partir de `package.json` (raiz) para pacotes npm, `rust/Cargo.toml` e `android/version.properties` (`npm run version:sync` / `version:check`).
 
 ### Mapa do Repositório

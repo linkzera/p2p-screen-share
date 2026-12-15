@@ -27,16 +27,31 @@ pub fn supports_app_audio_isolation() -> bool {
     true
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn supports_app_audio_isolation() -> bool {
+    crate::linux_audio::supports_app_audio_isolation_linux()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn supports_app_audio_isolation() -> bool {
     false
 }
 
 /// `true` quando a captura de áudio do sistema (loopback/monitor) está
-/// implementada na plataforma. No Linux a captura via PipeWire/PulseAudio
-/// (SAL-17) ainda não está disponível; não cai em microfone por engano.
+/// implementada e disponível na plataforma (Windows WASAPI ou Linux PipeWire/PulseAudio).
 pub fn supports_system_audio() -> bool {
-    cfg!(target_os = "windows")
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_audio::supports_system_audio_linux()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        false
+    }
 }
 
 /// Lists desktop applications and active audio sessions available for isolated capture.
@@ -45,7 +60,11 @@ pub fn list_audio_apps() -> Vec<AppAudioSource> {
     {
         discovery::list_audio_apps_impl()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_audio::list_audio_apps_linux()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         Vec::new()
     }
@@ -57,6 +76,9 @@ pub enum AudioCapture {
     /// Áudio do sistema com exclusão automática de eco (Windows, paridade Electron).
     SystemSelective(SelectiveSystemCapture),
     App(ProcessAudioCapture),
+    /// Captura de áudio Linux via PipeWire (`pw-record`/`pw-link`) ou PulseAudio (`parecord`).
+    #[cfg(target_os = "linux")]
+    Linux(crate::linux_audio::LinuxAudioCapture),
 }
 
 impl AudioCapture {
@@ -78,7 +100,15 @@ impl AudioCapture {
                         }
                     }
                 }
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(target_os = "linux")]
+                {
+                    crate::linux_audio::LinuxAudioCapture::start(
+                        crate::linux_audio::LinuxCaptureKind::System,
+                        frame_tx,
+                    )
+                    .map(Self::Linux)
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                 {
                     let _ = frame_tx;
                     Err(MediaError::UnsupportedPlatform(
@@ -89,7 +119,20 @@ impl AudioCapture {
             AudioCaptureMode::App(0) => Err(MediaError::AudioIo(
                 "PID inválido (0) para captura de áudio por aplicativo".into(),
             )),
-            AudioCaptureMode::App(pid) => ProcessAudioCapture::start(pid, frame_tx).map(Self::App),
+            AudioCaptureMode::App(pid) => {
+                #[cfg(target_os = "linux")]
+                {
+                    crate::linux_audio::LinuxAudioCapture::start(
+                        crate::linux_audio::LinuxCaptureKind::App { target_pid: pid },
+                        frame_tx,
+                    )
+                    .map(Self::Linux)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    ProcessAudioCapture::start(pid, frame_tx).map(Self::App)
+                }
+            }
             AudioCaptureMode::None => Err(MediaError::AudioIo(
                 "Captura de áudio desabilitada (AudioCaptureMode::None)".into(),
             )),
