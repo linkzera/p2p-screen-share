@@ -49,6 +49,12 @@ class MainActivity : ComponentActivity() {
         launchScreenCaptureConsent()
     }
 
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) viewModel.startCameraShare()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -80,6 +86,8 @@ class MainActivity : ComponentActivity() {
                         onToggleHideStream = viewModel::toggleHideStream,
                         onVolumeChange = viewModel::setStreamVolume,
                         onStartScreenShare = ::requestScreenShare,
+                        onStartCameraShare = ::requestCameraShare,
+                        onSwitchCamera = viewModel::switchCamera,
                         onStopScreenShare = viewModel::stopScreenShare,
                         onSelectQuality = viewModel::setQualityPreset,
                         onDismissError = viewModel::clearError,
@@ -168,5 +176,13 @@ class MainActivity : ComponentActivity() {
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
+    }
+
+    private fun requestCameraShare() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            viewModel.startCameraShare()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
     }
 }
