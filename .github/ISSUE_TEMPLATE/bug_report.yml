@@ -1,5 +1,5 @@
 name: Relato de Bug
-description: Reportar um erro no app desktop, cliente Windows/Android ou servidor de sinalização
+description: Reportar um erro no app desktop, clientes Linux/Windows/Android ou servidor de sinalização
 title: '[Bug]: '
 labels: ['bug']
 body:
@@ -13,9 +13,8 @@ body:
     attributes:
       label: Plataforma / Componente afetado
       options:
-        - Linux (Desktop Electron)
+        - Linux (Cliente Rust)
         - Windows (Cliente Rust)
-        - macOS (Desktop Electron)
         - Android
         - Servidor de sinalização (apps/signaling)
         - Protocolo / Shared (packages/shared)

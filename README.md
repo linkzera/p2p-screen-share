@@ -1,22 +1,70 @@
 # Salinha P2P — Transmissão de Tela
 
-Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema inteiro ou áudio isolado por aplicativo (no Linux via PipeWire).
+Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema inteiro ou áudio isolado por aplicativo. O cliente desktop é nativo em **Rust** (`eframe`/`egui` + `str0m`) para **Windows e Linux**; o antigo Electron foi removido do repositório.
 
 ## Estrutura
 
 - `packages/shared`: protocolo e validadores de sinalização WebRTC.
 - `apps/signaling`: servidor WebSocket leve para pareamento de salas multi-transmissão (até 7 participantes simultâneos, onde qualquer participante pode transmitir e assistir aos demais com controle de volume individual).
-- `apps/desktop`: app Electron + React + Vite (Linux/macOS) com captura de vídeo (`desktopCapturer`) e áudio (`pactl`/`parecord` + `AudioWorklet` no Linux). No Windows, o release é o cliente Rust portátil único (`rust/`), sem Electron.
+- `rust/crates/salinha-desktop`: cliente desktop nativo (Windows e Linux) com lobby/histórico, seletor de fontes, multi-stream, volume/mudo por peer, ocultar tile via `receiver-state`, PiP/fullscreen, diagnóstico e updater.
+- `rust/crates/salinha-media`: captura de tela e áudio, codecs H.264/Opus. No Windows usa Windows Graphics Capture e WASAPI; no Linux usa XDG Desktop Portal ScreenCast + PipeWire (GStreamer) para captura de tela.
+- `rust/crates/salinha-rtc`: WebRTC/ICE/STUN/TURN e sinalização.
+- `rust/crates/salinha-signaling`: servidor de sinalização equivalente em Rust, usado pelo `Dockerfile`.
+- `android/`: cliente Android.
 
-## Requisitos
+## Download e instalação
 
-- **Node.js >= 20** e npm (o CI e o Docker usam Node 24).
-- Linux: PipeWire (`pw-record`, `pw-dump`, `pw-link`) ou PulseAudio (`pactl`, `parecord`) instalados para captura de áudio — veja Troubleshooting.
-- Windows: use o cliente Rust portátil único (exe) do release; o desktop Electron não é distribuído para Windows.
+Os artefatos ficam em [linkzera/salinha-p2p-releases](https://github.com/linkzera/salinha-p2p-releases/releases/latest). Todos os executáveis são **sem assinatura de código**.
 
-## Como rodar
+### Linux
 
-1. Instale as dependências na raiz:
+O release publica três formatos: **AppImage**, **.deb** e **Flatpak** (x86_64).
+
+Dependências de runtime (instale as equivalentes da sua distro):
+
+- `xdg-desktop-portal` com backend da sessão (GTK/KDE/Hyprland) para o diálogo de captura de tela.
+- PipeWire e o plugin GStreamer `pipewiresrc` (`gstreamer1.0-pipewire` no Debian/Ubuntu; `gst-plugin-pipewire` no Fedora/Arch) + `gstreamer1.0-plugins-base`.
+- Bibliotecas gráficas/áudio do cliente (o `.deb` declara as dependências automaticamente).
+
+**AppImage (portátil, com atualização automática ao fechar):**
+
+```bash
+curl -LO https://github.com/linkzera/salinha-p2p-releases/releases/latest/download/Salinha-P2P-0.8.5-linux-x86_64.AppImage
+chmod +x Salinha-P2P-0.8.5-linux-x86_64.AppImage
+./Salinha-P2P-0.8.5-linux-x86_64.AppImage
+```
+
+Se o sistema não tiver FUSE, rode com `--appimage-extract-and-run`. O AppImage se atualiza sozinho quando iniciado pelo próprio runtime (variável `APPIMAGE` definida); em outros formatos o app mostra o aviso e o link para baixar o pacote novo.
+
+**Debian/Ubuntu (.deb):**
+
+```bash
+sudo apt install ./Salinha-P2P-0.8.5-linux-amd64.deb
+salinha-p2p
+```
+
+Atualize baixando o `.deb` mais recente (o app não sobrescreve arquivos do sistema).
+
+**Flatpak:**
+
+```bash
+flatpak install --user ./Salinha-P2P-0.8.5-linux-x86_64.flatpak
+flatpak run com.salinha.p2p
+```
+
+O bundle usa o runtime `org.freedesktop.Platform//24.08` do Flathub. Atualize com um bundle novo.
+
+### Windows
+
+Use o executável portátil único `Salinha-P2P-<versão>-windows-x86_64.exe` do release (sem assinatura de código; o SmartScreen pode pedir confirmação). O cliente Rust verifica atualizações e baixa/substitui o executável ao fechar.
+
+### Android
+
+Baixe o APK `Salinha-P2P-<versão>-android-arm64.apk` do release.
+
+## Como rodar (desenvolvimento)
+
+1. Instale as dependências Node na raiz:
 
    ```bash
    npm install
@@ -30,68 +78,91 @@ Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema 
 
    Por padrão escuta em `ws://0.0.0.0:8787`.
 
-3. Em outro terminal, inicie o aplicativo desktop:
+3. Em outro terminal, rode o cliente desktop Rust (requer Linux com as libs GStreamer/ALSA ou Windows):
+
    ```bash
-   npm run dev:desktop
+   cd rust
+   cargo run --locked -p salinha-desktop
    ```
+
+Para embutir a URL pública no build, defina `VITE_SIGNALING_URL` (e opcionalmente `VITE_ICE_SERVERS`) ao compilar:
+
+```bash
+cd rust
+VITE_SIGNALING_URL=wss://seu-app.onrender.com \
+VITE_ICE_SERVERS='[{"urls":"turn:turn.exemplo.com:3478","username":"u","credential":"s"}]' \
+cargo build --release --locked -p salinha-desktop
+```
 
 ## Notas sobre Áudio por Sistema Operacional
 
-- **Linux (PipeWire / PulseAudio)**: suporta **áudio do sistema inteiro** (`<default-sink>.monitor`) e **áudio isolado por aplicativo** (`parecord --monitor-stream <index>` listado via `pactl --format=json list sink-inputs`).
-- **Windows**: release é o cliente Rust portátil único (`salinha-desktop.exe`), **sem assinatura de código**; o áudio nativo do Windows é responsabilidade do cliente Rust (`rust/crates/salinha-media`), não do Electron.
-- **macOS**: fallback multiplataforma (`none`); isolamento por aplicativo não é habilitado no adaptador atual.
+- **Windows**: captura nativa WASAPI com **áudio do sistema inteiro** e **áudio isolado por aplicativo**, com exclusão automática de eco (Discord/Vesktop/Salinha).
+- **Linux**: a captura de tela é nativa via portal XDG + PipeWire. O cliente já reproduz o áudio remoto com volume/mudo por participante; o envio de áudio do sistema e por aplicativo no Linux ainda não está disponível (acompanhado em SAL-17) e a opção correspondente fica desabilitada no seletor.
+- **Android**: app mobile com os fluxos de sala/transmissão definidos em `android/`.
 
 ## Scripts
 
-- `npm test` — testes unitários/de integração (`vitest`) em todos os workspaces.
-- `npm run test:coverage` — testes com relatório e thresholds de cobertura por workspace.
-- `npm run typecheck` — tipos TypeScript em todos os workspaces.
+- `npm test` — testes unitários/de integração (`vitest`) em `packages/shared` e `apps/signaling`.
+- `npm run test:coverage` — testes com relatório e thresholds de cobertura.
+- `npm run typecheck` — tipos TypeScript dos workspaces Node.
 - `npm run lint` — ESLint (raiz).
 - `npm run format` / `npm run format:check` — Prettier (escrita / verificação).
-- `npm run version:check` — falha se as versões dos pacotes saírem de sincronia (fonte: `apps/desktop/package.json`; sincronize com `npm run version:sync`).
-- `npm run build` — compila `shared`, `signaling` e `desktop`.
-- `npm run dist:linux` — gera o `.AppImage` em `apps/desktop/release/`. (Não há `dist:win` do Electron: no Windows o release é o exe Rust portátil único, sem assinatura.)
+- `npm run version:check` — falha se as versões dos pacotes saírem de sincronia (fonte: `package.json`; sincronize com `npm run version:sync`).
+- `npm run build` — compila `shared` e `signaling`.
+- `npm run gc:rust` — limpa `rust/target` quando cresce demais.
 
-O CI (`.github/workflows/ci.yml`) roda todos esses gates em push/PR; o workflow de release exige os mesmos gates antes de empacotar.
+Rust (em `rust/`): `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked`, `cargo test --workspace --locked`.
+
+Empacotamento Linux (após `cargo build --release --locked -p salinha-desktop`):
+
+```bash
+bash scripts/package-linux.sh --all --out release-linux   # AppImage + .deb (requer dpkg-deb)
+bash scripts/package-flatpak.sh --out release-linux       # Flatpak (requer flatpak-builder e runtime 24.08)
+```
+
+Os workflows `.github/workflows/ci.yml`, `ci-rust.yml` e `release.yml` rodam os gates e geram os artefatos de release.
 
 ## Segurança e privacidade
 
 - Salas podem ter **senha opcional**: defina-a ao criar a sala; quem entra precisa informar a mesma senha. Compartilhe código + senha só com quem deve assistir.
 - Prefira servidor **`wss://`** — com `ws://` remoto, nomes e sinalização trafegam em claro (o app avisa na tela inicial).
 - A mídia é WebRTC p2p; o servidor de sinalização em memória não grava nada em disco (reiniciar o servidor zera as salas) e existe um endpoint `GET /healthz`.
-- Releases **não assinados**: o Windows/macOS pode exibir avisos de segurança na instalação.
+- Releases **não assinadas**: Windows/Linux podem exibir avisos de segurança na primeira execução.
 - Veja [`SECURITY.md`](SECURITY.md) para reportar vulnerabilidades e [`CONTRIBUTING.md`](CONTRIBUTING.md) para desenvolver.
 
 ## Variáveis de ambiente
 
-| Variável                     | Onde                     | Efeito                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ---------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `VITE_SIGNALING_URL`         | build (desktop)          | URL `wss://`/`ws://` padrão do servidor embutida no executável. Releases por tag falham se ela estiver vazia.                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `VITE_ICE_SERVERS`           | build (desktop)          | JSON de ICE servers, ex.: `[{"urls":"turn:turn.exemplo.com:3478","username":"u","credential":"s"}]`. Sem ela, só STUN público (falha atrás de NAT simétrico/CGNAT). O cliente Rust Windows aceita `turn:` UDP/IPv4 e `turns:` TLS/TCP (IPv4+IPv6), com MD5/HMAC-SHA1 ou MESSAGE-INTEGRITY-SHA256 negociado via `PASSWORD-ALGORITHMS` (RFC 8489), sem downgrade. Os candidatos ICE do cliente Rust são dual-stack (host/srflx IPv4+IPv6). No release do GitHub, vem da variável/secret `VITE_ICE_SERVERS` do repositório quando definida. |
-| `PORT` / `HOST`              | signaling                | Porta/host de escuta (padrão `8787` / `0.0.0.0`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `TRUST_PROXY=1`              | signaling                | Atrás de reverse proxy confiável (Render/Fly), usa o `X-Forwarded-For` para os limites por IP. Sem isso, todos os clientes atrás do proxy compartilham o IP do proxy nos limites. Nunca ative sem proxy de confiança na frente.                                                                                                                                                                                                                                                                                                          |
-| `SALINHA_DISABLE_HW_ACCEL=1` | runtime (desktop, Linux) | Desativa aceleração de hardware VA-API.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Variável                     | Onde                       | Efeito                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ---------------------------- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `VITE_SIGNALING_URL`         | build (desktop/Android)    | URL `wss://`/`ws://` padrão do servidor embutida no executável. Releases por tag falham se ela estiver vazia.                                                                                                                                                                                                                                                                                                                    |
+| `SALINHA_SIGNALING_URL`      | runtime (desktop)          | Sobrescreve a URL padrão de sinalização no cliente Rust.                                                                                                                                                                                                                                                                                                                                                                         |
+| `VITE_ICE_SERVERS`           | build (desktop/Android)    | JSON de ICE servers, ex.: `[{"urls":"turn:turn.exemplo.com:3478","username":"u","credential":"s"}]`. Sem ela, só STUN público (falha atrás de NAT simétrico/CGNAT). O cliente Rust aceita `turn:` UDP/IPv4 e `turns:` TLS/TCP (IPv4+IPv6), com MD5/HMAC-SHA1 ou MESSAGE-INTEGRITY-SHA256 negociado via `PASSWORD-ALGORITHMS` (RFC 8489), sem downgrade. Os candidatos ICE do cliente Rust são dual-stack (host/srflx IPv4+IPv6). |
+| `SALINHA_ICE_SERVERS`        | runtime (desktop)          | Sobrescreve a lista de ICE servers embutida no build.                                                                                                                                                                                                                                                                                                                                                                            |
+| `PORT` / `HOST`              | signaling                  | Porta/host de escuta (padrão `8787` / `0.0.0.0`).                                                                                                                                                                                                                                                                                                                                                                                |
+| `TRUST_PROXY=1`              | signaling                  | Atrás de reverse proxy confiável (Render/Fly), usa o `X-Forwarded-For` para os limites por IP. Sem isso, todos os clientes atrás do proxy compartilham o IP do proxy nos limites. Nunca ative sem proxy de confiança na frente.                                                                                                                                                                                                  |
+| `SALINHA_DISABLE_HW_ACCEL=1` | runtime (desktop, Windows) | Desativa a aceleração de hardware de vídeo (Media Foundation) e usa OpenH264.                                                                                                                                                                                                                                                                                                                                                    |
+| `RUST_LOG`                   | runtime (Rust)             | Nível de log do cliente/servidor Rust (padrão `info`).                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Troubleshooting
 
-**Áudio do sistema não aparece (Linux).** Verifique as ferramentas do PipeWire/PulseAudio:
+**O diálogo de captura de tela não abre no Linux.** Verifique se `xdg-desktop-portal` e um backend (GTK/KDE/Hyprland) estão rodando na sessão, e se o plugin GStreamer `pipewiresrc` está instalado:
 
 ```bash
-which pw-record pw-dump pw-link pactl parecord
-pactl get-default-sink
+gst-inspect-1.0 pipewiresrc
+systemctl --user status xdg-desktop-portal
 ```
 
-Sem elas, a captura de áudio fica indisponível (só vídeo). Se você instalou as ferramentas com o app aberto, reinicie o app (a detecção é cacheada por 60 s).
+Sem o portal, o seletor mostra apenas a fonte "Tela ou Janela (Portal do Sistema)" e a captura falha ao abrir o diálogo.
 
-**Participante entra na sala mas o vídeo nunca conecta.** É o caso clássico de NAT simétrico/CGNAT: sem um servidor TURN, o WebRTC não tem como atravessar. Suba um TURN (ex.: coturn), defina `VITE_ICE_SERVERS` no build e confirme que as portas UDP do TURN estão liberadas no firewall. Os dois lados precisam do mesmo TURN para conexão direta.
+**Participante entra na sala mas o vídeo nunca conecta.** É o caso clássico de NAT simétrico/CGNAT: sem um servidor TURN, o WebRTC não tem como atravessar. Suba um TURN (ex.: coturn), defina `VITE_ICE_SERVERS` no build (ou `SALINHA_ICE_SERVERS` em runtime) e confirme que as portas UDP do TURN estão liberadas no firewall. Os dois lados precisam do mesmo TURN para conexão direta.
 
 **“Senha da sala inválida ou ausente”.** A sala foi criada com senha; informe exatamente a mesma no campo “Senha da sala” ao entrar. Senhas não são salvas no histórico local.
 
 **Sala sumiu após reiniciar o servidor.** As salas vivem apenas em memória: reiniciar o servidor as zera. Clientes que caíram voltam à sala automaticamente por até 10 tentativas de reconexão (~2 min); depois disso o app volta ao lobby com um aviso e só reentra se você pedir. Um código encerrado com **Sair da sala** (último participante) fica bloqueado por 10 minutos antes de poder ser recriado (`ROOM_ENDED`).
 
-**Windows: áudio isolado indisponível no Electron.** O release Windows é o cliente Rust portátil único (`rust/crates/salinha-media`); o desktop Electron (Linux/macOS) não é o alvo de distribuição para Windows.
+**AppImage não inicia ou atualização automática não aparece.** Confirme que o AppImage foi iniciado pelo próprio arquivo executável (não extraído), que a pasta onde ele está é gravável (a atualização é preparada ao lado do arquivo) e use “Copiar diagnóstico” na tela inicial para anexar os logs recentes ao reportar o problema. Em `.deb`/Flatpak a atualização é manual pelo pacote novo.
 
-**AppImage não acha ferramentas de áudio do host.** O app limpa `LD_LIBRARY_PATH` injetado pelo AppImage antes de chamar `pactl`/`pw-record`; se mesmo assim falhar, rode com `SALINHA_DISABLE_HW_ACCEL=1` e use “Copiar diagnóstico” na tela inicial para anexar os logs recentes ao reportar o problema.
+**Windows SmartScreen.** O executável não é assinado; clique em “Mais informações → Executar assim mesmo”.
 
 ## Distribuição e Deploy
 
@@ -106,13 +177,14 @@ docker run -p 8787:8787 salinha-signaling
 
 Após o deploy, copie a URL WebSocket pública (ex.: `wss://seu-app.onrender.com`).
 
-### 2. Gerar o executável com a URL padrão já preenchida
-
-Defina `VITE_SIGNALING_URL` antes de empacotar para que seus amigos não precisem digitar o endereço do servidor:
+### 2. Gerar os artefatos com a URL padrão já preenchida
 
 ```bash
-VITE_SIGNALING_URL=wss://seu-app.onrender.com npm run dist:linux
-# Windows: baixe o exe Rust portátil único do release (sem assinatura); não há dist:win do Electron.
+cd rust
+VITE_SIGNALING_URL=wss://seu-app.onrender.com cargo build --release --locked -p salinha-desktop
+cd ..
+bash scripts/package-linux.sh --all --out release-linux
+bash scripts/package-flatpak.sh --out release-linux
 ```
 
-O artefato Linux ficará em `apps/desktop/release/`.
+Os artefatos Linux ficam em `release-linux/` (`Salinha-P2P-<versão>-linux-x86_64.AppImage`, `...-linux-amd64.deb` e `...-linux-x86_64.flatpak`). O workflow de release executa esses passos no job Linux e anexa os três pacotes ao rascunho da release.

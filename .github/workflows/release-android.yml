@@ -70,7 +70,7 @@ jobs:
         id: meta
         shell: bash
         run: |
-          VERSION=$(node -p "require('./apps/desktop/package.json').version")
+          VERSION=$(node -p "require('./package.json').version")
           TAG="${{ inputs.tag }}"
           if [ -z "$TAG" ]; then
             TAG="v${VERSION}"

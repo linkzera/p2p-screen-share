@@ -2,6 +2,14 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.8.5
+
+- **Cliente Rust no Linux com captura nativa de tela**: removido o cliente Electron (`apps/desktop`) e o desktop passa a ser nativo em Rust também no Linux. A captura de tela usa `xdg-desktop-portal` ScreenCast + PipeWire via GStreamer (`salinha-media`), com conversão de frames para RGBA e encerramento limpo do stream/portal.
+- **Empacotamento e distribuição Linux**: release passa a publicar **AppImage**, **.deb** e **Flatpak** (`scripts/package-linux.sh`, `scripts/package-flatpak.sh`, metadados em `packaging/linux` e `packaging/flatpak`), além de `SHA256SUMS`; `release.yml` e `release-android.yml` leem a versão da raiz (`package.json`).
+- **Updater no Linux**: verificação de novas versões seleciona o AppImage do release e, quando executado como AppImage, baixa, valida o SHA-256 e substitui o arquivo ao fechar; em `.deb`/Flatpak o aviso traz o link para baixar o pacote manualmente.
+- **Documentação**: `README.md` e `CONTRIBUTING.md` atualizados para instalação Linux (AppImage/.deb/Flatpak), dependências de runtime (portal + PipeWire/GStreamer), build/testes Rust e validação.
+- **Limitação conhecida**: a captura de áudio do sistema e por aplicativo no Linux (PipeWire/PulseAudio com exclusão de eco) permanece acompanhada em SAL-17; o recebimento de áudio remoto com volume/mudo por participante funciona no Linux.
+
 ## v0.8.0
 
 - **Usabilidade e acessibilidade (Rust e Electron)**:

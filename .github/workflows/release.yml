@@ -129,7 +129,7 @@ jobs:
       - name: Prepare Windows release asset
         shell: pwsh
         run: |
-          $version = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           New-Item -ItemType Directory -Force -Path release-win | Out-Null
           Copy-Item rust/target/release/salinha-desktop.exe "release-win/Salinha-P2P-$version-windows-x86_64.exe"
 
@@ -148,7 +148,7 @@ jobs:
     needs: [verify, create-release]
     if: ${{ !cancelled() && needs.verify.result == 'success' && needs.create-release.result != 'failure' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
       - name: Require signaling URL for tagged releases
@@ -174,7 +174,13 @@ jobs:
             libgstreamer-plugins-base1.0-dev \
             libglib2.0-dev \
             libasound2-dev \
-            pkg-config
+            pkg-config \
+            desktop-file-utils \
+            squashfs-tools \
+            file \
+            flatpak \
+            flatpak-builder \
+            elfutils
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -191,17 +197,33 @@ jobs:
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: 'true'
-          SALINHA_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
-          SALINHA_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+          VITE_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
         run: cargo build --release --locked -p salinha-desktop
 
-      - name: Stage Linux release asset
+      - name: Build Linux packages (AppImage + deb)
         shell: bash
         run: |
           version=$(node -p "require('./package.json').version")
-          mkdir -p release-linux
-          cp rust/target/release/salinha-desktop "release-linux/Salinha-P2P-$version-linux-x86_64"
-          chmod +x "release-linux/Salinha-P2P-$version-linux-x86_64"
+          bash scripts/package-linux.sh --all --out release-linux --version "$version"
+
+      - name: Install Flatpak runtime
+        shell: bash
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+
+      - name: Build Linux package (Flatpak)
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          bash scripts/package-flatpak.sh --out release-linux --version "$version"
+
+      - name: Generate Linux checksums
+        shell: bash
+        run: |
+          cd release-linux
+          sha256sum Salinha-P2P-* > SHA256SUMS
 
       - name: Attach Linux assets to draft release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -212,7 +234,10 @@ jobs:
           tag_name: ${{ github.ref_name }}
           draft: true
           files: |
-            release-linux/Salinha-P2P-*-linux-x86_64
+            release-linux/Salinha-P2P-*.AppImage
+            release-linux/Salinha-P2P-*.deb
+            release-linux/Salinha-P2P-*.flatpak
+            release-linux/SHA256SUMS
 
   build-android-apk:
     needs: create-release
@@ -288,7 +313,7 @@ jobs:
       - name: Prepare Android release asset
         shell: bash
         run: |
-          VERSION=$(node -p "require('./apps/desktop/package.json').version")
+          VERSION=$(node -p "require('./package.json').version")
           mkdir -p release-android
           cp android/app/build/outputs/apk/release/app-release.apk "release-android/Salinha-P2P-${VERSION}-android-arm64.apk"
 

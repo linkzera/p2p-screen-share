@@ -7,8 +7,8 @@ use eframe::egui::{
     self, ColorImage, Margin, RichText, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use salinha_media::{
-    list_audio_apps, list_video_sources, supports_app_audio_isolation, AppAudioSource,
-    AudioCaptureMode, SourceKind, SourceThumbnail, VideoSource,
+    list_audio_apps, list_video_sources, supports_app_audio_isolation, supports_system_audio,
+    AppAudioSource, AudioCaptureMode, SourceKind, SourceThumbnail, VideoSource,
 };
 use salinha_rtc::QualityPreset;
 
@@ -145,13 +145,20 @@ impl SalinhaApp {
             Vec::new()
         };
         let matched_audio_pid = find_matching_audio_pid(&selected_source_id, &audio_apps);
+        let default_audio_mode = match matched_audio_pid {
+            Some(pid) => AudioCaptureMode::App(pid),
+            None if supports_system_audio() => AudioCaptureMode::System,
+            None => AudioCaptureMode::None,
+        };
         let audio_mode = prefs
             .audio_mode
-            .filter(|mode| !matches!(mode, AudioCaptureMode::App(0)))
-            .unwrap_or(match matched_audio_pid {
-                Some(pid) => AudioCaptureMode::App(pid),
-                None => AudioCaptureMode::System,
-            });
+            .filter(|mode| match mode {
+                AudioCaptureMode::App(0) => false,
+                AudioCaptureMode::App(_) => supports_app_audio_isolation(),
+                AudioCaptureMode::System => supports_system_audio(),
+                AudioCaptureMode::None => true,
+            })
+            .unwrap_or(default_audio_mode);
         let selected_audio_pid = match audio_mode {
             AudioCaptureMode::App(pid) => Some(pid),
             _ => matched_audio_pid,
@@ -230,11 +237,12 @@ impl SalinhaApp {
             if let Some(pid) = find_matching_audio_pid(&self.selected_source_id, &self.audio_apps) {
                 self.selected_audio_pid = Some(pid);
                 self.audio_mode = AudioCaptureMode::App(pid);
-            } else if self
-                .sources
-                .iter()
-                .find(|s| s.id == self.selected_source_id)
-                .is_some_and(|s| s.kind == SourceKind::Monitor)
+            } else if supports_system_audio()
+                && self
+                    .sources
+                    .iter()
+                    .find(|s| s.id == self.selected_source_id)
+                    .is_some_and(|s| s.kind == SourceKind::Monitor)
             {
                 self.audio_mode = AudioCaptureMode::System;
             }
@@ -663,9 +671,10 @@ impl SalinhaApp {
                                 .text(format!("Baixando atualização… {percent}%"))
                                 .desired_width(220.0),
                         );
-                    } else if ui
-                        .add(theme::primary_button("Atualizar ao fechar"))
-                        .clicked()
+                    } else if notice.can_auto_install()
+                        && ui
+                            .add(theme::primary_button("Atualizar ao fechar"))
+                            .clicked()
                     {
                         self.start_update_install(notice.clone(), ui.ctx());
                     }

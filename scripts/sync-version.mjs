@@ -28,9 +28,7 @@ for (const relPath of SYNC_TARGETS) {
   const pkg = readJson(relPath);
   if (pkg.version === version) continue;
   if (checkOnly) {
-    console.error(
-      `[sync-version] ${relPath}: version=${pkg.version} != ${version} (${ROOT_PKG})`,
-    );
+    console.error(`[sync-version] ${relPath}: version=${pkg.version} != ${version} (${ROOT_PKG})`);
     process.exitCode = 1;
   } else {
     pkg.version = version;
@@ -54,7 +52,7 @@ if (fs.existsSync(rustTomlPath)) {
   if (currentRustVersion !== version) {
     if (checkOnly) {
       console.error(
-        `[sync-version] ${RUST_WORKSPACE_TOML}: version=${currentRustVersion} != ${version} (${DESKTOP_PKG})`,
+        `[sync-version] ${RUST_WORKSPACE_TOML}: version=${currentRustVersion} != ${version} (${ROOT_PKG})`,
       );
       process.exitCode = 1;
     } else {

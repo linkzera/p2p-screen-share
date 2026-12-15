@@ -24,11 +24,11 @@ use super::state::{
     RemotePeerView, SessionCommand, SessionSnapshot, SharedVideoFrame,
 };
 
-/// Paridade com `AUTO_REJOIN_MAX_ATTEMPTS` do cliente Electron
-/// (apps/desktop/src/renderer/src/hooks/useRoomSession.ts): depois deste
-/// número de tentativas contíguas de reconexão, o app desiste de reentrar
-/// sozinho na sala — sem isso, uma queda longa (sono do notebook, restart do
-/// servidor) mantém o usuário "preso" numa sala ressuscitada pelo código.
+/// Paridade com `AUTO_REJOIN_MAX_ATTEMPTS` do antigo cliente Electron: depois
+/// deste número de tentativas contíguas de reconexão, o app desiste de
+/// reentrar sozinho na sala — sem isso, uma queda longa (sono do notebook,
+/// restart do servidor) mantém o usuário "preso" numa sala ressuscitada pelo
+/// código.
 const AUTO_REJOIN_MAX_ATTEMPTS: u32 = 10;
 
 /// Decide se o loop de sessão deve desistir da reentrada automática.

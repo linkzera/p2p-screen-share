@@ -2,6 +2,7 @@ node_modules
 dist
 dist-electron
 release
+release-linux
 coverage
 bin
 package-lock.json

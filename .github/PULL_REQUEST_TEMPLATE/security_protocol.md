@@ -10,8 +10,6 @@
 
 - [ ] Compatibilidade de protocolo verificada (`PROTOCOL_VERSION`, limites de tamanho e parsers nos dois lados)
 - [ ] Testes nos dois lados (cliente e servidor) atualizados em `protocol.test.ts` / `server.test.ts`
-- [ ] CSP sincronizada entre `apps/desktop/src/renderer/index.html` e `apps/desktop/src/main/navigation.ts` (se aplicável)
-- [ ] Payloads IPC validados em `ipcValidation.ts` e sender verificado no processo main (se aplicável)
 - [ ] Senhas de sala, tokens e SDP completo não são logados
 
 ## Checklist de CI
