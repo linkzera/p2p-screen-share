@@ -593,6 +593,9 @@ describe('signaling server', () => {
     expect(health.status).toBe('ok');
     expect(health.protocolVersion).toBe(PROTOCOL_VERSION);
 
+    const healthAlias = await fetch(`http://127.0.0.1:${srv.port}/health?probe=1`);
+    expect(healthAlias.status).toBe(200);
+
     const c1 = await connectClient(srv.port);
     sockets.push(c1);
     const createdPromise = nextMessage(c1);

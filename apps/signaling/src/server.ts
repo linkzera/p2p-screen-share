@@ -164,7 +164,13 @@ export async function createSignalingServer(
 
   const httpServer = createServer((req, res) => {
     const url = req.url ?? '/';
-    if (url === '/healthz' || url === '/health') {
+    let pathname = '/';
+    try {
+      pathname = new URL(url, 'http://localhost').pathname;
+    } catch {
+      // Invalid request targets fall through to the normal 404 response.
+    }
+    if (pathname === '/healthz' || pathname === '/health') {
       const body = JSON.stringify({
         status: 'ok',
         rooms: rooms.size,
@@ -175,7 +181,7 @@ export async function createSignalingServer(
       res.end(body);
       return;
     }
-    if (url === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
+    if (pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('Salinha P2P signaling server. Use uma conexão WebSocket.');
       return;

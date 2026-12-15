@@ -16,6 +16,10 @@ Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema 
 
 ## Como rodar
 
+### Papéis dos servidores de sinalização
+
+O servidor Rust (`rust/crates/salinha-signaling`) é a implementação canônica para deploy e produção; o `Dockerfile` compila esse crate. `apps/signaling` (TypeScript) permanece como servidor de desenvolvimento local (`npm run dev:signaling`). Os dois implementam o mesmo protocolo e mantêm limites e regras de segurança equivalentes; mudanças nesses contratos devem ser acompanhadas por testes nos dois servidores. A CI Rust também roda quando o `Dockerfile` muda.
+
 1. Instale as dependências na raiz:
 
    ```bash

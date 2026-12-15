@@ -78,6 +78,20 @@ async fn healthz_reports_status_rooms_peers_and_protocol_version() {
     assert_eq!(json["peers"], 0);
     assert_eq!(json["protocolVersion"], PROTOCOL_VERSION);
 
+    let mut alias = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect alias");
+    alias
+        .write_all(b"GET /health?probe=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write health alias");
+    let mut alias_response = String::new();
+    alias
+        .read_to_string(&mut alias_response)
+        .await
+        .expect("read health alias");
+    assert!(alias_response.starts_with("HTTP/1.1 200 OK"));
+
     srv.close().await.expect("close server");
 }
 
