@@ -12,9 +12,11 @@ use crate::types::{MediaError, RawRgbaFrame, SourceThumbnail, VideoSource};
 pub struct CaptureHandle {
     #[cfg(target_os = "windows")]
     inner: Option<windows::WindowsCaptureControl>,
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "linux")]
+    inner: Option<linux::LinuxCaptureControl>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     closed: Option<Arc<AtomicBool>>,
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     _unused: (),
 }
 
@@ -24,19 +26,23 @@ impl CaptureHandle {
         if let Some(ctrl) = self.inner.take() {
             ctrl.stop();
         }
+        #[cfg(target_os = "linux")]
+        if let Some(ctrl) = self.inner.take() {
+            ctrl.stop();
+        }
     }
 
     /// `true` quando o alvo da captura foi fechado (ex.: janela compartilhada
     /// encerrada) e nenhum frame novo chegará — paridade com o `track ended`
     /// do Electron, que encerra a transmissão local.
     pub fn is_capture_closed(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             self.closed
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::SeqCst))
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             false
         }
@@ -81,8 +87,12 @@ pub fn start_screen_capture(
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = (source_id, target_fps, frame_tx);
-        linux::start_capture()
+        let _ = source_id;
+        let (ctrl, closed) = linux::start_capture(target_fps, frame_tx)?;
+        Ok(CaptureHandle {
+            inner: Some(ctrl),
+            closed: Some(closed),
+        })
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
@@ -143,6 +153,9 @@ pub fn capture_thumbnail(
     max_h: u32,
     timeout: Duration,
 ) -> Option<SourceThumbnail> {
+    if source_id.starts_with("portal:") {
+        return None;
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel::<RawRgbaFrame>(1);
     let mut handle = start_screen_capture(source_id, 30, tx).ok()?;
     let frame = rx.recv_timeout(timeout).ok()?;

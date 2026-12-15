@@ -204,11 +204,11 @@ fn build_encoder(bitrate_bps: u32, max_fps: u32) -> Result<Encoder, MediaError> 
         .bitrate(BitRate::from_bps(bitrate_bps.max(200_000)))
         .max_frame_rate(FrameRate::from_hz(fps as f32))
         .rate_control_mode(RateControlMode::Bitrate)
-        .usage_type(UsageType::CameraVideoRealTime)
+        .usage_type(UsageType::ScreenContentRealTime)
         .complexity(Complexity::Low)
         .num_threads(threads)
         .sps_pps_strategy(SpsPpsStrategy::ConstantId)
-        .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 4))
+        .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 2))
         .skip_frames(false)
         .vui(VuiConfig::srgb())
         .debug(false);

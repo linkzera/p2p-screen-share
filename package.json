@@ -1,6 +1,6 @@
 {
   "name": "p2p-screen-share",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "private": true,
   "workspaces": [
     "packages/*",
@@ -8,16 +8,13 @@
   ],
   "scripts": {
     "dev:signaling": "npm --workspace=@p2p/signaling run dev",
-    "dev:desktop": "npm --workspace=@p2p/desktop run dev",
-    "build": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/signaling run build && npm --workspace=@p2p/desktop run build",
-    "dist:linux": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/desktop run dist:linux",
-    "dist:mac": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/desktop run dist:mac",
-    "typecheck": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/shared run typecheck && npm --workspace=@p2p/signaling run typecheck && npm --workspace=@p2p/desktop run typecheck",
-    "test": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/shared run test && npm --workspace=@p2p/signaling run test && npm --workspace=@p2p/desktop run test",
+    "build": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/signaling run build",
+    "typecheck": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/shared run typecheck && npm --workspace=@p2p/signaling run typecheck",
+    "test": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/shared run test && npm --workspace=@p2p/signaling run test",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test:coverage": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/shared run test:coverage && npm --workspace=@p2p/signaling run test:coverage && npm --workspace=@p2p/desktop run test:coverage",
+    "test:coverage": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/shared run test:coverage && npm --workspace=@p2p/signaling run test:coverage",
     "version:sync": "node scripts/sync-version.mjs",
     "version:check": "node scripts/sync-version.mjs --check",
     "gc:rust": "node scripts/rust-gc.mjs"

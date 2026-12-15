@@ -71,6 +71,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libglib2.0-dev \
+            libasound2-dev \
+            pkg-config
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -80,10 +90,10 @@ jobs:
           workspaces: rust -> target
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
 
-      - name: Clippy cross-platform crates (Linux)
+      - name: Clippy workspace (Linux)
         working-directory: rust
-        run: cargo clippy -p salinha-protocol -p salinha-signaling -p salinha-rtc --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked
 
-      - name: Test cross-platform crates (Linux)
+      - name: Test workspace (Linux)
         working-directory: rust
-        run: cargo test -p salinha-protocol -p salinha-signaling -p salinha-rtc --locked
+        run: cargo test --workspace --locked

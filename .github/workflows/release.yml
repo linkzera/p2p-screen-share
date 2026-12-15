@@ -61,10 +61,10 @@ jobs:
       - name: Verify tag matches package version
         shell: bash
         run: |
-          pkg_version=$(node -p "require('./apps/desktop/package.json').version")
+          pkg_version=$(node -p "require('./package.json').version")
           tag_version="${GITHUB_REF_NAME#v}"
           if [ "$tag_version" != "$pkg_version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME não corresponde à versão $pkg_version de apps/desktop/package.json."
+            echo "::error::Tag $GITHUB_REF_NAME não corresponde à versão $pkg_version de package.json."
             exit 1
           fi
 
@@ -143,11 +143,12 @@ jobs:
           draft: true
           files: release-win/*
 
-  build-linux-electron:
+  linux-rust:
+    name: build-linux-rust
     needs: [verify, create-release]
     if: ${{ !cancelled() && needs.verify.result == 'success' && needs.create-release.result != 'failure' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       - name: Require signaling URL for tagged releases
@@ -165,28 +166,42 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v5
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libglib2.0-dev \
+            libasound2-dev \
+            pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
         with:
-          node-version: 24
-          cache: npm
+          workspaces: rust -> target
+          save-if: 'false'
 
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/electron
-            ~/.cache/electron-builder
-          key: ${{ runner.os }}-electron-${{ hashFiles('package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-electron-
+      - uses: mozilla-actions/sccache-action@v0.0.11
 
-      - run: npm ci
-
-      - name: Build linux installer
-        run: npm run dist:linux
+      - name: Build Linux desktop binary
+        working-directory: rust
+        shell: bash
         env:
-          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
-          VITE_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: 'true'
+          SALINHA_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+          SALINHA_ICE_SERVERS: ${{ vars.VITE_ICE_SERVERS || secrets.VITE_ICE_SERVERS }}
+        run: cargo build --release --locked -p salinha-desktop
+
+      - name: Stage Linux release asset
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          mkdir -p release-linux
+          cp rust/target/release/salinha-desktop "release-linux/Salinha-P2P-$version-linux-x86_64"
+          chmod +x "release-linux/Salinha-P2P-$version-linux-x86_64"
 
       - name: Attach Linux assets to draft release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -197,8 +212,7 @@ jobs:
           tag_name: ${{ github.ref_name }}
           draft: true
           files: |
-            apps/desktop/release/*.AppImage
-            apps/desktop/release/latest-linux.yml
+            release-linux/Salinha-P2P-*-linux-x86_64
 
   build-android-apk:
     needs: create-release
@@ -290,7 +304,7 @@ jobs:
 
   publish-release:
     name: publish-release
-    needs: [create-release, windows-rust, build-linux-electron, build-android-apk]
+    needs: [create-release, windows-rust, linux-rust, build-android-apk]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
