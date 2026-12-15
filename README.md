@@ -1,16 +1,16 @@
-# Salinha P2P — Transmissão de Tela
+# Salinha P2P
 
-Aplicativo desktop P2P (WebRTC) com seleção de tela/janela, áudio do sistema inteiro ou áudio isolado por aplicativo. O cliente desktop é nativo em **Rust** (`eframe`/`egui` + `str0m`) para **Windows e Linux**; o antigo Electron foi removido do repositório.
+Aplicativo de código aberto para compartilhar tela e áudio em salas ponto a ponto usando WebRTC. O projeto inclui clientes nativos para desktop e Android, além de servidores de sinalização em TypeScript e Rust.
 
-## Estrutura
+## Arquitetura
 
-- `packages/shared`: protocolo e validadores de sinalização WebRTC.
-- `apps/signaling`: servidor WebSocket leve para pareamento de salas multi-transmissão (até 7 participantes simultâneos, onde qualquer participante pode transmitir e assistir aos demais com controle de volume individual).
-- `rust/crates/salinha-desktop`: cliente desktop nativo (Windows e Linux) com lobby/histórico, seletor de fontes, multi-stream, volume/mudo por peer, ocultar tile via `receiver-state`, PiP/fullscreen, diagnóstico e updater.
-- `rust/crates/salinha-media`: captura de tela e áudio, codecs H.264/Opus. No Windows usa Windows Graphics Capture e WASAPI; no Linux usa XDG Desktop Portal ScreenCast + PipeWire (GStreamer) para captura de tela.
-- `rust/crates/salinha-rtc`: WebRTC/ICE/STUN/TURN e sinalização.
-- `rust/crates/salinha-signaling`: servidor de sinalização equivalente em Rust, usado pelo `Dockerfile`.
-- `android/`: cliente Android.
+- `rust/crates/salinha-desktop`: cliente desktop nativo Rust para Windows e Linux, com interface egui, captura de tela/janela e mídia WebRTC. No Linux, a captura de tela usa o XDG Desktop Portal ScreenCast + PipeWire (GStreamer); no Windows, usa Windows Graphics Capture e WASAPI. O executável Windows é portátil e não tem assinatura de código.
+- `android/`: aplicativo Android nativo (Kotlin/Compose), para assistir e transmitir usando captura de tela do Android. O APK oficial é publicado separadamente nas releases.
+- `rust/crates/salinha-signaling`: servidor WebSocket Rust, usado pelo `Dockerfile`.
+- `apps/signaling` e `packages/shared`: servidor de sinalização TypeScript e protocolo/validadores compartilhados.
+- `rust/crates/salinha-protocol` e `rust/crates/salinha-rtc`: protocolo e conexões WebRTC usados pelo cliente Rust.
+
+O servidor de sinalização encaminha mensagens para estabelecer as conexões. A mídia é transmitida diretamente entre participantes via WebRTC sempre que a rede permite. As salas ficam em memória no servidor e são apagadas quando ele reinicia.
 
 ## Download e instalação
 
@@ -62,122 +62,58 @@ Use o executável portátil único `Salinha-P2P-<versão>-windows-x86_64.exe` do
 
 Baixe o APK `Salinha-P2P-<versão>-android-arm64.apk` do release.
 
-## Como rodar (desenvolvimento)
+## Requisitos de desenvolvimento
 
-1. Instale as dependências Node na raiz:
+- Node.js >= 20 e npm para o workspace TypeScript (CI usa Node 24).
+- Rust stable e Cargo para o cliente e servidor Rust. O build Linux precisa das bibliotecas de desenvolvimento GStreamer, GLib e ALSA, além de `pkg-config`; consulte `.github/workflows/ci-rust.yml`.
+- Java 17, Android SDK (platform 35/build-tools 35.0.0) e Gradle 8.11.1 para Android; consulte `.github/workflows/ci-android.yml`.
+- Para captura de tela no Linux: `xdg-desktop-portal` (com backend da sessão), PipeWire e o plugin GStreamer `pipewiresrc` (`gstreamer1.0-pipewire`). A captura de áudio do sistema/por aplicativo no Linux ainda não está disponível (SAL-17); o áudio remoto recebido tem volume/mudo por participante.
+- Para gerar pacotes Linux: `appimagetool`, `dpkg-deb`, `desktop-file-validate` e, para Flatpak, `flatpak-builder` com o runtime `org.freedesktop.Platform//24.08`.
 
-   ```bash
-   npm install
-   ```
+## Papéis dos servidores de sinalização
 
-2. Em um terminal, inicie o servidor de sinalização:
+O servidor Rust (`rust/crates/salinha-signaling`) é a implementação canônica para deploy e produção; o `Dockerfile` compila esse crate. `apps/signaling` (TypeScript) permanece como servidor de desenvolvimento local (`npm run dev:signaling`). Os dois implementam o mesmo protocolo e mantêm limites e regras de segurança equivalentes; mudanças nesses contratos devem ser acompanhadas por testes nos dois servidores. A CI Rust também roda quando o `Dockerfile` muda.
 
-   ```bash
-   npm run dev:signaling
-   ```
+## Sinalização TypeScript
 
-   Por padrão escuta em `ws://0.0.0.0:8787`.
+Na raiz do repositório:
 
-3. Em outro terminal, rode o cliente desktop Rust (requer Linux com as libs GStreamer/ALSA ou Windows):
+```bash
+npm ci
+npm run dev:signaling
+```
 
-   ```bash
-   cd rust
-   cargo run --locked -p salinha-desktop
-   ```
+O servidor escuta em `0.0.0.0:8787` por padrão (`HOST` e `PORT` podem alterar isso). Para validar o workspace:
 
-Para embutir a URL pública no build, defina `VITE_SIGNALING_URL` (e opcionalmente `VITE_ICE_SERVERS`) ao compilar:
+```bash
+npm run lint
+npm run typecheck
+npm test
+npm run build
+```
+
+## Desktop e servidor Rust
+
+Na raiz do workspace Cargo:
 
 ```bash
 cd rust
-VITE_SIGNALING_URL=wss://seu-app.onrender.com \
-VITE_ICE_SERVERS='[{"urls":"turn:turn.exemplo.com:3478","username":"u","credential":"s"}]' \
-cargo build --release --locked -p salinha-desktop
+cargo run --release -p salinha-desktop
+cargo run --release -p salinha-signaling
 ```
 
-## Notas sobre Áudio por Sistema Operacional
-
-- **Windows**: captura nativa WASAPI com **áudio do sistema inteiro** e **áudio isolado por aplicativo**, com exclusão automática de eco (Discord/Vesktop/Salinha).
-- **Linux**: a captura de tela é nativa via portal XDG + PipeWire. O cliente já reproduz o áudio remoto com volume/mudo por participante; o envio de áudio do sistema e por aplicativo no Linux ainda não está disponível (acompanhado em SAL-17) e a opção correspondente fica desabilitada no seletor.
-- **Android**: app mobile com os fluxos de sala/transmissão definidos em `android/`.
-
-## Scripts
-
-- `npm test` — testes unitários/de integração (`vitest`) em `packages/shared` e `apps/signaling`.
-- `npm run test:coverage` — testes com relatório e thresholds de cobertura.
-- `npm run typecheck` — tipos TypeScript dos workspaces Node.
-- `npm run lint` — ESLint (raiz).
-- `npm run format` / `npm run format:check` — Prettier (escrita / verificação).
-- `npm run version:check` — falha se as versões dos pacotes saírem de sincronia (fonte: `package.json`; sincronize com `npm run version:sync`).
-- `npm run build` — compila `shared` e `signaling`.
-- `npm run gc:rust` — limpa `rust/target` quando cresce demais.
-
-Rust (em `rust/`): `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked`, `cargo test --workspace --locked`.
-
-Empacotamento Linux (após `cargo build --release --locked -p salinha-desktop`):
+Para compilar e testar todos os crates (inclui protocolo, mídia, RTC, desktop e sinalização):
 
 ```bash
-bash scripts/package-linux.sh --all --out release-linux   # AppImage + .deb (requer dpkg-deb)
-bash scripts/package-flatpak.sh --out release-linux       # Flatpak (requer flatpak-builder e runtime 24.08)
+cd rust
+cargo fmt --check
+cargo clippy --workspace --all-targets --locked
+cargo test --workspace --locked
 ```
 
-Os workflows `.github/workflows/ci.yml`, `ci-rust.yml` e `release.yml` rodam os gates e geram os artefatos de release.
+O cliente desktop Rust é distribuído para Windows e Linux. As dependências de captura e áudio variam por sistema operacional; o CI compila/testa no Windows e valida também no Linux. O Linux usa o portal ScreenCast + PipeWire para captura de tela; a captura de áudio no Linux está pendente (SAL-17).
 
-## Segurança e privacidade
-
-- Salas podem ter **senha opcional**: defina-a ao criar a sala; quem entra precisa informar a mesma senha. Compartilhe código + senha só com quem deve assistir.
-- Prefira servidor **`wss://`** — com `ws://` remoto, nomes e sinalização trafegam em claro (o app avisa na tela inicial).
-- A mídia é WebRTC p2p; o servidor de sinalização em memória não grava nada em disco (reiniciar o servidor zera as salas) e existe um endpoint `GET /healthz`.
-- Releases **não assinadas**: Windows/Linux podem exibir avisos de segurança na primeira execução.
-- Veja [`SECURITY.md`](SECURITY.md) para reportar vulnerabilidades e [`CONTRIBUTING.md`](CONTRIBUTING.md) para desenvolver.
-
-## Variáveis de ambiente
-
-| Variável                     | Onde                       | Efeito                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ---------------------------- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `VITE_SIGNALING_URL`         | build (desktop/Android)    | URL `wss://`/`ws://` padrão do servidor embutida no executável. Releases por tag falham se ela estiver vazia.                                                                                                                                                                                                                                                                                                                    |
-| `SALINHA_SIGNALING_URL`      | runtime (desktop)          | Sobrescreve a URL padrão de sinalização no cliente Rust.                                                                                                                                                                                                                                                                                                                                                                         |
-| `VITE_ICE_SERVERS`           | build (desktop/Android)    | JSON de ICE servers, ex.: `[{"urls":"turn:turn.exemplo.com:3478","username":"u","credential":"s"}]`. Sem ela, só STUN público (falha atrás de NAT simétrico/CGNAT). O cliente Rust aceita `turn:` UDP/IPv4 e `turns:` TLS/TCP (IPv4+IPv6), com MD5/HMAC-SHA1 ou MESSAGE-INTEGRITY-SHA256 negociado via `PASSWORD-ALGORITHMS` (RFC 8489), sem downgrade. Os candidatos ICE do cliente Rust são dual-stack (host/srflx IPv4+IPv6). |
-| `SALINHA_ICE_SERVERS`        | runtime (desktop)          | Sobrescreve a lista de ICE servers embutida no build.                                                                                                                                                                                                                                                                                                                                                                            |
-| `PORT` / `HOST`              | signaling                  | Porta/host de escuta (padrão `8787` / `0.0.0.0`).                                                                                                                                                                                                                                                                                                                                                                                |
-| `TRUST_PROXY=1`              | signaling                  | Atrás de reverse proxy confiável (Render/Fly), usa o `X-Forwarded-For` para os limites por IP. Sem isso, todos os clientes atrás do proxy compartilham o IP do proxy nos limites. Nunca ative sem proxy de confiança na frente.                                                                                                                                                                                                  |
-| `SALINHA_DISABLE_HW_ACCEL=1` | runtime (desktop, Windows) | Desativa a aceleração de hardware de vídeo (Media Foundation) e usa OpenH264.                                                                                                                                                                                                                                                                                                                                                    |
-| `RUST_LOG`                   | runtime (Rust)             | Nível de log do cliente/servidor Rust (padrão `info`).                                                                                                                                                                                                                                                                                                                                                                           |
-
-## Troubleshooting
-
-**O diálogo de captura de tela não abre no Linux.** Verifique se `xdg-desktop-portal` e um backend (GTK/KDE/Hyprland) estão rodando na sessão, e se o plugin GStreamer `pipewiresrc` está instalado:
-
-```bash
-gst-inspect-1.0 pipewiresrc
-systemctl --user status xdg-desktop-portal
-```
-
-Sem o portal, o seletor mostra apenas a fonte "Tela ou Janela (Portal do Sistema)" e a captura falha ao abrir o diálogo.
-
-**Participante entra na sala mas o vídeo nunca conecta.** É o caso clássico de NAT simétrico/CGNAT: sem um servidor TURN, o WebRTC não tem como atravessar. Suba um TURN (ex.: coturn), defina `VITE_ICE_SERVERS` no build (ou `SALINHA_ICE_SERVERS` em runtime) e confirme que as portas UDP do TURN estão liberadas no firewall. Os dois lados precisam do mesmo TURN para conexão direta.
-
-**“Senha da sala inválida ou ausente”.** A sala foi criada com senha; informe exatamente a mesma no campo “Senha da sala” ao entrar. Senhas não são salvas no histórico local.
-
-**Sala sumiu após reiniciar o servidor.** As salas vivem apenas em memória: reiniciar o servidor as zera. Clientes que caíram voltam à sala automaticamente por até 10 tentativas de reconexão (~2 min); depois disso o app volta ao lobby com um aviso e só reentra se você pedir. Um código encerrado com **Sair da sala** (último participante) fica bloqueado por 10 minutos antes de poder ser recriado (`ROOM_ENDED`).
-
-**AppImage não inicia ou atualização automática não aparece.** Confirme que o AppImage foi iniciado pelo próprio arquivo executável (não extraído), que a pasta onde ele está é gravável (a atualização é preparada ao lado do arquivo) e use “Copiar diagnóstico” na tela inicial para anexar os logs recentes ao reportar o problema. Em `.deb`/Flatpak a atualização é manual pelo pacote novo.
-
-**Windows SmartScreen.** O executável não é assinado; clique em “Mais informações → Executar assim mesmo”.
-
-## Distribuição e Deploy
-
-### 1. Subir o servidor de sinalização (Docker)
-
-Você pode publicar a raiz deste repositório no **Render**, **Fly.io** ou **Railway** usando o `Dockerfile` incluído:
-
-```bash
-docker build -t salinha-signaling .
-docker run -p 8787:8787 salinha-signaling
-```
-
-Após o deploy, copie a URL WebSocket pública (ex.: `wss://seu-app.onrender.com`).
-
-### 2. Gerar os artefatos com a URL padrão já preenchida
+### Pacotes Linux
 
 ```bash
 cd rust
@@ -187,4 +123,48 @@ bash scripts/package-linux.sh --all --out release-linux
 bash scripts/package-flatpak.sh --out release-linux
 ```
 
-Os artefatos Linux ficam em `release-linux/` (`Salinha-P2P-<versão>-linux-x86_64.AppImage`, `...-linux-amd64.deb` e `...-linux-x86_64.flatpak`). O workflow de release executa esses passos no job Linux e anexa os três pacotes ao rascunho da release.
+Os artefatos ficam em `release-linux/` (`Salinha-P2P-<versão>-linux-x86_64.AppImage`, `...-linux-amd64.deb` e `...-linux-x86_64.flatpak`). O workflow de release executa esses passos no job Linux e anexa os pacotes, junto de `SHA256SUMS`, ao rascunho da release.
+
+## Android
+
+Com Java 17, Android SDK configurado e Gradle 8.11.1 disponível:
+
+```bash
+cd android
+gradle testDebugUnitTest lintDebug assembleRelease --no-daemon
+```
+
+O app exige Android 8.0 (API 26) ou superior e o APK release padrão é direcionado a `arm64-v8a`. Para definir o servidor e ICE/TURN padrão do build, configure `VITE_SIGNALING_URL` e opcionalmente `VITE_ICE_SERVERS` no ambiente antes de executar o Gradle. O modo debug usa `ws://10.0.2.2:8787` por padrão no emulador. O cliente Android oferece os fluxos móveis próprios e não substitui todos os recursos do desktop.
+
+## Servidor Rust em Docker
+
+O `Dockerfile` compila `salinha-signaling` e executa como usuário sem privilégios:
+
+```bash
+docker build -t salinha-signaling .
+docker run --rm -p 8787:8787 salinha-signaling
+```
+
+O servidor aceita `HOST` e `PORT` (padrões `0.0.0.0` e `8787`), registra logs via `RUST_LOG` e expõe `GET /healthz`. Em produção, coloque-o atrás de TLS e use `wss://` para os clientes.
+
+## Configuração de rede
+
+- `VITE_SIGNALING_URL`: URL padrão do servidor, incorporada nos builds desktop e Android. Builds de release publicados exigem que esteja configurada.
+- `VITE_ICE_SERVERS`: JSON opcional de servidores ICE/TURN, também incorporado no build. Sem TURN, redes com NAT simétrico/CGNAT podem impedir a conexão P2P.
+- `SALINHA_SIGNALING_URL` e `SALINHA_ICE_SERVERS`: overrides em runtime para o cliente desktop Rust.
+- `HOST` e `PORT`: endereço e porta do servidor de sinalização.
+- `TRUST_PROXY=1`: use somente quando houver um reverse proxy confiável que defina `X-Forwarded-For`.
+
+## Segurança e privacidade
+
+Prefira `wss://` em redes não confiáveis: com `ws://`, nomes e sinalização trafegam sem criptografia de transporte. A sinalização inclui metadados e candidatos ICE (que podem revelar endereços IP). A mídia usa WebRTC DTLS-SRTP entre participantes; TURN pode retransmitir mídia quando necessário. Senha de sala é opcional e não substitui compartilhar o código somente com pessoas autorizadas.
+
+Os executáveis desktop atuais não têm assinatura de código. Baixe clientes apenas das [releases oficiais](https://github.com/linkzera/salinha-p2p-releases/releases). Consulte [`SECURITY.md`](SECURITY.md) para reportar vulnerabilidades e [`CONTRIBUTING.md`](CONTRIBUTING.md) para desenvolvimento.
+
+## Troubleshooting Linux
+
+**AppImage não inicia ou atualização automática não aparece.** Confirme que o AppImage foi iniciado pelo próprio arquivo executável (não extraído), que a pasta onde ele está é gravável (a atualização é preparada ao lado do arquivo) e use “Copiar diagnóstico” na tela inicial para anexar os logs recentes ao reportar o problema. Em `.deb`/Flatpak a atualização é manual pelo pacote novo.
+
+**Seletor sem fontes ou captura falha.** Sem o `xdg-desktop-portal` (e um backend da sessão), a captura falha ao abrir o diálogo do sistema.
+
+**Windows SmartScreen.** O executável não é assinado; clique em “Mais informações → Executar assim mesmo”.

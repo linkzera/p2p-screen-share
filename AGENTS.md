@@ -169,7 +169,7 @@ Fórmula operacional:
 
 - Monorepo com npm workspaces (`packages/*`, `apps/*`) e workspace Cargo (`rust/crates/*`); lockfiles: `package-lock.json` e `rust/Cargo.lock`.
 - Node.js >= 20 e npm; CI/release Node 24. TypeScript estrito, Vitest 5 e sinalização `ws` sobre `node:http`.
-- Rust edition 2021 com toolchain stable no CI; desktop nativo `eframe`/`egui` (Linux e Windows), WebRTC `str0m`, sinalização `axum`, mídia H.264/Opus, captura de tela Linux via `ashpd` + GStreamer/PipeWire.
+- Rust edition 2021 com toolchain stable no CI; desktop nativo `eframe`/`egui` (Linux e Windows), WebRTC `str0m`, sinalização `axum`, mídia H.264/Opus, captura de tela Linux via `ashpd` + GStreamer/PipeWire; aplicativo Android nativo Kotlin/Compose em `android/`.
 - Desktop distribuído: executável portátil único no Windows; **AppImage, .deb e Flatpak** no Linux; Android via APK. O cliente Electron foi removido do repositório (v0.8.5).
 - Áudio: Windows via WASAPI nativo Rust (`rust/crates/salinha-media`), inclusive por aplicativo e exclusão de eco; Linux recebe áudio remoto com volume/mudo por peer, mas a captura de áudio do sistema/por app está pendente em SAL-17.
 - Versão sincronizada a partir de `package.json` (raiz) para pacotes npm, `rust/Cargo.toml` e `android/version.properties` (`npm run version:sync` / `version:check`).
@@ -184,7 +184,8 @@ Fórmula operacional:
 - `packaging/linux/`: desktop entry, metainfo AppStream, ícone SVG/PNG; `packaging/flatpak/com.salinha.p2p.yml`: manifesto Flatpak. `scripts/package-linux.sh` gera AppImage/.deb e `scripts/package-flatpak.sh` gera o bundle Flatpak.
 - Testes TS colocalizados como `*.test.ts(x)`; testes Rust unitários nos módulos e integração adicional em `salinha-rtc/tests/rtc_loopback.rs`.
 - `scripts/`: sync de versão, notas de release e empacotamento Linux; releases em `linkzera/salinha-p2p-releases`.
-- CI: `.github/workflows/ci.yml` (npm), `ci-rust.yml` (Cargo) e `release.yml` (gates + Windows Rust + Linux Rust com AppImage/.deb/Flatpak + Android).
+- `android/`: cliente Kotlin/Compose, captura MediaProjection, WebRTC, sinalização, preferências e testes unitários.
+- CI: `.github/workflows/ci.yml` (npm), `ci-rust.yml` (Cargo em Windows/Linux), `ci-android.yml` (Gradle) e `release.yml` (gates + Windows Rust + Linux Rust com AppImage/.deb/Flatpak + Android); `release-android.yml` publica o APK.
 
 ### Comandos Oficiais de Validação
 
@@ -210,8 +211,8 @@ Fórmula operacional:
     3. `cargo test --workspace --release --locked`.
   - Execute o conjunto npm, Rust ou ambos conforme os arquivos/contratos afetados; os comandos acima são os definidos nos manifests/workflows, não uma afirmação de execução local permanente.
 - **Crítica (protocolo, signaling, RTC, captura/portal, auth, dependências ou release):**
-  - Gates Padrão aplicáveis + regressão ampliada, compatibilidade TS/Rust (`PROTOCOL_VERSION`, limites/parsers nos dois lados) e revisão independente (no Antigravity CLI via `define_subagent` com `EnableWriteTools: false` + `invoke_subagent` em `pro` seguindo o contrato de `.opencode/agents/reviewer.md`; no OpenCode via `.opencode/agents/reviewer.md`).
-  - Release Rust: `cargo build --release --locked -p salinha-desktop` em `rust/`; empacotamento Linux: `scripts/package-linux.sh --all` e `scripts/package-flatpak.sh`; tags exigem `VITE_SIGNALING_URL`.
+  - Gates Padrão aplicáveis + regressão ampliada, compatibilidade TS/Rust/Android (`PROTOCOL_VERSION`, limites/parsers nos três lados) e revisão independente (no Antigravity CLI via `define_subagent` com `EnableWriteTools: false` + `invoke_subagent` em `pro` seguindo o contrato de `.opencode/agents/reviewer.md`; no OpenCode via `.opencode/agents/reviewer.md`).
+  - Release desktop Rust: `cargo build --release --locked -p salinha-desktop` em `rust/`; empacotamento Linux: `scripts/package-linux.sh --all` e `scripts/package-flatpak.sh`; Android: `gradle assembleRelease --no-daemon` em `android/`; tags exigem `VITE_SIGNALING_URL`.
 
 ### Arquitetura, Contratos e Regras de Negócio
 
@@ -230,6 +231,7 @@ Fórmula operacional:
 - Build/runtime desktop: `VITE_SIGNALING_URL` (URL padrão, obrigatória em tags `v*`), `SALINHA_SIGNALING_URL` (override Rust em runtime), `VITE_ICE_SERVERS` e `SALINHA_ICE_SERVERS` (JSON ICE/TURN).
 - Sinalização: `PORT`, `HOST`, `TRUST_PROXY=1` somente atrás de proxy confiável; `RUST_LOG` controla logs Rust no Docker/runtime.
 - Desktop/CI/release: `SALINHA_DISABLE_HW_ACCEL=1` desativa aceleração de vídeo por hardware (Media Foundation no Windows; no Linux o encoder usa OpenH264); `RELEASES_REPO_TOKEN` publica releases via Actions; captura de tela Linux requer `xdg-desktop-portal` e o plugin GStreamer `pipewiresrc` (`gstreamer1.0-pipewire`); Flatpak usa runtime `org.freedesktop.Platform//24.08`.
+- Credenciais de assinatura Android são secrets de CI e não devem ser expostas.
 
 ### Infraestrutura de IA do Repositório
 

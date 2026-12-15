@@ -1,28 +1,50 @@
 # Contribuindo
 
-## Ambiente
+## Ambientes de desenvolvimento
 
-- Node.js **>= 20** (o CI usa Node 24), npm (workspaces) — apenas para `packages/shared` e `apps/signaling`.
-- Rust stable — cliente desktop nativo Windows/Linux (`rust/`).
-- Linux: libs de build `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `libglib2.0-dev`, `libasound2-dev`, `pkg-config`.
-- Trabalhe em uma branch ou `git worktree` própria por tarefa, nunca direto no checkout compartilhado de outras sessões.
+O projeto tem três frentes: sinalização TypeScript (`apps/signaling` e `packages/shared`), desktop/servidor Rust (`rust/`) e cliente Android (`android/`). Trabalhe em uma branch ou `git worktree` própria por tarefa.
+
+### TypeScript
+
+Requisitos: Node.js >= 20 e npm.
 
 ```bash
 npm ci
-npm run dev:signaling   # terminal 1
-cd rust && cargo run --locked -p salinha-desktop   # terminal 2
+npm run dev:signaling
+```
+
+### Rust
+
+Requisitos: Rust stable e Cargo. O build Linux precisa das dependências de sistema listadas em `.github/workflows/ci-rust.yml` (GStreamer, GLib, ALSA e `pkg-config`).
+
+```bash
+cd rust
+cargo fmt --check
+cargo clippy --workspace --all-targets --locked
+cargo test --workspace --locked
+```
+
+Para rodar o desktop: `cargo run --locked -p salinha-desktop` (em `rust/`). Pacotes Linux, após `cargo build --release --locked -p salinha-desktop`: `scripts/package-linux.sh --all` (AppImage e `.deb`) e `scripts/package-flatpak.sh` (requer `flatpak-builder`).
+
+### Android
+
+Requisitos: Java 17, Android SDK platform 35/build-tools 35.0.0 e Gradle 8.11.1.
+
+```bash
+cd android
+gradle testDebugUnitTest lintDebug assembleRelease --no-daemon
 ```
 
 ## Antes de abrir o PR
 
-Rode os gates na ordem do CI (todos devem passar):
+Rode os gates relevantes para os arquivos alterados. Para o workspace TypeScript, siga a ordem do CI:
 
 ```bash
-npm run version:check   # versões dos pacotes sincronizadas (fonte: package.json)
+npm run version:check
 npm run lint
-npm run format:check    # corrija com: npm run format
+npm run format:check
 npm run typecheck
-npm run test:coverage   # thresholds de cobertura por workspace
+npm run test:coverage
 npm run build
 
 cd rust
@@ -31,11 +53,14 @@ cargo clippy --workspace --all-targets --locked
 cargo test --workspace --locked
 ```
 
+Para alterações Rust, execute também os três comandos Cargo acima. Para Android, execute `gradle testDebugUnitTest lintDebug assembleRelease --no-daemon` em `android/`. O CI executa esses gates em workflows separados.
+
 ## Convenções
 
-- **Versão:** a fonte única é `package.json` da raiz. Para bumpar, altere só ela e rode `npm run version:sync` (sincroniza `packages/shared`, `apps/signaling`, `rust/Cargo.toml` e `android/version.properties`).
-- Tipos estritos (`strict: true`); evite `any` e asserts `!` sem necessidade.
-- Mudanças de protocolo em `packages/shared/src/protocol.ts`: mantenha limites de tamanho, backward-compat de parsing quando possível e teste os dois lados (cliente/servidor) em `protocol.test.ts`. O protocolo Rust correspondente fica em `rust/crates/salinha-protocol`.
-- Testes: comportamento observável (RED → GREEN para bugs); mocks apenas em fronteiras (WebSocket, RTCPeerConnection, processos externos).
-- Commits e PRs sem `Co-Authored-By` nem menção a IA.
+- **Versões**: a fonte única é `package.json`; execute `npm run version:sync` para propagar a versão aos pacotes npm, workspace Cargo e `android/version.properties`. `npm run version:check` verifica a sincronização.
+- Tipos TypeScript estritos; evite `any` e asserts `!` sem necessidade.
+- Mudanças de protocolo devem manter compatibilidade e limites de tamanho e atualizar os consumidores TS, Rust e Android quando aplicável.
+- Teste comportamento observável; para bugs, reproduza o problema antes da correção quando viável. Use mocks apenas nas fronteiras externas.
+- Não enfraqueça testes, lint ou cobertura para fazer o CI passar; justifique no PR se um teste ficou obsoleto por mudança de requisito.
+- Commits sem `Co-Authored-By` nem menção a IA.
 - Nunca commite `dist/`, `release/`, `release-linux/`, `rust/target/`, `.env` ou keystores.

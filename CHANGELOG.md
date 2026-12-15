@@ -2,13 +2,38 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## Em desenvolvimento
+
+- **Empacotamento e distribuição Linux**: o release passa a publicar **AppImage**, **.deb** e **Flatpak** (`scripts/package-linux.sh`, `scripts/package-flatpak.sh`, metadados em `packaging/linux` e `packaging/flatpak`), além de `SHA256SUMS`; `release.yml` e `release-android.yml` leem a versão da raiz (`package.json`) e o build Rust embute `VITE_SIGNALING_URL`/`VITE_ICE_SERVERS`.
+- **Updater no Linux**: seleciona o AppImage do release e, quando executado como AppImage, baixa, valida o SHA-256 e substitui o arquivo ao fechar; em `.deb`/Flatpak o aviso traz o link para baixar o pacote manualmente.
+- **Limitação conhecida**: a captura de áudio do sistema e por aplicativo no Linux (com exclusão de eco) permanece acompanhada em SAL-17; o recebimento de áudio remoto com volume/mudo por participante funciona no Linux.
+
 ## v0.8.5
 
-- **Cliente Rust no Linux com captura nativa de tela**: removido o cliente Electron (`apps/desktop`) e o desktop passa a ser nativo em Rust também no Linux. A captura de tela usa `xdg-desktop-portal` ScreenCast + PipeWire via GStreamer (`salinha-media`), com conversão de frames para RGBA e encerramento limpo do stream/portal.
-- **Empacotamento e distribuição Linux**: release passa a publicar **AppImage**, **.deb** e **Flatpak** (`scripts/package-linux.sh`, `scripts/package-flatpak.sh`, metadados em `packaging/linux` e `packaging/flatpak`), além de `SHA256SUMS`; `release.yml` e `release-android.yml` leem a versão da raiz (`package.json`).
-- **Updater no Linux**: verificação de novas versões seleciona o AppImage do release e, quando executado como AppImage, baixa, valida o SHA-256 e substitui o arquivo ao fechar; em `.deb`/Flatpak o aviso traz o link para baixar o pacote manualmente.
-- **Documentação**: `README.md` e `CONTRIBUTING.md` atualizados para instalação Linux (AppImage/.deb/Flatpak), dependências de runtime (portal + PipeWire/GStreamer), build/testes Rust e validação.
-- **Limitação conhecida**: a captura de áudio do sistema e por aplicativo no Linux (PipeWire/PulseAudio com exclusão de eco) permanece acompanhada em SAL-17; o recebimento de áudio remoto com volume/mudo por participante funciona no Linux.
+- **Cliente desktop Linux nativo em Rust**: adicionada captura de tela/janela via PipeWire ao cliente `salinha-desktop`, permitindo distribuir o mesmo cliente nativo Rust no Linux e Windows.
+- **Remoção do Electron**: removidos `apps/desktop` e os fluxos de build/distribuição Electron. O cliente atual de desktop é Rust para Windows e Linux; a captura de áudio do sistema no Linux ainda não está disponível (SAL-17).
+- **Build e release Rust**: CI Rust passou a validar também no Linux e o workflow de release prepara o binário desktop Linux junto ao Windows.
+- **Versões sincronizadas**: workspace npm, Cargo e Android atualizados para v0.8.5.
+
+## v0.8.4
+
+- **Atualizador do desktop Windows**: ocultada a janela de console do PowerShell iniciada pelo atualizador ao instalar uma versão baixada.
+- **Seleção de fontes no Linux**: correções no seletor de tela/janela para captura PipeWire, incluindo fluxos de captura que não estavam disponíveis corretamente em algumas sessões Wayland.
+
+## v0.8.3
+
+- **Release Android**: corrigida a preparação de assinatura do APK com keystore no workflow de release.
+- **Workspace Rust**: `Cargo.lock` sincronizado com a versão 0.8.3.
+
+## v0.8.2
+
+- **Release**: versão dos pacotes sincronizada para 0.8.2.
+
+## v0.8.1
+
+- **Aplicativo Android nativo**: adicionado cliente Kotlin/Compose para entrar e criar salas, transmitir a tela do dispositivo e assistir a participantes via WebRTC.
+- **CI e release Android**: incluídos testes/lint/build do APK e workflow próprio para publicar o APK Android nas releases.
+- **Build e versão**: incluído `android/version.properties` e sincronização da versão Android com os pacotes npm e crates Rust.
 
 ## v0.8.0
 
