@@ -20,12 +20,30 @@ import com.salinha.p2p.webrtc.MobileQualityPreset
 import com.salinha.p2p.webrtc.RemoteStreamUi
 import com.salinha.p2p.webrtc.WebRtcManager
 import com.salinha.p2p.webrtc.WebRtcSignalingBridge
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import org.webrtc.EglBase
+
+sealed interface RoomPasswordValidation {
+    data class Valid(val password: String?) : RoomPasswordValidation
+    data class Invalid(val message: String) : RoomPasswordValidation
+}
+
+fun validateRoomPassword(raw: String): RoomPasswordValidation {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return RoomPasswordValidation.Valid(null)
+    if (trimmed.length < ProtocolConstants.MIN_ROOM_PASSWORD_LENGTH ||
+        trimmed.length > ProtocolConstants.MAX_ROOM_PASSWORD_LENGTH
+    ) {
+        return RoomPasswordValidation.Invalid("Senha deve ter entre 4 e 64 caracteres.")
+    }
+    return RoomPasswordValidation.Valid(trimmed)
+}
 
 data class RoomUiState(
     val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
@@ -47,41 +65,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = LocalPrefsStore(application)
     private val signaling = SignalingClient(scope = viewModelScope)
 
-    private val rtcManager = WebRtcManager(
-        context = application,
-        signalingBridge = object : WebRtcSignalingBridge {
-            override fun sendOffer(
-                targetPeerId: String,
-                streamPeerId: String,
-                sdp: SessionDescriptionPayload,
-            ) {
-                signaling.send(ClientMessage.Offer(targetPeerId, streamPeerId, sdp))
-            }
+    private var rtcManager: WebRtcManager? = null
+    private var rtcStreamsJob: Job? = null
+    private var screenShareStartJob: Job? = null
 
-            override fun sendAnswer(
-                targetPeerId: String,
-                streamPeerId: String,
-                sdp: SessionDescriptionPayload,
-            ) {
-                signaling.send(ClientMessage.Answer(targetPeerId, streamPeerId, sdp))
-            }
-
-            override fun sendIceCandidate(
-                targetPeerId: String,
-                streamPeerId: String,
-                candidate: IceCandidatePayload,
-            ) {
-                signaling.send(ClientMessage.IceCandidate(targetPeerId, streamPeerId, candidate))
-            }
-        },
-    )
-
-    val eglBase get() = rtcManager.eglBase
+    val eglBase: EglBase? get() = rtcManager?.eglBase
 
     private val _roomCode = MutableStateFlow<String?>(null)
     private val _localPeerId = MutableStateFlow<String?>(null)
     private val _displayName = MutableStateFlow(prefs.getDisplayName())
     private val _peers = MutableStateFlow<List<PeerInfo>>(emptyList())
+    private val _remoteStreams = MutableStateFlow<Map<String, RemoteStreamUi>>(emptyMap())
     private val _hiddenIds = MutableStateFlow<Set<String>>(emptySet())
     private val _focusedId = MutableStateFlow<String?>(null)
     private val _isLocalStreaming = MutableStateFlow(false)
@@ -91,6 +85,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private val _signalingUrl = MutableStateFlow(prefs.getSignalingUrl())
 
     private var pendingAction: (() -> Unit)? = null
+    private var pendingRoomPassword: String? = null
 
     val uiState: StateFlow<RoomUiState> = combine(
         signaling.connectionState,
@@ -98,7 +93,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _localPeerId,
         _displayName,
         _peers,
-        rtcManager.remoteStreams,
+        _remoteStreams,
         _hiddenIds,
         _focusedId,
         _isLocalStreaming,
@@ -150,10 +145,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createRoom(displayNameInput: String, passwordInput: String) {
         val sanitizedName = ProtocolCodec.sanitizeDisplayName(displayNameInput)
-        val password = validatePasswordOrError(passwordInput) ?: return
+        val password = when (val check = validateRoomPassword(passwordInput)) {
+            is RoomPasswordValidation.Valid -> check.password
+            is RoomPasswordValidation.Invalid -> {
+                _error.value = check.message
+                return
+            }
+        }
         prefs.saveDisplayName(sanitizedName)
         _displayName.value = sanitizedName
         _error.value = null
+        pendingRoomPassword = password
 
         connectAndRun {
             signaling.send(
@@ -172,12 +174,18 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val sanitizedName = ProtocolCodec.sanitizeDisplayName(displayNameInput)
-        val password = validatePasswordOrError(passwordInput) ?: return
+        val password = when (val check = validateRoomPassword(passwordInput)) {
+            is RoomPasswordValidation.Valid -> check.password
+            is RoomPasswordValidation.Invalid -> {
+                _error.value = check.message
+                return
+            }
+        }
         prefs.saveDisplayName(sanitizedName)
         _displayName.value = sanitizedName
         _error.value = null
+        pendingRoomPassword = password
 
-        signaling.setActiveRoom(ActiveRoomSession(code, sanitizedName, password))
         connectAndRun {
             signaling.send(
                 ClientMessage.JoinRoom(
@@ -191,9 +199,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun leaveRoom() {
         stopScreenShare()
+        pendingAction = null
+        pendingRoomPassword = null
         signaling.send(ClientMessage.LeaveRoom)
         signaling.disconnect()
-        rtcManager.closeAllSessions()
+        rtcManager?.closeAllSessions()
+        _remoteStreams.value = emptyMap()
         _roomCode.value = null
         _localPeerId.value = null
         _peers.value = emptyList()
@@ -206,14 +217,14 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setStreamVolume(streamPeerId: String, volume: Float) {
-        rtcManager.setInboundVolume(streamPeerId, volume)
+        rtcManager?.setInboundVolume(streamPeerId, volume)
     }
 
     fun toggleHideStream(streamPeerId: String) {
         val current = _hiddenIds.value
         val nowHidden = streamPeerId !in current
         _hiddenIds.value = if (nowHidden) current + streamPeerId else current - streamPeerId
-        rtcManager.setInboundVideoEnabled(streamPeerId, !nowHidden)
+        rtcManager?.setInboundVideoEnabled(streamPeerId, !nowHidden)
         signaling.send(
             ClientMessage.ReceiverState(
                 targetPeerId = streamPeerId,
@@ -225,9 +236,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setBackgroundVideoPaused(paused: Boolean) {
         val hidden = _hiddenIds.value
-        rtcManager.remoteStreams.value.keys.forEach { streamPeerId ->
+        val manager = rtcManager ?: return
+        manager.remoteStreams.value.keys.forEach { streamPeerId ->
             if (streamPeerId !in hidden) {
-                rtcManager.setInboundVideoEnabled(streamPeerId, !paused)
+                manager.setInboundVideoEnabled(streamPeerId, !paused)
                 signaling.send(
                     ClientMessage.ReceiverState(
                         targetPeerId = streamPeerId,
@@ -245,53 +257,118 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startScreenShare(resultData: Intent, includeMicrophone: Boolean = false) {
         val myId = _localPeerId.value ?: return
-        ScreenShareService.start(getApplication())
-        _isLocalStreaming.value = true
-        signaling.send(ClientMessage.StreamState(isStreaming = true))
-        rtcManager.startScreenShare(
-            localPeerId = myId,
-            mediaProjectionResultData = resultData,
-            quality = _quality.value,
-            includeMicrophone = includeMicrophone,
-            targetPeerIds = _peers.value.map { it.peerId },
-            onProjectionStopped = {
-                viewModelScope.launch { stopScreenShare() }
-            },
-        )
+        val manager = ensureRtcManager() ?: return
+        screenShareStartJob?.cancel()
+        screenShareStartJob = viewModelScope.launch {
+            val serviceReady = ScreenShareService.startAndAwaitForeground(getApplication())
+            if (!serviceReady) {
+                _error.value = "Não foi possível iniciar o serviço de transmissão de tela."
+                return@launch
+            }
+            if (_localPeerId.value != myId) {
+                ScreenShareService.stop(getApplication())
+                return@launch
+            }
+            _isLocalStreaming.value = true
+            signaling.send(ClientMessage.StreamState(isStreaming = true))
+            manager.startScreenShare(
+                localPeerId = myId,
+                mediaProjectionResultData = resultData,
+                quality = _quality.value,
+                includeMicrophone = includeMicrophone,
+                targetPeerIds = _peers.value.map { it.peerId },
+                onProjectionStopped = {
+                    viewModelScope.launch { stopScreenShare() }
+                },
+                onError = { err ->
+                    viewModelScope.launch {
+                        _error.value =
+                            "Erro ao iniciar transmissão: ${err.message ?: err.javaClass.simpleName}"
+                        stopScreenShare()
+                    }
+                },
+            )
+        }
     }
 
     fun updateCaptureOrientation(width: Int, height: Int) {
         if (_isLocalStreaming.value) {
-            rtcManager.updateCaptureOrientation(width, height)
+            rtcManager?.updateCaptureOrientation(width, height)
         }
     }
 
     fun stopScreenShare() {
-        if (!_isLocalStreaming.value) return
+        val hadPendingStart = screenShareStartJob?.isActive == true
+        screenShareStartJob?.cancel()
+        screenShareStartJob = null
+        if (!_isLocalStreaming.value) {
+            if (hadPendingStart) {
+                ScreenShareService.stop(getApplication())
+            }
+            return
+        }
         _isLocalStreaming.value = false
-        rtcManager.stopScreenShare()
+        rtcManager?.stopScreenShare()
         ScreenShareService.stop(getApplication())
         signaling.send(ClientMessage.StreamState(isStreaming = false))
     }
 
     override fun onCleared() {
         super.onCleared()
+        screenShareStartJob?.cancel()
+        rtcStreamsJob?.cancel()
         ScreenShareService.onStopRequested = null
         ScreenShareService.stop(getApplication())
         signaling.disconnect()
-        rtcManager.dispose()
+        rtcManager?.dispose()
+        rtcManager = null
     }
 
-    private fun validatePasswordOrError(raw: String): String? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return null
-        if (trimmed.length < ProtocolConstants.MIN_ROOM_PASSWORD_LENGTH ||
-            trimmed.length > ProtocolConstants.MAX_ROOM_PASSWORD_LENGTH
-        ) {
-            _error.value = "Senha deve ter entre 4 e 64 caracteres."
-            return null
-        }
-        return trimmed
+    private fun ensureRtcManager(): WebRtcManager? {
+        rtcManager?.let { return it }
+        return runCatching {
+            WebRtcManager(
+                context = getApplication(),
+                signalingBridge = object : WebRtcSignalingBridge {
+                    override fun sendOffer(
+                        targetPeerId: String,
+                        streamPeerId: String,
+                        sdp: SessionDescriptionPayload,
+                    ) {
+                        signaling.send(ClientMessage.Offer(targetPeerId, streamPeerId, sdp))
+                    }
+
+                    override fun sendAnswer(
+                        targetPeerId: String,
+                        streamPeerId: String,
+                        sdp: SessionDescriptionPayload,
+                    ) {
+                        signaling.send(ClientMessage.Answer(targetPeerId, streamPeerId, sdp))
+                    }
+
+                    override fun sendIceCandidate(
+                        targetPeerId: String,
+                        streamPeerId: String,
+                        candidate: IceCandidatePayload,
+                    ) {
+                        signaling.send(
+                            ClientMessage.IceCandidate(targetPeerId, streamPeerId, candidate),
+                        )
+                    }
+                },
+            )
+        }.onSuccess { created ->
+            rtcManager = created
+            rtcStreamsJob?.cancel()
+            rtcStreamsJob = viewModelScope.launch {
+                created.remoteStreams.collect { streams ->
+                    _remoteStreams.value = streams
+                }
+            }
+        }.onFailure { err ->
+            _error.value =
+                "Falha ao inicializar vídeo/áudio (WebRTC): ${err.message ?: err.javaClass.simpleName}"
+        }.getOrNull()
     }
 
     private fun connectAndRun(action: () -> Unit) {
@@ -322,20 +399,27 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleServerMessage(msg: ServerMessage) {
         when (msg) {
             is ServerMessage.RoomCreated -> {
+                ensureRtcManager()
                 _roomCode.value = msg.roomCode
                 _localPeerId.value = msg.peerId
                 _peers.value = emptyList()
                 prefs.addRecentRoom(msg.roomCode)
                 _recentRooms.value = prefs.getRecentRooms()
-                signaling.setActiveRoom(ActiveRoomSession(msg.roomCode, msg.displayName, null))
+                signaling.setActiveRoom(
+                    ActiveRoomSession(msg.roomCode, msg.displayName, pendingRoomPassword),
+                )
             }
 
             is ServerMessage.RoomJoined -> {
+                ensureRtcManager()
                 _roomCode.value = msg.roomCode
                 _localPeerId.value = msg.peerId
                 _peers.value = msg.peers
                 prefs.addRecentRoom(msg.roomCode)
                 _recentRooms.value = prefs.getRecentRooms()
+                signaling.setActiveRoom(
+                    ActiveRoomSession(msg.roomCode, msg.displayName, pendingRoomPassword),
+                )
                 val firstStreamer = msg.peers.firstOrNull { it.isStreaming }?.peerId
                 if (_focusedId.value == null && firstStreamer != null) {
                     _focusedId.value = firstStreamer
@@ -345,14 +429,14 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             is ServerMessage.PeerJoined -> {
                 _peers.value = _peers.value.filterNot { it.peerId == msg.peer.peerId } + msg.peer
                 if (_isLocalStreaming.value) {
-                    rtcManager.addOutboundPeer(msg.peer.peerId)
+                    rtcManager?.addOutboundPeer(msg.peer.peerId)
                 }
             }
 
             is ServerMessage.PeerLeft -> {
                 _peers.value = _peers.value.filterNot { it.peerId == msg.peerId }
-                rtcManager.closeInbound(msg.peerId)
-                rtcManager.removeOutboundPeer(msg.peerId)
+                rtcManager?.closeInbound(msg.peerId)
+                rtcManager?.removeOutboundPeer(msg.peerId)
                 if (_focusedId.value == msg.peerId) {
                     _focusedId.value = _peers.value.firstOrNull { it.isStreaming }?.peerId
                 }
@@ -363,7 +447,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     if (it.peerId == msg.peerId) it.copy(isStreaming = msg.isStreaming) else it
                 }
                 if (!msg.isStreaming) {
-                    rtcManager.closeInbound(msg.peerId)
+                    rtcManager?.closeInbound(msg.peerId)
                     if (_focusedId.value == msg.peerId) {
                         _focusedId.value = _peers.value.firstOrNull { it.isStreaming }?.peerId
                     }
@@ -373,19 +457,23 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             is ServerMessage.ReceiverState -> {
-                rtcManager.handleReceiverState(msg.fromPeerId, msg.streamPeerId, msg.receiving)
+                rtcManager?.handleReceiverState(msg.fromPeerId, msg.streamPeerId, msg.receiving)
             }
 
             is ServerMessage.Offer -> {
-                rtcManager.handleOffer(msg.fromPeerId, msg.streamPeerId, msg.sdp)
+                ensureRtcManager()?.handleOffer(msg.fromPeerId, msg.streamPeerId, msg.sdp)
             }
 
             is ServerMessage.Answer -> {
-                rtcManager.handleAnswer(msg.fromPeerId, msg.streamPeerId, msg.sdp)
+                ensureRtcManager()?.handleAnswer(msg.fromPeerId, msg.streamPeerId, msg.sdp)
             }
 
             is ServerMessage.IceCandidate -> {
-                rtcManager.handleRemoteIceCandidate(msg.fromPeerId, msg.streamPeerId, msg.candidate)
+                ensureRtcManager()?.handleRemoteIceCandidate(
+                    msg.fromPeerId,
+                    msg.streamPeerId,
+                    msg.candidate,
+                )
             }
 
             is ServerMessage.Error -> {

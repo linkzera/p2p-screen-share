@@ -38,6 +38,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,7 +59,7 @@ import org.webrtc.EglBase
 @Composable
 fun RoomScreen(
     uiState: RoomUiState,
-    eglBase: EglBase,
+    eglBase: EglBase?,
     isFullscreen: Boolean,
     isInPipMode: Boolean,
     onToggleFullscreen: () -> Unit,
@@ -68,6 +69,7 @@ fun RoomScreen(
     onStartScreenShare: () -> Unit,
     onStopScreenShare: () -> Unit,
     onSelectQuality: (MobileQualityPreset) -> Unit,
+    onDismissError: () -> Unit = {},
     onLeaveRoom: () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
@@ -79,7 +81,7 @@ fun RoomScreen(
 
     if (isInPipMode) {
         Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-            if (focusedStream != null && !isFocusedHidden) {
+            if (focusedStream != null && !isFocusedHidden && eglBase != null) {
                 VideoSurfaceView(
                     videoTrack = focusedStream.videoTrack,
                     eglBase = eglBase,
@@ -91,7 +93,7 @@ fun RoomScreen(
         return
     }
 
-    if (isFullscreen && focusedStream != null) {
+    if (isFullscreen && focusedStream != null && eglBase != null) {
         Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
             VideoSurfaceView(
                 videoTrack = if (isFocusedHidden) null else focusedStream.videoTrack,
@@ -177,6 +179,32 @@ fun RoomScreen(
                 }
             }
 
+            uiState.errorMessage?.let { error ->
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.15f),
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = error,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onDismissError) {
+                            Text("OK")
+                        }
+                    }
+                }
+            }
+
             // Player principal
             if (focusedPeer != null && focusedPeer.isStreaming) {
                 Card(
@@ -195,11 +223,17 @@ fun RoomScreen(
                                     color = Color.White,
                                     modifier = Modifier.align(Alignment.Center),
                                 )
-                            } else {
+                            } else if (eglBase != null) {
                                 VideoSurfaceView(
                                     videoTrack = focusedStream?.videoTrack,
                                     eglBase = eglBase,
                                     modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                Text(
+                                    text = "Inicializando vídeo...",
+                                    color = Color.White,
+                                    modifier = Modifier.align(Alignment.Center),
                                 )
                             }
 

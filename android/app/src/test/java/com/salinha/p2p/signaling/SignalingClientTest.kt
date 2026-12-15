@@ -15,6 +15,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
 
 class SignalingClientTest {
     @Test
@@ -69,6 +70,50 @@ class SignalingClientTest {
             } as SignalingEvent.MessageReceived
             val created = msgEvent.message as ServerMessage.RoomCreated
             assertEquals("XYZ999", created.roomCode)
+            client.disconnect()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `SignalingClient does not auto-send join-room on initial connect`() = runBlocking {
+        val received = CopyOnWriteArrayList<String>()
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        received += text
+                        if (text.contains("\"join-room\"")) {
+                            webSocket.send(
+                                """{"type":"room-joined","roomCode":"ABC123","peerId":"p1","displayName":"Amigo","peers":[],"protocolVersion":1}""",
+                            )
+                        }
+                    }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(code, reason)
+                    }
+                },
+            ),
+        )
+        server.start()
+        try {
+            val client = SignalingClient()
+            client.setActiveRoom(ActiveRoomSession("ABC123", "Amigo", null))
+            val wsUrl = server.url("/").toString().replaceFirst("http://", "ws://")
+            client.connect(wsUrl)
+
+            withTimeout(5_000) {
+                client.events.first { it is SignalingEvent.Connected }
+            }
+            assertTrue(client.send(ClientMessage.JoinRoom(roomCode = "ABC123", displayName = "Amigo")))
+
+            withTimeout(5_000) {
+                client.events.first { it is SignalingEvent.MessageReceived }
+            }
+            assertEquals(1, received.count { it.contains("\"join-room\"") })
             client.disconnect()
         } finally {
             server.shutdown()
