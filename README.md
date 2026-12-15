@@ -29,9 +29,9 @@ Dependências de runtime (instale as equivalentes da sua distro):
 **AppImage (portátil, com atualização automática ao fechar):**
 
 ```bash
-curl -LO https://github.com/linkzera/salinha-p2p-releases/releases/latest/download/Salinha-P2P-0.8.5-linux-x86_64.AppImage
-chmod +x Salinha-P2P-0.8.5-linux-x86_64.AppImage
-./Salinha-P2P-0.8.5-linux-x86_64.AppImage
+curl -LO https://github.com/linkzera/salinha-p2p-releases/releases/latest/download/Salinha-P2P-0.8.6-linux-x86_64.AppImage
+chmod +x Salinha-P2P-0.8.6-linux-x86_64.AppImage
+./Salinha-P2P-0.8.6-linux-x86_64.AppImage
 ```
 
 O AppImage não embute bibliotecas do sistema e é compilado no Ubuntu 24.04 (glibc 2.39): em distros mais antigas (ex.: Debian 12, Ubuntu 22.04) use o Flatpak. Se o sistema não tiver FUSE, rode com `--appimage-extract-and-run`. O AppImage se atualiza sozinho quando iniciado pelo próprio runtime (variável `APPIMAGE` definida); em outros formatos o app mostra o aviso e o link para baixar o pacote novo.
@@ -39,7 +39,7 @@ O AppImage não embute bibliotecas do sistema e é compilado no Ubuntu 24.04 (gl
 **Debian/Ubuntu (.deb):**
 
 ```bash
-sudo apt install ./Salinha-P2P-0.8.5-linux-amd64.deb
+sudo apt install ./Salinha-P2P-0.8.6-linux-amd64.deb
 salinha-p2p
 ```
 
@@ -48,7 +48,7 @@ Atualize baixando o `.deb` mais recente (o app não sobrescreve arquivos do sist
 **Flatpak:**
 
 ```bash
-flatpak install --user ./Salinha-P2P-0.8.5-linux-x86_64.flatpak
+flatpak install --user ./Salinha-P2P-0.8.6-linux-x86_64.flatpak
 flatpak run com.salinha.p2p
 ```
 

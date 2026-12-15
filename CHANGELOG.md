@@ -2,7 +2,7 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
-## Em desenvolvimento
+## v0.8.6
 
 - **Empacotamento e distribuição Linux**: o release passa a publicar **AppImage**, **.deb** e **Flatpak** (`scripts/package-linux.sh`, `scripts/package-flatpak.sh`, metadados em `packaging/linux` e `packaging/flatpak`), além de `SHA256SUMS`; `release.yml` e `release-android.yml` leem a versão da raiz (`package.json`) e o build Rust embute `VITE_SIGNALING_URL`/`VITE_ICE_SERVERS`.
 - **Updater no Linux**: seleciona o AppImage do release e, quando executado como AppImage, baixa, valida o SHA-256 e substitui o arquivo ao fechar; em `.deb`/Flatpak o aviso traz o link para baixar o pacote manualmente.
