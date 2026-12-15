@@ -168,23 +168,21 @@ Fórmula operacional:
 ### Stack e Runtime
 
 - Monorepo com npm workspaces (`packages/*`, `apps/*`) e workspace Cargo (`rust/crates/*`); lockfiles: `package-lock.json` e `rust/Cargo.lock`.
-- Node.js >= 20 e npm; CI/release Node 24. TypeScript estrito, Electron 45.7.0, React 19, Vite 6, Vitest 5 e sinalização `ws` sobre `node:http`.
-- Rust edition 2021 com toolchain stable no CI; desktop nativo `eframe`/`egui`, WebRTC `str0m`, sinalização `axum`, mídia H.264/Opus.
-- Windows atual: desktop Rust portátil único; Linux: AppImage Electron; macOS: build Electron manual. Electron não é mais distribuído no Windows.
-- Áudio Linux via PipeWire/PulseAudio (`pw-record`/`parecord`/`pactl`/`pw-dump`/`pw-link`); Windows via WASAPI nativo Rust (`rust/crates/salinha-media`); macOS = fallback somente vídeo.
-- Versão sincronizada de `apps/desktop/package.json` para pacotes npm e `rust/Cargo.toml` (`npm run version:sync` / `version:check`).
+- Node.js >= 20 e npm; CI/release Node 24. TypeScript estrito e sinalização `ws` sobre `node:http`.
+- Rust edition 2021 com toolchain stable no CI; desktop nativo `eframe`/`egui`, WebRTC `str0m`, sinalização `axum`, mídia H.264/Opus. Clientes desktop Rust para Windows e Linux; aplicativo Android nativo Kotlin/Compose; não há cliente Electron/macOS atual.
+- Áudio Linux via PipeWire/PulseAudio (`pw-record`/`parecord`/`pactl`/`pw-dump`/`pw-link`); Windows via WASAPI nativo Rust (`rust/crates/salinha-media`).
+- Versão fonte em `package.json`, sincronizada com pacotes npm, `rust/Cargo.toml` e `android/version.properties` (`npm run version:sync` / `version:check`).
 
 ### Mapa do Repositório
 
 - `packages/shared/src/protocol.ts` e `rust/crates/salinha-protocol/src/lib.rs`: protocolo, `PROTOCOL_VERSION`, limites, mensagens e parsers/serialização; mudanças exigem paridade TS/Rust.
 - `apps/signaling/src/server.ts`: servidor TS com salas em memória, relay por `streamPeerId`, heartbeat, rate-limit, tetos e senha SHA-256; `src/index.ts`: entrypoint/shutdown.
 - `rust/crates/salinha-signaling/`: servidor Rust equivalente (`main.rs`, `lib.rs`, `handler.rs`, `state.rs`) usado pelo `Dockerfile`; testes em `tests/signaling_integration.rs`.
-- `apps/desktop/src/main/`: main Electron Linux/macOS (janela/IPC/display-media, validação, CSP/navegação, logger, updater e áudio Linux/fallback); `src/preload/index.ts`: única ponte `window.electronAPI`.
-- `apps/desktop/src/renderer/src/`: React, `hooks/useRoomSession.ts`, `webrtc/`, `audio/`, componentes e storage local; renderer CSP em `src/renderer/index.html`.
-- `rust/crates/salinha-desktop/src/`: app nativo (`main.rs`, `app/`, `session/`, `config.rs`, `diagnostics.rs`, `peer_audio.rs`, `theme.rs`, `update.rs`); `salinha-rtc`: sinalização/STUN/TURN/peers; `salinha-media`: captura, codecs, áudio e `excluded_apps.rs`.
+- `rust/crates/salinha-desktop/src/`: app nativo (`main.rs`, `app/`, `session/`, `config.rs`, `diagnostics.rs`, `peer_audio.rs`, `theme.rs`, `update.rs`); `salinha-rtc`: sinalização/STUN/TURN/peers; `salinha-media`: captura Windows/Linux, codecs, áudio e `excluded_apps.rs`.
+- `android/`: cliente Kotlin/Compose, captura MediaProjection, WebRTC, sinalização, preferências e testes unitários.
 - Testes TS colocalizados como `*.test.ts(x)`; testes Rust unitários nos módulos e integração adicional em `salinha-rtc/tests/rtc_loopback.rs`.
 - `scripts/`: sync de versão e notas de release; releases em `linkzera/salinha-p2p-releases`.
-- CI: `.github/workflows/ci.yml` (npm), `ci-rust.yml` (Cargo) e `release.yml` (gates + Windows Rust + Linux Electron).
+- CI: `.github/workflows/ci.yml` (npm), `ci-rust.yml` (Cargo em Windows/Linux), `ci-android.yml` (Gradle) e `release.yml` (desktop Rust); `release-android.yml` publica o APK.
 
 ### Comandos Oficiais de Validação
 
@@ -209,9 +207,9 @@ Fórmula operacional:
     2. `cargo clippy --workspace --all-targets --release --locked`.
     3. `cargo test --workspace --release --locked`.
   - Execute o conjunto npm, Rust ou ambos conforme os arquivos/contratos afetados; os comandos acima são os definidos nos manifests/workflows, não uma afirmação de execução local permanente.
-- **Crítica (protocolo, signaling, RTC, IPC, CSP, auth, dependências ou release):**
-  - Gates Padrão aplicáveis + regressão ampliada, compatibilidade TS/Rust (`PROTOCOL_VERSION`, limites/parsers nos dois lados), CSP `renderer/index.html` ↔ `navigation.ts` e revisão independente (no Antigravity CLI via `define_subagent` com `EnableWriteTools: false` + `invoke_subagent` em `pro` seguindo o contrato de `.opencode/agents/reviewer.md`; no OpenCode via `.opencode/agents/reviewer.md`).
-  - Release Rust Windows: `cargo build --release --locked -p salinha-desktop` em `rust/`; Electron: `npm run dist:linux` ou `dist:mac`; tags exigem `VITE_SIGNALING_URL`.
+- **Crítica (protocolo, signaling, RTC, autenticação, dependências ou release):**
+  - Gates Padrão aplicáveis + regressão ampliada, compatibilidade de protocolo TS/Rust/Android (`PROTOCOL_VERSION`, limites/parsers) e revisão independente conforme `.opencode/agents/reviewer.md` quando suportada pelo ambiente.
+  - Release desktop: `cargo build --release --locked -p salinha-desktop` em `rust/`; Android: `gradle assembleRelease --no-daemon` em `android/`; releases exigem `VITE_SIGNALING_URL`.
 
 ### Arquitetura, Contratos e Regras de Negócio
 
@@ -220,18 +218,16 @@ Fórmula operacional:
 - Sinalização nunca confia no cliente: validar sala/senha/`streamPeerId` em todo relay e conter exceções dos handlers sem derrubar o processo.
 - Ocultar um tile desabilita tracks locais e envia `receiver-state` para o transmissor pausar o sender de vídeo; preservar os dois lados em TS e Rust.
 - Exclusão de eco (Discord/Vesktop/Salinha) fica nos módulos `excludedApps`/`excluded_apps`; nunca inspecionar títulos de mídia para excluir.
-- IPC Electron: payloads validados em `ipcValidation.ts` e sender conferido no main; renderer nunca recebe `ipcRenderer` cru.
 - Sem banco de dados ou migrações; histórico/preferências ficam no cliente. `GET /healthz` é o healthcheck da sinalização.
 
 ### Segurança, Dados Sensíveis e Limites Operacionais
 
-- Renderer Electron: `contextIsolation`, `sandbox: true`, `nodeIntegration: false`, CSP sincronizada com `navigation.ts`, navegação/window-open negados por padrão.
 - Nunca logar senhas, tokens, credenciais TURN ou SDP completo; diagnóstico copiável não inclui senha. Releases desktop são **sem assinatura de código**.
 - Servidor público deve usar `wss://`; preservar `maxPayload`/rate-limit/tetos. TURN Rust: `turn:` UDP/IPv4 e `turns:` TLS/TCP (IPv4+IPv6) com MD5 ou MESSAGE-INTEGRITY-SHA256 negociado (RFC 8489), sem downgrade; candidatos ICE dual-stack (host/srflx IPv4+IPv6), relay UDP somente IPv4.
 - Não commitar `dist/`, `release/`, `rust/target/` ou `.env` (ignorados); nunca ler/expor valores de variáveis secretas.
 - Build/runtime desktop: `VITE_SIGNALING_URL` (URL padrão, obrigatória em tags `v*`), `SALINHA_SIGNALING_URL` (override Rust em runtime), `VITE_ICE_SERVERS` e `SALINHA_ICE_SERVERS` (JSON ICE/TURN).
 - Sinalização: `PORT`, `HOST`, `TRUST_PROXY=1` somente atrás de proxy confiável; `RUST_LOG` controla logs Rust no Docker/runtime.
-- Linux/CI/release: `SALINHA_DISABLE_HW_ACCEL=1` desativa VA-API, `CSC_IDENTITY_AUTO_DISCOVERY=false` no CI e `RELEASES_REPO_TOKEN` publica releases via Actions.
+- CI/release: `RELEASES_REPO_TOKEN` publica releases via Actions; credenciais de assinatura Android são secrets e não devem ser expostas.
 
 ### Infraestrutura de IA do Repositório
 
