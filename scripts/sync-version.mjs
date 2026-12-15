@@ -28,9 +28,7 @@ for (const relPath of SYNC_TARGETS) {
   const pkg = readJson(relPath);
   if (pkg.version === version) continue;
   if (checkOnly) {
-    console.error(
-      `[sync-version] ${relPath}: version=${pkg.version} != ${version} (${ROOT_PKG})`,
-    );
+    console.error(`[sync-version] ${relPath}: version=${pkg.version} != ${version} (${ROOT_PKG})`);
     process.exitCode = 1;
   } else {
     pkg.version = version;
