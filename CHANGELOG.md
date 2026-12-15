@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.8.7
+
+- **Transmissão de câmera no Android**: permite transmitir com a câmera frontal ou traseira e alternar entre elas durante a live.
+- **Áudio do sistema no Linux**: captura áudio do sistema e por aplicativo com exclusão de eco via PipeWire/PulseAudio.
+- **Estabilidade do Android**: melhora reconexão de sala e ICE, inicialização WebRTC, orientação da captura de tela, PiP e permissões do microfone.
+- **Documentação**: adiciona checklist de validação em aparelho Android físico.
+
 ## v0.8.6
 
 - **Empacotamento e distribuição Linux**: o release passa a publicar **AppImage**, **.deb** e **Flatpak** (`scripts/package-linux.sh`, `scripts/package-flatpak.sh`, metadados em `packaging/linux` e `packaging/flatpak`), além de `SHA256SUMS`; `release.yml` e `release-android.yml` leem a versão da raiz (`package.json`) e o build Rust embute `VITE_SIGNALING_URL`/`VITE_ICE_SERVERS`.
