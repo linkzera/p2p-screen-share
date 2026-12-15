@@ -141,7 +141,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: Salinha P2P <noreply@users.noreply.github.com>
 Installed-Size: ${installed_size}
-Depends: libc6, libgcc-s1, libstdc++6, libasound2t64 | libasound2, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, gstreamer1.0-pipewire, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libgl1, libegl1, libvulkan1, xdg-desktop-portal
+Depends: libc6, libgcc-s1, libstdc++6, libasound2t64 | libasound2, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, gstreamer1.0-plugins-base, gstreamer1.0-pipewire, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libgl1, libegl1, libvulkan1, xdg-desktop-portal
 Recommends: xdg-desktop-portal-gtk | xdg-desktop-portal-kde | xdg-desktop-portal-hyprland
 Description: Salinha P2P - transmissao de tela e audio P2P
  Cliente desktop nativo em Rust para transmissao de tela e audio via WebRTC,

@@ -236,6 +236,8 @@ impl SystemAudioCapture {
         }
         #[cfg(target_os = "windows")]
         {
+            use crate::audio_codec::OPUS_FRAME_SAMPLES;
+
             let host = cpal::default_host();
             let device = host.default_output_device().ok_or_else(|| {
                 MediaError::AudioIo("Nenhum dispositivo de saída para loopback".into())

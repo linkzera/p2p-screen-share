@@ -77,6 +77,7 @@ flatpak-builder \
   --user \
   --disable-rofiles-fuse \
   --force-clean \
+  --default-branch=stable \
   --repo "${WORK_DIR}/repo" \
   "${WORK_DIR}/build" \
   "${WORK_DIR}/com.salinha.p2p.yml"

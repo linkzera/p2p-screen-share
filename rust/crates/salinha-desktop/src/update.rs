@@ -233,7 +233,7 @@ fn auto_install_supported() -> bool {
 
 #[cfg(target_os = "linux")]
 fn auto_install_supported() -> bool {
-    appimage_path().is_some()
+    appimage_path().is_some_and(|path| path.is_file())
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -339,7 +339,7 @@ fn install_downloaded_update(notice: &UpdateNotice, bytes: Vec<u8>) -> Result<()
 
 #[cfg(target_os = "linux")]
 fn install_downloaded_update(notice: &UpdateNotice, bytes: Vec<u8>) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::OpenOptionsExt;
 
     let target = appimage_path().ok_or_else(|| {
         "A atualização automática está disponível apenas para o AppImage; baixe o pacote manualmente."
@@ -351,12 +351,22 @@ fn install_downloaded_update(notice: &UpdateNotice, bytes: Vec<u8>) -> Result<()
     let parent = target
         .parent()
         .ok_or_else(|| "Não foi possível localizar a pasta do aplicativo.".to_owned())?;
-    let staged = parent.join(format!(".salinha-p2p-update-{}.AppImage", notice.version));
-    std::fs::write(&staged, &bytes)
-        .map_err(|_| "Sem permissão para preparar a atualização nesta pasta.".to_owned())?;
-    if std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).is_err() {
+    let staged = parent.join(format!(
+        ".salinha-p2p-update-{}-{}.AppImage",
+        notice.version,
+        std::process::id()
+    ));
+    // create_new (O_EXCL) não segue symlinks nem reaproveita arquivo pré-criado
+    // por outro usuário em pastas compartilhadas.
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&staged)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes));
+    if written.is_err() {
         let _ = std::fs::remove_file(&staged);
-        return Err("Não foi possível preparar o arquivo de atualização.".to_owned());
+        return Err("Sem permissão para preparar a atualização nesta pasta.".to_owned());
     }
 
     // Diretório privado (0700) em vez de arquivo de nome previsível em /tmp:
