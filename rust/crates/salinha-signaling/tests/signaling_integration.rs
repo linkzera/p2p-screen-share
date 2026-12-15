@@ -9,6 +9,7 @@ use salinha_protocol::{
 use salinha_signaling::{start_server, RateLimitConfig, SignalingConfig, SignalingServer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
@@ -25,6 +26,19 @@ async fn connect_ws(port: u16) -> WsClient {
     let url = format!("ws://127.0.0.1:{port}");
     let (ws, _) = connect_async(url).await.expect("connect ws");
     ws
+}
+
+async fn connect_ws_with_forwarded_for(
+    port: u16,
+    forwarded_for: &str,
+) -> Result<WsClient, tokio_tungstenite::tungstenite::Error> {
+    let url = format!("ws://127.0.0.1:{port}");
+    let mut request = url.into_client_request()?;
+    request.headers_mut().insert(
+        "x-forwarded-for",
+        forwarded_for.parse().expect("valid header value"),
+    );
+    connect_async(request).await.map(|(ws, _)| ws)
 }
 
 async fn send_client(ws: &mut WsClient, msg: &ClientMessage) {
@@ -523,6 +537,81 @@ async fn unsupported_protocol_and_rate_limiting() {
         next,
         None | Some(Ok(WsMessage::Close(_))) | Some(Err(_))
     ));
+
+    srv.close().await.expect("close server");
+}
+
+#[tokio::test]
+async fn connection_limits_use_forwarded_ip_only_when_trust_proxy_is_enabled() {
+    let trusted = spawn_test_server(SignalingConfig {
+        max_connections_per_ip: 1,
+        trust_proxy: true,
+        ..Default::default()
+    })
+    .await;
+
+    let first = connect_ws_with_forwarded_for(trusted.port(), "203.0.113.1")
+        .await
+        .expect("first forwarded IP should connect");
+    let same_ip = connect_ws_with_forwarded_for(trusted.port(), "203.0.113.1").await;
+    assert!(matches!(
+        same_ip,
+        Err(tokio_tungstenite::tungstenite::Error::Http(response))
+            if response.status().as_u16() == 429
+    ));
+    let different_ip = connect_ws_with_forwarded_for(trusted.port(), "203.0.113.2").await;
+    assert!(
+        different_ip.is_ok(),
+        "different forwarded IP should connect"
+    );
+    drop((first, different_ip));
+    trusted.close().await.expect("close trusted server");
+
+    let untrusted = spawn_test_server(SignalingConfig {
+        max_connections_per_ip: 1,
+        trust_proxy: false,
+        ..Default::default()
+    })
+    .await;
+    let first = connect_ws_with_forwarded_for(untrusted.port(), "203.0.113.1")
+        .await
+        .expect("first connection should connect");
+    let other_forwarded_ip = connect_ws_with_forwarded_for(untrusted.port(), "203.0.113.2").await;
+    assert!(matches!(
+        other_forwarded_ip,
+        Err(tokio_tungstenite::tungstenite::Error::Http(response))
+            if response.status().as_u16() == 429
+    ));
+    drop(first);
+    untrusted.close().await.expect("close untrusted server");
+}
+
+#[tokio::test]
+async fn join_attempts_are_limited_per_ip() {
+    let srv = spawn_test_server(SignalingConfig {
+        join_attempts_per_minute: 1,
+        ..Default::default()
+    })
+    .await;
+    let mut client = connect_ws(srv.port()).await;
+
+    let join = |room_code: &str| ClientMessage::JoinRoom {
+        room_code: room_code.into(),
+        display_name: None,
+        password: None,
+        protocol_version: Some(PROTOCOL_VERSION),
+    };
+    send_client(&mut client, &join("SALA1")).await;
+    assert!(matches!(
+        recv_server(&mut client).await,
+        ServerMessage::RoomJoined { .. }
+    ));
+
+    send_client(&mut client, &join("SALA2")).await;
+    match recv_server(&mut client).await {
+        ServerMessage::Error { code, .. } => assert_eq!(code, "RATE_LIMITED"),
+        other => panic!("expected RATE_LIMITED, got {other:?}"),
+    }
 
     srv.close().await.expect("close server");
 }

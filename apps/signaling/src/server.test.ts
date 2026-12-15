@@ -644,6 +644,39 @@ describe('signaling server', () => {
     await expect(connectWithForwardedFor('203.0.113.2')).resolves.toBeInstanceOf(WebSocket);
   });
 
+  it('ignores X-Forwarded-For for connection limits when trustProxy is off', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1', { maxConnectionsPerIp: 1 });
+    handles.push(srv);
+
+    const connectWithForwardedFor = (ip: string): Promise<WebSocket> =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${srv.port}`, {
+          headers: { 'x-forwarded-for': ip },
+        });
+        sockets.push(ws);
+        ws.once('open', () => resolve(ws));
+        ws.once('error', reject);
+      });
+
+    await connectWithForwardedFor('203.0.113.1');
+    await expect(connectWithForwardedFor('203.0.113.2')).rejects.toThrow();
+  });
+
+  it('limits room join attempts per IP', async () => {
+    const srv = await createSignalingServer(0, '127.0.0.1', { joinAttemptsPerMinute: 1 });
+    handles.push(srv);
+
+    const client = await connectClient(srv.port);
+    sockets.push(client);
+    const firstJoin = nextMessage(client);
+    client.send(JSON.stringify({ type: 'join-room', roomCode: 'SALA1' }));
+    expect((await firstJoin).type).toBe('room-joined');
+
+    const secondJoin = nextMessage(client);
+    client.send(JSON.stringify({ type: 'join-room', roomCode: 'SALA2' }));
+    expect(await secondJoin).toMatchObject({ type: 'error', code: 'RATE_LIMITED' });
+  });
+
   it('blocks rejoining a room code ended by explicit leave-room until the TTL expires', async () => {
     const srv = await createSignalingServer(0, '127.0.0.1', { endedRoomTtlMs: 500 });
     handles.push(srv);
