@@ -3,14 +3,7 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: [
-      '**/node_modules/**',
-      '**/dist/**',
-      '**/dist-electron/**',
-      '**/release/**',
-      '**/coverage/**',
-      '**/bin/**',
-    ],
+    ignores: ['**/node_modules/**', '**/dist/**', '**/release/**', '**/coverage/**', '**/bin/**'],
   },
   {
     files: ['**/*.{ts,tsx}'],

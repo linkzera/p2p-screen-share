@@ -32,6 +32,13 @@ pub fn supports_app_audio_isolation() -> bool {
     false
 }
 
+/// `true` quando a captura de áudio do sistema (loopback/monitor) está
+/// implementada na plataforma. No Linux a captura via PipeWire/PulseAudio
+/// (SAL-17) ainda não está disponível; não cai em microfone por engano.
+pub fn supports_system_audio() -> bool {
+    cfg!(target_os = "windows")
+}
+
 /// Lists desktop applications and active audio sessions available for isolated capture.
 pub fn list_audio_apps() -> Vec<AppAudioSource> {
     #[cfg(target_os = "windows")]
@@ -73,7 +80,10 @@ impl AudioCapture {
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
-                    SystemAudioCapture::start(frame_tx).map(Self::System)
+                    let _ = frame_tx;
+                    Err(MediaError::UnsupportedPlatform(
+                        "Captura de áudio do sistema não é suportada nesta plataforma".into(),
+                    ))
                 }
             }
             AudioCaptureMode::App(0) => Err(MediaError::AudioIo(

@@ -168,21 +168,24 @@ Fórmula operacional:
 ### Stack e Runtime
 
 - Monorepo com npm workspaces (`packages/*`, `apps/*`) e workspace Cargo (`rust/crates/*`); lockfiles: `package-lock.json` e `rust/Cargo.lock`.
-- Node.js >= 20 e npm; CI/release Node 24. TypeScript estrito e sinalização `ws` sobre `node:http`.
-- Rust edition 2021 com toolchain stable no CI; desktop nativo `eframe`/`egui`, WebRTC `str0m`, sinalização `axum`, mídia H.264/Opus. Clientes desktop Rust para Windows e Linux; aplicativo Android nativo Kotlin/Compose; não há cliente Electron/macOS atual.
-- Áudio Linux via PipeWire/PulseAudio (`pw-record`/`parecord`/`pactl`/`pw-dump`/`pw-link`); Windows via WASAPI nativo Rust (`rust/crates/salinha-media`).
-- Versão fonte em `package.json`, sincronizada com pacotes npm, `rust/Cargo.toml` e `android/version.properties` (`npm run version:sync` / `version:check`).
+- Node.js >= 20 e npm; CI/release Node 24. TypeScript estrito, Vitest 5 e sinalização `ws` sobre `node:http`.
+- Rust edition 2021 com toolchain stable no CI; desktop nativo `eframe`/`egui` (Linux e Windows), WebRTC `str0m`, sinalização `axum`, mídia H.264/Opus, captura de tela Linux via `ashpd` + GStreamer/PipeWire; aplicativo Android nativo Kotlin/Compose em `android/`.
+- Desktop distribuído: executável portátil único no Windows; **AppImage, .deb e Flatpak** no Linux; Android via APK. O cliente Electron foi removido do repositório (v0.8.5).
+- Áudio: Windows via WASAPI nativo Rust (`rust/crates/salinha-media`), inclusive por aplicativo e exclusão de eco; Linux recebe áudio remoto com volume/mudo por peer, mas a captura de áudio do sistema/por app está pendente em SAL-17.
+- Versão sincronizada a partir de `package.json` (raiz) para pacotes npm, `rust/Cargo.toml` e `android/version.properties` (`npm run version:sync` / `version:check`).
 
 ### Mapa do Repositório
 
 - `packages/shared/src/protocol.ts` e `rust/crates/salinha-protocol/src/lib.rs`: protocolo, `PROTOCOL_VERSION`, limites, mensagens e parsers/serialização; mudanças exigem paridade TS/Rust.
 - `apps/signaling/src/server.ts`: servidor TS com salas em memória, relay por `streamPeerId`, heartbeat, rate-limit, tetos e senha SHA-256; `src/index.ts`: entrypoint/shutdown.
 - `rust/crates/salinha-signaling/`: servidor Rust equivalente (`main.rs`, `lib.rs`, `handler.rs`, `state.rs`) usado pelo `Dockerfile`; testes em `tests/signaling_integration.rs`.
-- `rust/crates/salinha-desktop/src/`: app nativo (`main.rs`, `app/`, `session/`, `config.rs`, `diagnostics.rs`, `peer_audio.rs`, `theme.rs`, `update.rs`); `salinha-rtc`: sinalização/STUN/TURN/peers; `salinha-media`: captura Windows/Linux, codecs, áudio e `excluded_apps.rs`.
-- `android/`: cliente Kotlin/Compose, captura MediaProjection, WebRTC, sinalização, preferências e testes unitários.
+- `rust/crates/salinha-desktop/src/`: app nativo (`main.rs`, `app/`, `session/`, `config.rs`, `diagnostics.rs`, `peer_audio.rs`, `theme.rs`, `update.rs`), com updater Windows (executável portátil) e Linux (AppImage self-update; `.deb`/Flatpak manual).
+- `rust/crates/salinha-rtc/`: sinalização/STUN/TURN/peers; `salinha-media`: captura Linux (`capture/linux.rs`: portal ScreenCast + PipeWire/GStreamer), captura Windows, codecs, áudio e `excluded_apps.rs`.
+- `packaging/linux/`: desktop entry, metainfo AppStream, ícone SVG/PNG; `packaging/flatpak/com.salinha.p2p.yml`: manifesto Flatpak. `scripts/package-linux.sh` gera AppImage/.deb e `scripts/package-flatpak.sh` gera o bundle Flatpak.
 - Testes TS colocalizados como `*.test.ts(x)`; testes Rust unitários nos módulos e integração adicional em `salinha-rtc/tests/rtc_loopback.rs`.
-- `scripts/`: sync de versão e notas de release; releases em `linkzera/salinha-p2p-releases`.
-- CI: `.github/workflows/ci.yml` (npm), `ci-rust.yml` (Cargo em Windows/Linux), `ci-android.yml` (Gradle) e `release.yml` (desktop Rust); `release-android.yml` publica o APK.
+- `scripts/`: sync de versão, notas de release e empacotamento Linux; releases em `linkzera/salinha-p2p-releases`.
+- `android/`: cliente Kotlin/Compose, captura MediaProjection, WebRTC, sinalização, preferências e testes unitários.
+- CI: `.github/workflows/ci.yml` (npm), `ci-rust.yml` (Cargo em Windows/Linux), `ci-android.yml` (Gradle) e `release.yml` (gates + Windows Rust + Linux Rust com AppImage/.deb/Flatpak + Android); `release-android.yml` publica o APK.
 
 ### Comandos Oficiais de Validação
 
@@ -207,9 +210,9 @@ Fórmula operacional:
     2. `cargo clippy --workspace --all-targets --release --locked`.
     3. `cargo test --workspace --release --locked`.
   - Execute o conjunto npm, Rust ou ambos conforme os arquivos/contratos afetados; os comandos acima são os definidos nos manifests/workflows, não uma afirmação de execução local permanente.
-- **Crítica (protocolo, signaling, RTC, autenticação, dependências ou release):**
-  - Gates Padrão aplicáveis + regressão ampliada, compatibilidade de protocolo TS/Rust/Android (`PROTOCOL_VERSION`, limites/parsers) e revisão independente conforme `.opencode/agents/reviewer.md` quando suportada pelo ambiente.
-  - Release desktop: `cargo build --release --locked -p salinha-desktop` em `rust/`; Android: `gradle assembleRelease --no-daemon` em `android/`; releases exigem `VITE_SIGNALING_URL`.
+- **Crítica (protocolo, signaling, RTC, captura/portal, auth, dependências ou release):**
+  - Gates Padrão aplicáveis + regressão ampliada, compatibilidade TS/Rust/Android (`PROTOCOL_VERSION`, limites/parsers nos três lados) e revisão independente (no Antigravity CLI via `define_subagent` com `EnableWriteTools: false` + `invoke_subagent` em `pro` seguindo o contrato de `.opencode/agents/reviewer.md`; no OpenCode via `.opencode/agents/reviewer.md`).
+  - Release desktop Rust: `cargo build --release --locked -p salinha-desktop` em `rust/`; empacotamento Linux: `scripts/package-linux.sh --all` e `scripts/package-flatpak.sh`; Android: `gradle assembleRelease --no-daemon` em `android/`; tags exigem `VITE_SIGNALING_URL`.
 
 ### Arquitetura, Contratos e Regras de Negócio
 
@@ -224,10 +227,11 @@ Fórmula operacional:
 
 - Nunca logar senhas, tokens, credenciais TURN ou SDP completo; diagnóstico copiável não inclui senha. Releases desktop são **sem assinatura de código**.
 - Servidor público deve usar `wss://`; preservar `maxPayload`/rate-limit/tetos. TURN Rust: `turn:` UDP/IPv4 e `turns:` TLS/TCP (IPv4+IPv6) com MD5 ou MESSAGE-INTEGRITY-SHA256 negociado (RFC 8489), sem downgrade; candidatos ICE dual-stack (host/srflx IPv4+IPv6), relay UDP somente IPv4.
-- Não commitar `dist/`, `release/`, `rust/target/` ou `.env` (ignorados); nunca ler/expor valores de variáveis secretas.
+- Não commitar `dist/`, `release/`, `release-linux/`, `rust/target/` ou `.env` (ignorados); nunca ler/expor valores de variáveis secretas.
 - Build/runtime desktop: `VITE_SIGNALING_URL` (URL padrão, obrigatória em tags `v*`), `SALINHA_SIGNALING_URL` (override Rust em runtime), `VITE_ICE_SERVERS` e `SALINHA_ICE_SERVERS` (JSON ICE/TURN).
 - Sinalização: `PORT`, `HOST`, `TRUST_PROXY=1` somente atrás de proxy confiável; `RUST_LOG` controla logs Rust no Docker/runtime.
-- CI/release: `RELEASES_REPO_TOKEN` publica releases via Actions; credenciais de assinatura Android são secrets e não devem ser expostas.
+- Desktop/CI/release: `SALINHA_DISABLE_HW_ACCEL=1` desativa aceleração de vídeo por hardware (Media Foundation no Windows; no Linux o encoder usa OpenH264); `RELEASES_REPO_TOKEN` publica releases via Actions; captura de tela Linux requer `xdg-desktop-portal` e o plugin GStreamer `pipewiresrc` (`gstreamer1.0-pipewire`); Flatpak usa runtime `org.freedesktop.Platform//25.08`.
+- Credenciais de assinatura Android são secrets de CI e não devem ser expostas.
 
 ### Infraestrutura de IA do Repositório
 

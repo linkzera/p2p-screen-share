@@ -52,7 +52,7 @@ if (fs.existsSync(rustTomlPath)) {
   if (currentRustVersion !== version) {
     if (checkOnly) {
       console.error(
-        `[sync-version] ${RUST_WORKSPACE_TOML}: version=${currentRustVersion} != ${version} (${DESKTOP_PKG})`,
+        `[sync-version] ${RUST_WORKSPACE_TOML}: version=${currentRustVersion} != ${version} (${ROOT_PKG})`,
       );
       process.exitCode = 1;
     } else {

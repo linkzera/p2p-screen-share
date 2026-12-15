@@ -10,8 +10,7 @@
 
 - [ ] `packages/shared` (protocolo / validadores)
 - [ ] `apps/signaling`
-- [ ] `apps/desktop` (Linux / macOS)
-- [ ] `rust/` (Windows)
+- [ ] `rust/` (Desktop Linux/Windows)
 - [ ] `android/`
 - [ ] Documentação atualizada (`README.md`, `CHANGELOG.md`, etc., se aplicável)
 

@@ -4,7 +4,7 @@ Aplicativo de código aberto para compartilhar tela e áudio em salas ponto a po
 
 ## Arquitetura
 
-- `rust/crates/salinha-desktop`: cliente desktop nativo Rust para Windows e Linux, com interface egui, captura de tela/janela e mídia WebRTC. No Linux, a captura usa PipeWire; no Windows, usa Windows Graphics Capture e WASAPI. O executável Windows é portátil e não tem assinatura de código.
+- `rust/crates/salinha-desktop`: cliente desktop nativo Rust para Windows e Linux, com interface egui, captura de tela/janela e mídia WebRTC. No Linux, a captura de tela usa o XDG Desktop Portal ScreenCast + PipeWire (GStreamer); no Windows, usa Windows Graphics Capture e WASAPI. O executável Windows é portátil e não tem assinatura de código.
 - `android/`: aplicativo Android nativo (Kotlin/Compose), para assistir e transmitir usando captura de tela do Android. O APK oficial é publicado separadamente nas releases.
 - `rust/crates/salinha-signaling`: servidor WebSocket Rust, usado pelo `Dockerfile`.
 - `apps/signaling` e `packages/shared`: servidor de sinalização TypeScript e protocolo/validadores compartilhados.
@@ -12,12 +12,67 @@ Aplicativo de código aberto para compartilhar tela e áudio em salas ponto a po
 
 O servidor de sinalização encaminha mensagens para estabelecer as conexões. A mídia é transmitida diretamente entre participantes via WebRTC sempre que a rede permite. As salas ficam em memória no servidor e são apagadas quando ele reinicia.
 
+## Download e instalação
+
+Os artefatos ficam em [linkzera/salinha-p2p-releases](https://github.com/linkzera/salinha-p2p-releases/releases/latest). Todos os executáveis são **sem assinatura de código**.
+
+### Linux
+
+O release publica três formatos: **AppImage**, **.deb** e **Flatpak** (x86_64).
+
+Dependências de runtime (instale as equivalentes da sua distro):
+
+- `xdg-desktop-portal` com backend da sessão (GTK/KDE/Hyprland) para o diálogo de captura de tela.
+- PipeWire e o plugin GStreamer `pipewiresrc` (`gstreamer1.0-pipewire` no Debian/Ubuntu; `gst-plugin-pipewire` no Fedora/Arch) + `gstreamer1.0-plugins-base`.
+- Bibliotecas gráficas/áudio do cliente (o `.deb` declara as dependências automaticamente).
+
+**AppImage (portátil, com atualização automática ao fechar):**
+
+```bash
+curl -LO https://github.com/linkzera/salinha-p2p-releases/releases/latest/download/Salinha-P2P-0.8.5-linux-x86_64.AppImage
+chmod +x Salinha-P2P-0.8.5-linux-x86_64.AppImage
+./Salinha-P2P-0.8.5-linux-x86_64.AppImage
+```
+
+O AppImage não embute bibliotecas do sistema e é compilado no Ubuntu 24.04 (glibc 2.39): em distros mais antigas (ex.: Debian 12, Ubuntu 22.04) use o Flatpak. Se o sistema não tiver FUSE, rode com `--appimage-extract-and-run`. O AppImage se atualiza sozinho quando iniciado pelo próprio runtime (variável `APPIMAGE` definida); em outros formatos o app mostra o aviso e o link para baixar o pacote novo.
+
+**Debian/Ubuntu (.deb):**
+
+```bash
+sudo apt install ./Salinha-P2P-0.8.5-linux-amd64.deb
+salinha-p2p
+```
+
+Atualize baixando o `.deb` mais recente (o app não sobrescreve arquivos do sistema).
+
+**Flatpak:**
+
+```bash
+flatpak install --user ./Salinha-P2P-0.8.5-linux-x86_64.flatpak
+flatpak run com.salinha.p2p
+```
+
+O bundle usa o runtime `org.freedesktop.Platform//25.08` do Flathub. Atualize com um bundle novo.
+
+### Windows
+
+Use o executável portátil único `Salinha-P2P-<versão>-windows-x86_64.exe` do release (sem assinatura de código; o SmartScreen pode pedir confirmação). O cliente Rust verifica atualizações e baixa/substitui o executável ao fechar.
+
+### Android
+
+Baixe o APK `Salinha-P2P-<versão>-android-arm64.apk` do release.
+
 ## Requisitos de desenvolvimento
 
 - Node.js >= 20 e npm para o workspace TypeScript (CI usa Node 24).
 - Rust stable e Cargo para o cliente e servidor Rust. O build Linux precisa das bibliotecas de desenvolvimento GStreamer, GLib e ALSA, além de `pkg-config`; consulte `.github/workflows/ci-rust.yml`.
 - Java 17, Android SDK (platform 35/build-tools 35.0.0) e Gradle 8.11.1 para Android; consulte `.github/workflows/ci-android.yml`.
-- Para áudio de desktop Linux, PipeWire/PulseAudio e ferramentas do host (`pw-record`, `pw-dump`, `pw-link`, `pactl` e, quando aplicável, `parecord`). Sem suporte/ferramentas de captura de áudio, use vídeo sem áudio.
+- Para captura de tela no Linux: `xdg-desktop-portal` (com backend da sessão), PipeWire e o plugin GStreamer `pipewiresrc` (`gstreamer1.0-pipewire`). A captura de áudio do sistema/por aplicativo no Linux ainda não está disponível (SAL-17); o áudio remoto recebido tem volume/mudo por participante.
+- Para gerar pacotes Linux: `appimagetool`, `dpkg-deb`, `desktop-file-validate` e, para Flatpak, `flatpak-builder` com o runtime `org.freedesktop.Platform//25.08`.
+
+## Papéis dos servidores de sinalização
+
+O servidor Rust (`rust/crates/salinha-signaling`) é a implementação canônica para deploy e produção; o `Dockerfile` compila esse crate. `apps/signaling` (TypeScript) permanece como servidor de desenvolvimento local (`npm run dev:signaling`). Os dois implementam o mesmo protocolo e mantêm limites e regras de segurança equivalentes; mudanças nesses contratos devem ser acompanhadas por testes nos dois servidores. A CI Rust também roda quando o `Dockerfile` muda.
 
 ## Papéis dos servidores de sinalização
 
@@ -60,7 +115,19 @@ cargo clippy --workspace --all-targets --locked
 cargo test --workspace --locked
 ```
 
-O cliente desktop Rust é distribuído para Windows e Linux. As dependências de captura e áudio variam por sistema operacional; o CI compila/testa no Windows e valida também no Linux. O Linux usa PipeWire para captura de tela e PipeWire/PulseAudio para áudio.
+O cliente desktop Rust é distribuído para Windows e Linux. As dependências de captura e áudio variam por sistema operacional; o CI compila/testa no Windows e valida também no Linux. O Linux usa o portal ScreenCast + PipeWire para captura de tela; a captura de áudio no Linux está pendente (SAL-17).
+
+### Pacotes Linux
+
+```bash
+cd rust
+VITE_SIGNALING_URL=wss://seu-app.onrender.com cargo build --release --locked -p salinha-desktop
+cd ..
+bash scripts/package-linux.sh --all --out release-linux
+bash scripts/package-flatpak.sh --out release-linux
+```
+
+Os artefatos ficam em `release-linux/` (`Salinha-P2P-<versão>-linux-x86_64.AppImage`, `...-linux-amd64.deb` e `...-linux-x86_64.flatpak`). O workflow de release executa esses passos no job Linux e anexa os pacotes, junto de `SHA256SUMS`, ao rascunho da release.
 
 ## Android
 
@@ -97,3 +164,11 @@ O servidor aceita `HOST` e `PORT` (padrões `0.0.0.0` e `8787`), registra logs v
 Prefira `wss://` em redes não confiáveis: com `ws://`, nomes e sinalização trafegam sem criptografia de transporte. A sinalização inclui metadados e candidatos ICE (que podem revelar endereços IP). A mídia usa WebRTC DTLS-SRTP entre participantes; TURN pode retransmitir mídia quando necessário. Senha de sala é opcional e não substitui compartilhar o código somente com pessoas autorizadas.
 
 Os executáveis desktop atuais não têm assinatura de código. Baixe clientes apenas das [releases oficiais](https://github.com/linkzera/salinha-p2p-releases/releases). Consulte [`SECURITY.md`](SECURITY.md) para reportar vulnerabilidades e [`CONTRIBUTING.md`](CONTRIBUTING.md) para desenvolvimento.
+
+## Troubleshooting Linux
+
+**AppImage não inicia ou atualização automática não aparece.** Confirme que o AppImage foi iniciado pelo próprio arquivo executável (não extraído), que a pasta onde ele está é gravável (a atualização é preparada ao lado do arquivo) e use “Copiar diagnóstico” na tela inicial para anexar os logs recentes ao reportar o problema. Em `.deb`/Flatpak a atualização é manual pelo pacote novo.
+
+**Seletor sem fontes ou captura falha.** Sem o `xdg-desktop-portal` (e um backend da sessão), a captura falha ao abrir o diálogo do sistema.
+
+**Windows SmartScreen.** O executável não é assinado; clique em “Mais informações → Executar assim mesmo”.

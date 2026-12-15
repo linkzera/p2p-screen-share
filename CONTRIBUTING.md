@@ -24,6 +24,8 @@ cargo clippy --workspace --all-targets --locked
 cargo test --workspace --locked
 ```
 
+Para rodar o desktop: `cargo run --locked -p salinha-desktop` (em `rust/`). Pacotes Linux, após `cargo build --release --locked -p salinha-desktop`: `scripts/package-linux.sh --all` (AppImage e `.deb`) e `scripts/package-flatpak.sh` (requer `flatpak-builder`).
+
 ### Android
 
 Requisitos: Java 17, Android SDK platform 35/build-tools 35.0.0 e Gradle 8.11.1.
@@ -44,6 +46,11 @@ npm run format:check
 npm run typecheck
 npm run test:coverage
 npm run build
+
+cd rust
+cargo fmt --check
+cargo clippy --workspace --all-targets --locked
+cargo test --workspace --locked
 ```
 
 Para alterações Rust, execute também os três comandos Cargo acima. Para Android, execute `gradle testDebugUnitTest lintDebug assembleRelease --no-daemon` em `android/`. O CI executa esses gates em workflows separados.
@@ -56,3 +63,4 @@ Para alterações Rust, execute também os três comandos Cargo acima. Para Andr
 - Teste comportamento observável; para bugs, reproduza o problema antes da correção quando viável. Use mocks apenas nas fronteiras externas.
 - Não enfraqueça testes, lint ou cobertura para fazer o CI passar; justifique no PR se um teste ficou obsoleto por mudança de requisito.
 - Commits sem `Co-Authored-By` nem menção a IA.
+- Nunca commite `dist/`, `release/`, `release-linux/`, `rust/target/`, `.env` ou keystores.

@@ -1,5 +1,7 @@
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke, Vec2};
-use salinha_media::{supports_app_audio_isolation, AudioCaptureMode, SourceKind};
+use salinha_media::{
+    supports_app_audio_isolation, supports_system_audio, AudioCaptureMode, SourceKind,
+};
 use salinha_rtc::QualityPreset;
 
 use crate::config::resolve_retransmit_source;
@@ -199,11 +201,18 @@ impl SalinhaApp {
                         })
                         .width(110.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.audio_mode,
-                                AudioCaptureMode::System,
-                                "Sistema",
-                            );
+                            if supports_system_audio() {
+                                ui.selectable_value(
+                                    &mut self.audio_mode,
+                                    AudioCaptureMode::System,
+                                    "Sistema",
+                                );
+                            } else {
+                                ui.add_enabled(false, egui::Button::new("Sistema"))
+                                    .on_hover_text(
+                                        "A captura de áudio do sistema não é suportada nesta plataforma.",
+                                    );
+                            }
                             if supports_app_audio_isolation() {
                                 let app_pid = self
                                     .selected_audio_pid

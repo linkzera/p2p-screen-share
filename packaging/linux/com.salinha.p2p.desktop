@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Salinha P2P
+GenericName=Screen Sharing
+Comment=Transmissão de tela e áudio P2P
+Exec=salinha-p2p
+Icon=com.salinha.p2p
+Terminal=false
+Categories=AudioVideo;
+Keywords=screen;share;webrtc;transmissao;audio;video;
+StartupNotify=true

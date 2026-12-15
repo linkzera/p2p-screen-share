@@ -6,7 +6,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use tracing::warn;
 
-use crate::audio_codec::{OPUS_CHANNELS, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE};
+use crate::audio_codec::{OPUS_CHANNELS, OPUS_SAMPLE_RATE};
 use crate::types::MediaError;
 
 const MAX_PLAYBACK_QUEUE_SAMPLES: usize = OPUS_SAMPLE_RATE as usize * OPUS_CHANNELS / 8; // 125 ms @ 48 kHz
@@ -227,97 +227,110 @@ pub struct SystemAudioCapture {
 
 impl SystemAudioCapture {
     pub fn start(frame_tx: SyncSender<Vec<f32>>) -> Result<Self, MediaError> {
-        let host = cpal::default_host();
-        let device = host.default_output_device().ok_or_else(|| {
-            MediaError::AudioIo("Nenhum dispositivo de saída para loopback".into())
-        })?;
-        let supported = device.default_output_config().map_err(|e| {
-            MediaError::AudioIo(format!("Falha ao consultar formato loopback: {e}"))
-        })?;
-
-        let sample_format = supported.sample_format();
-        let config: StreamConfig = supported.into();
-        let src_rate = config.sample_rate;
-        let src_channels = (config.channels as usize).max(1);
-
-        let accumulator = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
-            OPUS_FRAME_SAMPLES * 4,
-        )));
-
-        let err_fn = |err| {
-            warn!("[audio-loopback] stream error: {err}");
-        };
-
-        let acc_f32 = Arc::clone(&accumulator);
-        let tx_f32 = frame_tx.clone();
-        let acc_i16 = Arc::clone(&accumulator);
-        let tx_i16 = frame_tx.clone();
-        let acc_u16 = Arc::clone(&accumulator);
-        let tx_u16 = frame_tx;
-
-        let stream = match sample_format {
-            SampleFormat::F32 => device.build_input_stream(
-                config,
-                move |data: &[f32], _| {
-                    push_captured_samples(data, src_rate, src_channels, &acc_f32, &tx_f32);
-                },
-                err_fn,
-                None,
-            ),
-            SampleFormat::I16 => {
-                let mut converted = Vec::new();
-                device.build_input_stream(
-                    config,
-                    move |data: &[i16], _| {
-                        converted.clear();
-                        converted.extend(data.iter().map(|&s| f32::from(s) / 32768.0));
-                        push_captured_samples(
-                            &converted,
-                            src_rate,
-                            src_channels,
-                            &acc_i16,
-                            &tx_i16,
-                        );
-                    },
-                    err_fn,
-                    None,
-                )
-            }
-            SampleFormat::U16 => {
-                let mut converted = Vec::new();
-                device.build_input_stream(
-                    config,
-                    move |data: &[u16], _| {
-                        converted.clear();
-                        converted.extend(data.iter().map(|&s| (f32::from(s) / 32768.0) - 1.0));
-                        push_captured_samples(
-                            &converted,
-                            src_rate,
-                            src_channels,
-                            &acc_u16,
-                            &tx_u16,
-                        );
-                    },
-                    err_fn,
-                    None,
-                )
-            }
-            other => {
-                return Err(MediaError::AudioIo(format!(
-                    "Formato loopback não suportado: {other:?}"
-                )));
-            }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = frame_tx;
+            Err(MediaError::UnsupportedPlatform(
+                "Captura de áudio do sistema não é suportada nesta plataforma".into(),
+            ))
         }
-        .map_err(|e| MediaError::AudioIo(format!("Falha ao iniciar captura loopback: {e}")))?;
+        #[cfg(target_os = "windows")]
+        {
+            use crate::audio_codec::OPUS_FRAME_SAMPLES;
 
-        stream
-            .play()
-            .map_err(|e| MediaError::AudioIo(format!("Falha ao rodar captura loopback: {e}")))?;
+            let host = cpal::default_host();
+            let device = host.default_output_device().ok_or_else(|| {
+                MediaError::AudioIo("Nenhum dispositivo de saída para loopback".into())
+            })?;
+            let supported = device.default_output_config().map_err(|e| {
+                MediaError::AudioIo(format!("Falha ao consultar formato loopback: {e}"))
+            })?;
 
-        Ok(Self { _stream: stream })
+            let sample_format = supported.sample_format();
+            let config: StreamConfig = supported.into();
+            let src_rate = config.sample_rate;
+            let src_channels = (config.channels as usize).max(1);
+
+            let accumulator = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
+                OPUS_FRAME_SAMPLES * 4,
+            )));
+
+            let err_fn = |err| {
+                warn!("[audio-loopback] stream error: {err}");
+            };
+
+            let acc_f32 = Arc::clone(&accumulator);
+            let tx_f32 = frame_tx.clone();
+            let acc_i16 = Arc::clone(&accumulator);
+            let tx_i16 = frame_tx.clone();
+            let acc_u16 = Arc::clone(&accumulator);
+            let tx_u16 = frame_tx;
+
+            let stream = match sample_format {
+                SampleFormat::F32 => device.build_input_stream(
+                    config,
+                    move |data: &[f32], _| {
+                        push_captured_samples(data, src_rate, src_channels, &acc_f32, &tx_f32);
+                    },
+                    err_fn,
+                    None,
+                ),
+                SampleFormat::I16 => {
+                    let mut converted = Vec::new();
+                    device.build_input_stream(
+                        config,
+                        move |data: &[i16], _| {
+                            converted.clear();
+                            converted.extend(data.iter().map(|&s| f32::from(s) / 32768.0));
+                            push_captured_samples(
+                                &converted,
+                                src_rate,
+                                src_channels,
+                                &acc_i16,
+                                &tx_i16,
+                            );
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                SampleFormat::U16 => {
+                    let mut converted = Vec::new();
+                    device.build_input_stream(
+                        config,
+                        move |data: &[u16], _| {
+                            converted.clear();
+                            converted.extend(data.iter().map(|&s| (f32::from(s) / 32768.0) - 1.0));
+                            push_captured_samples(
+                                &converted,
+                                src_rate,
+                                src_channels,
+                                &acc_u16,
+                                &tx_u16,
+                            );
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                other => {
+                    return Err(MediaError::AudioIo(format!(
+                        "Formato loopback não suportado: {other:?}"
+                    )));
+                }
+            }
+            .map_err(|e| MediaError::AudioIo(format!("Falha ao iniciar captura loopback: {e}")))?;
+
+            stream.play().map_err(|e| {
+                MediaError::AudioIo(format!("Falha ao rodar captura loopback: {e}"))
+            })?;
+
+            Ok(Self { _stream: stream })
+        }
     }
 }
 
+#[cfg(target_os = "windows")]
 pub(crate) fn push_captured_samples(
     interleaved: &[f32],
     src_rate: u32,
@@ -325,6 +338,8 @@ pub(crate) fn push_captured_samples(
     accumulator: &Arc<Mutex<VecDeque<f32>>>,
     frame_tx: &SyncSender<Vec<f32>>,
 ) {
+    use crate::audio_codec::OPUS_FRAME_SAMPLES;
+
     let stereo_src: Vec<f32> = if src_channels == 2 {
         interleaved.to_vec()
     } else if src_channels == 1 {

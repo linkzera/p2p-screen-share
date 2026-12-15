@@ -14,8 +14,7 @@
 
 - [ ] `packages/shared`
 - [ ] `apps/signaling`
-- [ ] `apps/desktop` (Linux / macOS)
-- [ ] `rust/` (Windows)
+- [ ] `rust/` (Desktop Linux/Windows)
 - [ ] `android/`
 
 ## Testes e validação

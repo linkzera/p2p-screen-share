@@ -8,7 +8,8 @@ pub mod types;
 pub mod video_codec;
 
 pub use app_audio::{
-    list_audio_apps, supports_app_audio_isolation, AudioCapture, ProcessAudioCapture,
+    list_audio_apps, supports_app_audio_isolation, supports_system_audio, AudioCapture,
+    ProcessAudioCapture,
 };
 pub use audio_codec::{
     OpusAudioDecoder, OpusAudioEncoder, OPUS_CHANNELS, OPUS_FRAME_SAMPLES, OPUS_FRAME_SIZE,

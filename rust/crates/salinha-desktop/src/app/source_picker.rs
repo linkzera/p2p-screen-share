@@ -5,8 +5,8 @@ use eframe::egui::{
     self, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureOptions, Vec2,
 };
 use salinha_media::{
-    spawn_thumbnail_workers, supports_app_audio_isolation, AudioCaptureMode, SourceKind,
-    VideoSource,
+    spawn_thumbnail_workers, supports_app_audio_isolation, supports_system_audio, AudioCaptureMode,
+    SourceKind, VideoSource,
 };
 use salinha_rtc::QualityPreset;
 
@@ -143,6 +143,9 @@ impl SalinhaApp {
             return Some("Selecione uma fonte para transmitir.".to_owned());
         }
         match self.effective_picker_audio_mode() {
+            AudioCaptureMode::System if !supports_system_audio() => {
+                Some("A captura de áudio do sistema não é suportada nesta plataforma.".to_owned())
+            }
             AudioCaptureMode::App(0) => {
                 Some("Selecione um aplicativo para capturar o áudio.".to_owned())
             }
@@ -472,11 +475,18 @@ impl SalinhaApp {
                         AudioCaptureMode::None,
                         "Sem áudio",
                     );
-                    ui.radio_value(
-                        &mut self.picker_audio_mode,
-                        AudioCaptureMode::System,
-                        "Sistema",
-                    );
+                    if supports_system_audio() {
+                        ui.radio_value(
+                            &mut self.picker_audio_mode,
+                            AudioCaptureMode::System,
+                            "Sistema",
+                        );
+                    } else {
+                        ui.add_enabled(false, egui::RadioButton::new(false, "Sistema"))
+                            .on_hover_text(
+                                "A captura de áudio do sistema não é suportada nesta plataforma.",
+                            );
+                    }
                     if supports_app_audio_isolation() {
                         let app_value = match self.picker_audio_mode {
                             AudioCaptureMode::App(pid) => pid,

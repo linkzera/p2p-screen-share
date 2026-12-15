@@ -4,12 +4,14 @@ Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquiv
 
 ## Em desenvolvimento
 
-- Próximas mudanças ainda não publicadas.
+- **Empacotamento e distribuição Linux**: o release passa a publicar **AppImage**, **.deb** e **Flatpak** (`scripts/package-linux.sh`, `scripts/package-flatpak.sh`, metadados em `packaging/linux` e `packaging/flatpak`), além de `SHA256SUMS`; `release.yml` e `release-android.yml` leem a versão da raiz (`package.json`) e o build Rust embute `VITE_SIGNALING_URL`/`VITE_ICE_SERVERS`.
+- **Updater no Linux**: seleciona o AppImage do release e, quando executado como AppImage, baixa, valida o SHA-256 e substitui o arquivo ao fechar; em `.deb`/Flatpak o aviso traz o link para baixar o pacote manualmente.
+- **Limitação conhecida**: a captura de áudio do sistema e por aplicativo no Linux (com exclusão de eco) permanece acompanhada em SAL-17; o recebimento de áudio remoto com volume/mudo por participante funciona no Linux.
 
 ## v0.8.5
 
 - **Cliente desktop Linux nativo em Rust**: adicionada captura de tela/janela via PipeWire ao cliente `salinha-desktop`, permitindo distribuir o mesmo cliente nativo Rust no Linux e Windows.
-- **Remoção do Electron**: removidos `apps/desktop` e os fluxos de build/distribuição Electron. O cliente atual de desktop é Rust para Windows e Linux; o áudio Linux usa integração PipeWire/PulseAudio do cliente nativo.
+- **Remoção do Electron**: removidos `apps/desktop` e os fluxos de build/distribuição Electron. O cliente atual de desktop é Rust para Windows e Linux; a captura de áudio do sistema no Linux ainda não está disponível (SAL-17).
 - **Build e release Rust**: CI Rust passou a validar também no Linux e o workflow de release prepara o binário desktop Linux junto ao Windows.
 - **Versões sincronizadas**: workspace npm, Cargo e Android atualizados para v0.8.5.
 
