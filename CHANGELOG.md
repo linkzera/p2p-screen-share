@@ -2,6 +2,37 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## Em desenvolvimento
+
+- Próximas mudanças ainda não publicadas.
+
+## v0.8.5
+
+- **Cliente desktop Linux nativo em Rust**: adicionada captura de tela/janela via PipeWire ao cliente `salinha-desktop`, permitindo distribuir o mesmo cliente nativo Rust no Linux e Windows.
+- **Remoção do Electron**: removidos `apps/desktop` e os fluxos de build/distribuição Electron. O cliente atual de desktop é Rust para Windows e Linux; o áudio Linux usa integração PipeWire/PulseAudio do cliente nativo.
+- **Build e release Rust**: CI Rust passou a validar também no Linux e o workflow de release prepara o binário desktop Linux junto ao Windows.
+- **Versões sincronizadas**: workspace npm, Cargo e Android atualizados para v0.8.5.
+
+## v0.8.4
+
+- **Atualizador do desktop Windows**: ocultada a janela de console do PowerShell iniciada pelo atualizador ao instalar uma versão baixada.
+- **Seleção de fontes no Linux**: correções no seletor de tela/janela para captura PipeWire, incluindo fluxos de captura que não estavam disponíveis corretamente em algumas sessões Wayland.
+
+## v0.8.3
+
+- **Release Android**: corrigida a preparação de assinatura do APK com keystore no workflow de release.
+- **Workspace Rust**: `Cargo.lock` sincronizado com a versão 0.8.3.
+
+## v0.8.2
+
+- **Release**: versão dos pacotes sincronizada para 0.8.2.
+
+## v0.8.1
+
+- **Aplicativo Android nativo**: adicionado cliente Kotlin/Compose para entrar e criar salas, transmitir a tela do dispositivo e assistir a participantes via WebRTC.
+- **CI e release Android**: incluídos testes/lint/build do APK e workflow próprio para publicar o APK Android nas releases.
+- **Build e versão**: incluído `android/version.properties` e sincronização da versão Android com os pacotes npm e crates Rust.
+
 ## v0.8.0
 
 - **Usabilidade e acessibilidade (Rust e Electron)**:
