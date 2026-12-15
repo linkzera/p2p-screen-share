@@ -230,7 +230,7 @@ Fórmula operacional:
 - Não commitar `dist/`, `release/`, `release-linux/`, `rust/target/` ou `.env` (ignorados); nunca ler/expor valores de variáveis secretas.
 - Build/runtime desktop: `VITE_SIGNALING_URL` (URL padrão, obrigatória em tags `v*`), `SALINHA_SIGNALING_URL` (override Rust em runtime), `VITE_ICE_SERVERS` e `SALINHA_ICE_SERVERS` (JSON ICE/TURN).
 - Sinalização: `PORT`, `HOST`, `TRUST_PROXY=1` somente atrás de proxy confiável; `RUST_LOG` controla logs Rust no Docker/runtime.
-- Desktop/CI/release: `SALINHA_DISABLE_HW_ACCEL=1` desativa aceleração de vídeo por hardware (Media Foundation no Windows; no Linux o encoder usa OpenH264); `RELEASES_REPO_TOKEN` publica releases via Actions; captura de tela Linux requer `xdg-desktop-portal` e o plugin GStreamer `pipewiresrc` (`gstreamer1.0-pipewire`); Flatpak usa runtime `org.freedesktop.Platform//24.08`.
+- Desktop/CI/release: `SALINHA_DISABLE_HW_ACCEL=1` desativa aceleração de vídeo por hardware (Media Foundation no Windows; no Linux o encoder usa OpenH264); `RELEASES_REPO_TOKEN` publica releases via Actions; captura de tela Linux requer `xdg-desktop-portal` e o plugin GStreamer `pipewiresrc` (`gstreamer1.0-pipewire`); Flatpak usa runtime `org.freedesktop.Platform//25.08`.
 - Credenciais de assinatura Android são secrets de CI e não devem ser expostas.
 
 ### Infraestrutura de IA do Repositório

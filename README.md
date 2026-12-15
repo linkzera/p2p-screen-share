@@ -34,7 +34,7 @@ chmod +x Salinha-P2P-0.8.5-linux-x86_64.AppImage
 ./Salinha-P2P-0.8.5-linux-x86_64.AppImage
 ```
 
-Se o sistema não tiver FUSE, rode com `--appimage-extract-and-run`. O AppImage se atualiza sozinho quando iniciado pelo próprio runtime (variável `APPIMAGE` definida); em outros formatos o app mostra o aviso e o link para baixar o pacote novo.
+O AppImage não embute bibliotecas do sistema e é compilado no Ubuntu 24.04 (glibc 2.39): em distros mais antigas (ex.: Debian 12, Ubuntu 22.04) use o Flatpak. Se o sistema não tiver FUSE, rode com `--appimage-extract-and-run`. O AppImage se atualiza sozinho quando iniciado pelo próprio runtime (variável `APPIMAGE` definida); em outros formatos o app mostra o aviso e o link para baixar o pacote novo.
 
 **Debian/Ubuntu (.deb):**
 
@@ -52,7 +52,7 @@ flatpak install --user ./Salinha-P2P-0.8.5-linux-x86_64.flatpak
 flatpak run com.salinha.p2p
 ```
 
-O bundle usa o runtime `org.freedesktop.Platform//24.08` do Flathub. Atualize com um bundle novo.
+O bundle usa o runtime `org.freedesktop.Platform//25.08` do Flathub. Atualize com um bundle novo.
 
 ### Windows
 
@@ -68,7 +68,7 @@ Baixe o APK `Salinha-P2P-<versão>-android-arm64.apk` do release.
 - Rust stable e Cargo para o cliente e servidor Rust. O build Linux precisa das bibliotecas de desenvolvimento GStreamer, GLib e ALSA, além de `pkg-config`; consulte `.github/workflows/ci-rust.yml`.
 - Java 17, Android SDK (platform 35/build-tools 35.0.0) e Gradle 8.11.1 para Android; consulte `.github/workflows/ci-android.yml`.
 - Para captura de tela no Linux: `xdg-desktop-portal` (com backend da sessão), PipeWire e o plugin GStreamer `pipewiresrc` (`gstreamer1.0-pipewire`). A captura de áudio do sistema/por aplicativo no Linux ainda não está disponível (SAL-17); o áudio remoto recebido tem volume/mudo por participante.
-- Para gerar pacotes Linux: `appimagetool`, `dpkg-deb`, `desktop-file-validate` e, para Flatpak, `flatpak-builder` com o runtime `org.freedesktop.Platform//24.08`.
+- Para gerar pacotes Linux: `appimagetool`, `dpkg-deb`, `desktop-file-validate` e, para Flatpak, `flatpak-builder` com o runtime `org.freedesktop.Platform//25.08`.
 
 ## Papéis dos servidores de sinalização
 

@@ -1,6 +1,6 @@
 app-id: com.salinha.p2p
 runtime: org.freedesktop.Platform
-runtime-version: '24.08'
+runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
 command: salinha-p2p
 finish-args:

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Gera o bundle Flatpak (.flatpak) do cliente Rust a partir do binário release.
-# Requer flatpak, flatpak-builder e o runtime org.freedesktop.Platform//24.08.
+# Requer flatpak, flatpak-builder e o runtime org.freedesktop.Platform//25.08.
 set -euo pipefail
 umask 022
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_DIR="${ROOT_DIR}/packaging/linux"
 FLATPAK_DIR="${ROOT_DIR}/packaging/flatpak"
-VERSION="$(node -p "require('${ROOT_DIR}/package.json').version")"
+VERSION=""
 BINARY="${SALINHA_BINARY:-${ROOT_DIR}/rust/target/release/salinha-desktop}"
 OUT_DIR="${ROOT_DIR}/release-linux"
 
@@ -45,6 +45,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Só exige node quando --version não foi informado.
+if [[ -z "${VERSION}" ]]; then
+  VERSION="$(node -p "require('${ROOT_DIR}/package.json').version")"
+fi
+
 if [[ ! -x "${BINARY}" ]]; then
   echo "Binário não encontrado ou sem permissão de execução: ${BINARY}" >&2
   echo "Compile antes com: (cd rust && cargo build --release --locked -p salinha-desktop)" >&2
@@ -78,6 +83,7 @@ flatpak-builder \
   --disable-rofiles-fuse \
   --force-clean \
   --default-branch=stable \
+  --state-dir "${WORK_DIR}/state" \
   --repo "${WORK_DIR}/repo" \
   "${WORK_DIR}/build" \
   "${WORK_DIR}/com.salinha.p2p.yml"

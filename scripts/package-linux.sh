@@ -6,7 +6,7 @@ umask 022
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_DIR="${ROOT_DIR}/packaging/linux"
-VERSION="$(node -p "require('${ROOT_DIR}/package.json').version")"
+VERSION=""
 BINARY="${SALINHA_BINARY:-${ROOT_DIR}/rust/target/release/salinha-desktop}"
 OUT_DIR="${ROOT_DIR}/release-linux"
 
@@ -61,6 +61,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# Só exige node quando --version não foi informado.
+if [[ -z "${VERSION}" ]]; then
+  VERSION="$(node -p "require('${ROOT_DIR}/package.json').version")"
+fi
 
 if [[ ${#FORMATS[@]} -eq 0 ]]; then
   FORMATS=(appimage deb)
