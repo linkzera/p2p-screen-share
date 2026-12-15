@@ -19,6 +19,10 @@ O servidor de sinalização encaminha mensagens para estabelecer as conexões. A
 - Java 17, Android SDK (platform 35/build-tools 35.0.0) e Gradle 8.11.1 para Android; consulte `.github/workflows/ci-android.yml`.
 - Para áudio de desktop Linux, PipeWire/PulseAudio e ferramentas do host (`pw-record`, `pw-dump`, `pw-link`, `pactl` e, quando aplicável, `parecord`). Sem suporte/ferramentas de captura de áudio, use vídeo sem áudio.
 
+## Papéis dos servidores de sinalização
+
+O servidor Rust (`rust/crates/salinha-signaling`) é a implementação canônica para deploy e produção; o `Dockerfile` compila esse crate. `apps/signaling` (TypeScript) permanece como servidor de desenvolvimento local (`npm run dev:signaling`). Os dois implementam o mesmo protocolo e mantêm limites e regras de segurança equivalentes; mudanças nesses contratos devem ser acompanhadas por testes nos dois servidores. A CI Rust também roda quando o `Dockerfile` muda.
+
 ## Sinalização TypeScript
 
 Na raiz do repositório:

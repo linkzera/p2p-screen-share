@@ -10,10 +10,12 @@ on:
     branches: [master, main]
     paths:
       - 'rust/**'
+      - 'Dockerfile'
       - '.github/workflows/ci-rust.yml'
   pull_request:
     paths:
       - 'rust/**'
+      - 'Dockerfile'
       - '.github/workflows/ci-rust.yml'
   workflow_dispatch:
 
