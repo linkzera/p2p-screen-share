@@ -74,6 +74,17 @@ enum class ConnectionState {
     RECONNECTING,
 }
 
+/** Mesma política de reentrada automática dos clientes Rust/Electron. */
+const val AUTO_REJOIN_MAX_ATTEMPTS = 10
+
+/**
+ * Depois de [AUTO_REJOIN_MAX_ATTEMPTS] tentativas contíguas dentro de uma sala,
+ * desistimos de reentrar sozinhos e voltamos ao lobby em vez de manter a
+ * presença "presa" numa sala morta.
+ */
+fun shouldGiveUpAutoRejoin(attempt: Int, inRoom: Boolean): Boolean =
+    inRoom && attempt > AUTO_REJOIN_MAX_ATTEMPTS
+
 sealed interface SignalingEvent {
     data object Connected : SignalingEvent
     data class Reconnecting(val attempt: Int, val delayMs: Long) : SignalingEvent
@@ -223,7 +234,12 @@ class SignalingClient(
             _events.tryEmit(SignalingEvent.Disconnected(reason))
             return
         }
-        val url = targetUrl ?: return
+        val url = targetUrl
+        if (url == null) {
+            _connectionState.value = ConnectionState.DISCONNECTED
+            _events.tryEmit(SignalingEvent.Disconnected(reason))
+            return
+        }
         val attempt = reconnectAttempt++
         val delayMs = computeReconnectDelayMs(attempt)
         _connectionState.value = ConnectionState.RECONNECTING

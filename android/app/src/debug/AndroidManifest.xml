@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!--
+      Builds de debug aceitam ws:// para testar contra o servidor local no
+      emulador (10.0.2.2) ou em outro aparelho na LAN. A release continua
+      exigindo wss:// (usesCleartextTraffic="false" no manifest principal).
+    -->
+    <application
+        android:usesCleartextTraffic="true"
+        tools:replace="android:usesCleartextTraffic" />
+</manifest>

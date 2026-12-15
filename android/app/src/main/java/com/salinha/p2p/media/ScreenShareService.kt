@@ -30,15 +30,29 @@ class ScreenShareService : Service() {
 
         ensureNotificationChannel()
         val notification = buildNotification()
+        val includeMicrophone = intent?.getBooleanExtra(EXTRA_INCLUDE_MICROPHONE, false) == true
         val started = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                        if (includeMicrophone) {
+                            // Sem o tipo microphone, o Android 11+ silencia o
+                            // microfone assim que o app vai para o background.
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        } else {
+                            0
+                        },
+                )
+
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> startForeground(
                     NOTIFICATION_ID,
                     notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
                 )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
+
+                else -> startForeground(NOTIFICATION_ID, notification)
             }
         }.isSuccess
         completeReady(started)
@@ -95,6 +109,7 @@ class ScreenShareService : Service() {
         private const val CHANNEL_ID = "salinha_screen_share"
         private const val NOTIFICATION_ID = 4201
         private const val ACTION_STOP = "com.salinha.p2p.STOP_SCREEN_SHARE"
+        private const val EXTRA_INCLUDE_MICROPHONE = "com.salinha.p2p.INCLUDE_MICROPHONE"
 
         private val readyLock = Any()
 
@@ -111,17 +126,16 @@ class ScreenShareService : Service() {
             }
         }
 
-        fun start(context: Context) {
-            val intent = Intent(context, ScreenShareService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+        fun start(context: Context, includeMicrophone: Boolean) {
+            val intent = Intent(context, ScreenShareService::class.java).apply {
+                putExtra(EXTRA_INCLUDE_MICROPHONE, includeMicrophone)
             }
+            context.startForegroundService(intent)
         }
 
         suspend fun startAndAwaitForeground(
             context: Context,
+            includeMicrophone: Boolean = false,
             timeoutMs: Long = 5_000L,
         ): Boolean {
             val deferred = CompletableDeferred<Boolean>()
@@ -129,14 +143,24 @@ class ScreenShareService : Service() {
                 foregroundReadyDeferred?.complete(false)
                 foregroundReadyDeferred = deferred
             }
-            val started = runCatching { start(context) }.isSuccess
+            val started = runCatching { start(context, includeMicrophone) }.isSuccess
             if (!started) {
                 completeReady(false)
                 return false
             }
             val ready = withTimeoutOrNull(timeoutMs) { deferred.await() } == true
             if (!ready) {
-                stop(context)
+                // Só encerra o serviço se este pedido ainda for o atual: uma
+                // chamada concorrente mais nova não pode ser derrubada por um
+                // timeout antigo.
+                val stillCurrent = synchronized(readyLock) {
+                    (foregroundReadyDeferred === deferred).also {
+                        if (it) foregroundReadyDeferred = null
+                    }
+                }
+                if (stillCurrent) {
+                    stop(context)
+                }
             }
             return ready
         }

@@ -6,7 +6,6 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -34,23 +33,6 @@ fun VideoSurfaceView(
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var attachedTrack by remember { mutableStateOf<VideoTrack?>(null) }
-    var rendererRef by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
-
-    DisposableEffect(videoTrack) {
-        val renderer = rendererRef
-        if (renderer != null && videoTrack != null) {
-            attachedTrack?.removeSink(renderer)
-            videoTrack.addSink(renderer)
-            attachedTrack = videoTrack
-        }
-        onDispose {
-            val r = rendererRef
-            if (r != null && attachedTrack != null) {
-                runCatching { attachedTrack?.removeSink(r) }
-                attachedTrack = null
-            }
-        }
-    }
 
     val gestureModifier = if (enableGestures) {
         Modifier
@@ -97,27 +79,23 @@ fun VideoSurfaceView(
                     init(eglBase.eglBaseContext, null)
                     setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
                     setEnableHardwareScaler(true)
-                    keepScreenOn = true
-                    rendererRef = this
-                    if (videoTrack != null) {
-                        videoTrack.addSink(this)
-                        attachedTrack = videoTrack
-                    }
                 }
             },
             update = { view ->
                 view.keepScreenOn = videoTrack != null
                 if (attachedTrack !== videoTrack) {
-                    attachedTrack?.removeSink(view)
-                    videoTrack?.addSink(view)
+                    // A track remota pode ter sido descartada junto com o
+                    // PeerConnection; remover o sink de uma track morta não pode
+                    // derrubar a UI.
+                    attachedTrack?.let { old -> runCatching { old.removeSink(view) } }
+                    videoTrack?.let { track -> runCatching { track.addSink(view) } }
                     attachedTrack = videoTrack
                 }
             },
             onRelease = { view ->
-                attachedTrack?.removeSink(view)
+                attachedTrack?.let { old -> runCatching { old.removeSink(view) } }
                 attachedTrack = null
-                rendererRef = null
-                view.release()
+                runCatching { view.release() }
             },
         )
     }

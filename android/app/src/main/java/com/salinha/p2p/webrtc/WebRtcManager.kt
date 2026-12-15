@@ -35,6 +35,8 @@ import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 data class RemoteStreamUi(
     val streamPeerId: String,
@@ -55,8 +57,11 @@ class WebRtcManager(
     private val signalingBridge: WebRtcSignalingBridge,
 ) {
     private val appContext = context.applicationContext
-    private val executor = Executors.newSingleThreadExecutor()
+    private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     val eglBase: EglBase
+
+    @Volatile
+    private var disposed = false
 
     private val iceServers: List<PeerConnection.IceServer> =
         IceServersConfig.parse(BuildConfig.DEFAULT_ICE_SERVERS_JSON)
@@ -82,10 +87,18 @@ class WebRtcManager(
         var remoteDescriptionSet: Boolean = false,
         val pendingCandidates: MutableList<IceCandidate> = mutableListOf(),
         var videoSender: RtpSender? = null,
+        var iceState: PeerConnection.IceConnectionState = PeerConnection.IceConnectionState.NEW,
+        var disconnectCheckScheduled: Boolean = false,
     )
 
     private val inboundSessions = mutableMapOf<String, InboundSession>()
     private val outboundSessions = mutableMapOf<String, OutboundSession>()
+    private val outboundRetries = mutableMapOf<String, Int>()
+
+    // Tíquetes por participante: um retry agendado para um peer que já saiu da
+    // sala não pode recriar a sessão depois.
+    private val outboundRetryTickets = mutableMapOf<String, Long>()
+    private var retryTicketSeq = 0L
 
     private var localVideoCapturer: VideoCapturer? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
@@ -95,6 +108,7 @@ class WebRtcManager(
     private var localAudioTrack: AudioTrack? = null
     private var localPeerId: String? = null
     private var currentQuality: MobileQualityPreset = MobileQualityPreset.P720_30
+    private var projectionGeneration = 0L
 
     private val _remoteStreams = MutableStateFlow<Map<String, RemoteStreamUi>>(emptyMap())
     val remoteStreams: StateFlow<Map<String, RemoteStreamUi>> = _remoteStreams.asStateFlow()
@@ -130,7 +144,8 @@ class WebRtcManager(
 
     fun handleOffer(fromPeerId: String, streamPeerId: String, payload: SessionDescriptionPayload) {
         executor.execute {
-            inboundSessions.remove(streamPeerId)?.peerConnection?.dispose()
+            if (disposed) return@execute
+            inboundSessions.remove(streamPeerId)?.peerConnection?.let { runCatching { it.dispose() } }
 
             val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
                 sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -142,20 +157,36 @@ class WebRtcManager(
                 rtcConfig,
                 object : SimplePeerConnectionObserver() {
                     override fun onIceCandidate(candidate: IceCandidate) {
-                        signalingBridge.sendIceCandidate(
-                            targetPeerId = fromPeerId,
-                            streamPeerId = streamPeerId,
-                            candidate = IceCandidatePayload(
-                                candidate = candidate.sdp,
-                                sdpMid = candidate.sdpMid,
-                                sdpMLineIndex = candidate.sdpMLineIndex,
-                            ),
-                        )
+                        executor.execute {
+                            // Ignora candidatos de uma sessão já substituída/removida.
+                            if (inboundSessions[streamPeerId] !== session) return@execute
+                            signalingBridge.sendIceCandidate(
+                                targetPeerId = fromPeerId,
+                                streamPeerId = streamPeerId,
+                                candidate = IceCandidatePayload(
+                                    candidate = candidate.sdp,
+                                    sdpMid = candidate.sdpMid,
+                                    sdpMLineIndex = candidate.sdpMLineIndex,
+                                ),
+                            )
+                        }
                     }
 
                     override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState) {
                         executor.execute {
+                            if (inboundSessions[streamPeerId] !== session) return@execute
                             session.iceState = newState
+                            when (newState) {
+                                PeerConnection.IceConnectionState.FAILED,
+                                PeerConnection.IceConnectionState.CLOSED,
+                                -> {
+                                    // Sessão morta: libera os recursos e some do player.
+                                    inboundSessions.remove(streamPeerId)
+                                    runCatching { session.peerConnection.dispose() }
+                                }
+
+                                else -> Unit
+                            }
                             publishInboundState()
                         }
                     }
@@ -163,6 +194,7 @@ class WebRtcManager(
                     override fun onTrack(transceiver: RtpTransceiver) {
                         val track = transceiver.receiver.track() ?: return
                         executor.execute {
+                            if (inboundSessions[streamPeerId] !== session) return@execute
                             when (track) {
                                 is VideoTrack -> session.videoTrack = track
                                 is AudioTrack -> {
@@ -189,6 +221,7 @@ class WebRtcManager(
                 SimpleSdpObserver(
                     onSuccess = {
                         executor.execute {
+                            if (inboundSessions[streamPeerId] !== session) return@execute
                             session.remoteDescriptionSet = true
                             flushPendingCandidates(pc, session.pendingCandidates)
                             pc.createAnswer(
@@ -201,14 +234,16 @@ class WebRtcManager(
                                         pc.setLocalDescription(
                                             SimpleSdpObserver(
                                                 onSuccess = {
-                                                    signalingBridge.sendAnswer(
-                                                        targetPeerId = fromPeerId,
-                                                        streamPeerId = streamPeerId,
-                                                        sdp = SessionDescriptionPayload(
-                                                            type = SdpType.ANSWER,
-                                                            sdp = h264Answer.description,
-                                                        ),
-                                                    )
+                                                    if (inboundSessions[streamPeerId] === session) {
+                                                        signalingBridge.sendAnswer(
+                                                            targetPeerId = fromPeerId,
+                                                            streamPeerId = streamPeerId,
+                                                            sdp = SessionDescriptionPayload(
+                                                                type = SdpType.ANSWER,
+                                                                sdp = h264Answer.description,
+                                                            ),
+                                                        )
+                                                    }
                                                 },
                                             ),
                                             h264Answer,
@@ -229,6 +264,13 @@ class WebRtcManager(
         executor.execute {
             val session = outboundSessions[fromPeerId] ?: return@execute
             if (session.streamPeerId != streamPeerId) return@execute
+            // Resposta de uma negociação já substituída: aplicar aqui quebraria
+            // a sessão nova (mesmas chaves), então só aceitamos a resposta da
+            // oferta atual.
+            if (session.remoteDescriptionSet) return@execute
+            if (session.peerConnection.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                return@execute
+            }
 
             val remoteDesc = SessionDescription(
                 SessionDescription.Type.ANSWER,
@@ -299,7 +341,7 @@ class WebRtcManager(
 
     fun closeInbound(streamPeerId: String) {
         executor.execute {
-            inboundSessions.remove(streamPeerId)?.peerConnection?.dispose()
+            inboundSessions.remove(streamPeerId)?.peerConnection?.let { runCatching { it.dispose() } }
             publishInboundState()
         }
     }
@@ -309,14 +351,30 @@ class WebRtcManager(
         mediaProjectionResultData: Intent,
         quality: MobileQualityPreset,
         includeMicrophone: Boolean,
+        captureWidth: Int,
+        captureHeight: Int,
         targetPeerIds: List<String>,
+        onStarted: () -> Unit = {},
         onProjectionStopped: () -> Unit,
         onError: (Throwable) -> Unit = {},
     ) {
-        startVideoShare(localPeerId, quality, includeMicrophone, targetPeerIds, onProjectionStopped, onError) { onStopped ->
-            ScreenCapturerAndroid(mediaProjectionResultData, object : android.media.projection.MediaProjection.Callback() {
-                override fun onStop() = onStopped()
-            })
+        startVideoShare(
+            localPeerId = localPeerId,
+            quality = quality,
+            includeMicrophone = includeMicrophone,
+            captureWidth = captureWidth,
+            captureHeight = captureHeight,
+            targetPeerIds = targetPeerIds,
+            onStarted = onStarted,
+            onCaptureStopped = onProjectionStopped,
+            onError = onError,
+        ) { onStopped ->
+            ScreenCapturerAndroid(
+                mediaProjectionResultData,
+                object : android.media.projection.MediaProjection.Callback() {
+                    override fun onStop() = onStopped()
+                },
+            )
         }
     }
 
@@ -324,9 +382,20 @@ class WebRtcManager(
         localPeerId: String,
         quality: MobileQualityPreset,
         targetPeerIds: List<String>,
+        onStarted: () -> Unit = {},
         onError: (Throwable) -> Unit = {},
     ) {
-        startVideoShare(localPeerId, quality, false, targetPeerIds, {}, onError) { _ ->
+        startVideoShare(
+            localPeerId = localPeerId,
+            quality = quality,
+            includeMicrophone = false,
+            captureWidth = quality.width,
+            captureHeight = quality.height,
+            targetPeerIds = targetPeerIds,
+            onStarted = onStarted,
+            onCaptureStopped = {},
+            onError = onError,
+        ) { _ ->
             val enumerator = Camera2Enumerator(appContext)
             val names = enumerator.deviceNames
             val cameraName = names.firstOrNull(enumerator::isFrontFacing)
@@ -341,18 +410,29 @@ class WebRtcManager(
         localPeerId: String,
         quality: MobileQualityPreset,
         includeMicrophone: Boolean,
+        captureWidth: Int,
+        captureHeight: Int,
         targetPeerIds: List<String>,
+        onStarted: () -> Unit,
         onCaptureStopped: () -> Unit,
         onError: (Throwable) -> Unit,
         createCapturer: (onStopped: () -> Unit) -> VideoCapturer,
     ) {
         executor.execute {
+            if (disposed) return@execute
             try {
                 stopScreenShareInternal()
                 this.localPeerId = localPeerId
                 this.currentQuality = quality
+                val projectionGeneration = ++this.projectionGeneration
 
-                val capturer = createCapturer(onCaptureStopped)
+                val capturer = createCapturer {
+                    // Só a captura ativa pode encerrar a transmissão; callback
+                    // atrasado de uma captura anterior não pode derrubar a nova.
+                    if (projectionGeneration == this@WebRtcManager.projectionGeneration) {
+                        onCaptureStopped()
+                    }
+                }
                 val helper = SurfaceTextureHelper.create("SalinhaScreenCapture", eglBase.eglBaseContext)
                 val videoSource = peerConnectionFactory.createVideoSource(true)
                 localVideoCapturer = capturer
@@ -360,7 +440,7 @@ class WebRtcManager(
                 localVideoSource = videoSource
 
                 capturer.initialize(helper, appContext, videoSource.capturerObserver)
-                capturer.startCapture(quality.width, quality.height, quality.fps)
+                capturer.startCapture(captureWidth, captureHeight, quality.fps)
 
                 val videoTrack = peerConnectionFactory.createVideoTrack("salinha_video_$localPeerId", videoSource)
                 videoTrack.setEnabled(true)
@@ -381,6 +461,7 @@ class WebRtcManager(
                 targetPeerIds.forEach { targetId ->
                     createOutboundSession(localPeerId, targetId)
                 }
+                onStarted()
             } catch (t: Throwable) {
                 stopScreenShareInternal()
                 onError(t)
@@ -416,7 +497,9 @@ class WebRtcManager(
 
     fun removeOutboundPeer(targetPeerId: String) {
         executor.execute {
-            outboundSessions.remove(targetPeerId)?.peerConnection?.dispose()
+            outboundSessions.remove(targetPeerId)?.peerConnection?.let { runCatching { it.dispose() } }
+            outboundRetries.remove(targetPeerId)
+            outboundRetryTickets.remove(targetPeerId)
             reapplyOutboundEncodings()
         }
     }
@@ -438,25 +521,65 @@ class WebRtcManager(
         }
     }
 
+    /**
+     * Encerra todas as sessões P2P mas mantém captura e tracks locais.
+     * Usado quando a sinalização cai: na reentrada tudo é recriado com o novo
+     * `peerId`, sem reiniciar o MediaProjection (o token só vale uma vez).
+     */
+    fun suspendSessions() {
+        executor.execute {
+            disposeInboundSessions()
+            disposeOutboundSessions()
+            outboundRetries.clear()
+            publishInboundState()
+        }
+    }
+
+    /** Recria as sessões de envio após reentrar na sala com um novo `peerId`. */
+    fun restartOutbound(localPeerId: String, targetPeerIds: List<String>) {
+        executor.execute {
+            if (disposed) return@execute
+            this.localPeerId = localPeerId
+            if (localVideoTrack == null) return@execute
+            disposeOutboundSessions()
+            outboundRetries.clear()
+            targetPeerIds.forEach { createOutboundSession(localPeerId, it) }
+            reapplyOutboundEncodings()
+        }
+    }
+
     fun closeAllSessions() {
         executor.execute {
             stopScreenShareInternal()
-            inboundSessions.values.forEach { it.peerConnection.dispose() }
-            inboundSessions.clear()
+            disposeInboundSessions()
+            outboundRetries.clear()
             publishInboundState()
         }
     }
 
     fun dispose() {
+        if (disposed) return
+        disposed = true
         executor.execute {
             stopScreenShareInternal()
-            inboundSessions.values.forEach { it.peerConnection.dispose() }
-            inboundSessions.clear()
+            disposeInboundSessions()
+            outboundRetries.clear()
             _remoteStreams.value = emptyMap()
-            peerConnectionFactory.dispose()
-            eglBase.release()
+            runCatching { peerConnectionFactory.dispose() }
+            runCatching { eglBase.release() }
         }
         executor.shutdown()
+    }
+
+    private fun disposeInboundSessions() {
+        inboundSessions.values.forEach { runCatching { it.peerConnection.dispose() } }
+        inboundSessions.clear()
+    }
+
+    private fun disposeOutboundSessions() {
+        outboundSessions.values.forEach { runCatching { it.peerConnection.dispose() } }
+        outboundSessions.clear()
+        outboundRetryTickets.clear()
     }
 
     private fun createOutboundSession(myPeerId: String, targetPeerId: String) {
@@ -471,15 +594,24 @@ class WebRtcManager(
             rtcConfig,
             object : SimplePeerConnectionObserver() {
                 override fun onIceCandidate(candidate: IceCandidate) {
-                    signalingBridge.sendIceCandidate(
-                        targetPeerId = targetPeerId,
-                        streamPeerId = myPeerId,
-                        candidate = IceCandidatePayload(
-                            candidate = candidate.sdp,
-                            sdpMid = candidate.sdpMid,
-                            sdpMLineIndex = candidate.sdpMLineIndex,
-                        ),
-                    )
+                    executor.execute {
+                        if (outboundSessions[targetPeerId] !== session) return@execute
+                        signalingBridge.sendIceCandidate(
+                            targetPeerId = targetPeerId,
+                            streamPeerId = myPeerId,
+                            candidate = IceCandidatePayload(
+                                candidate = candidate.sdp,
+                                sdpMid = candidate.sdpMid,
+                                sdpMLineIndex = candidate.sdpMLineIndex,
+                            ),
+                        )
+                    }
+                }
+
+                override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState) {
+                    executor.execute {
+                        handleOutboundIceState(session, newState)
+                    }
                 }
             },
         ) ?: return
@@ -514,14 +646,16 @@ class WebRtcManager(
                     pc.setLocalDescription(
                         SimpleSdpObserver(
                             onSuccess = {
-                                signalingBridge.sendOffer(
-                                    targetPeerId = targetPeerId,
-                                    streamPeerId = myPeerId,
-                                    sdp = SessionDescriptionPayload(
-                                        type = SdpType.OFFER,
-                                        sdp = h264Offer.description,
-                                    ),
-                                )
+                                if (outboundSessions[targetPeerId] === session) {
+                                    signalingBridge.sendOffer(
+                                        targetPeerId = targetPeerId,
+                                        streamPeerId = myPeerId,
+                                        sdp = SessionDescriptionPayload(
+                                            type = SdpType.OFFER,
+                                            sdp = h264Offer.description,
+                                        ),
+                                    )
+                                }
                             },
                         ),
                         h264Offer,
@@ -550,22 +684,101 @@ class WebRtcManager(
     }
 
     private fun stopScreenShareInternal() {
-        outboundSessions.values.forEach { it.peerConnection.dispose() }
-        outboundSessions.clear()
+        // Invalida callbacks de projeção/captura antigos antes de descartá-los.
+        projectionGeneration++
+        disposeOutboundSessions()
+        outboundRetries.clear()
         runCatching { localVideoCapturer?.stopCapture() }
-        localVideoCapturer?.dispose()
+        runCatching { localVideoCapturer?.dispose() }
         localVideoCapturer = null
-        surfaceTextureHelper?.dispose()
+        runCatching { surfaceTextureHelper?.dispose() }
         surfaceTextureHelper = null
-        localVideoTrack?.dispose()
+        runCatching { localVideoTrack?.dispose() }
         localVideoTrack = null
-        localVideoSource?.dispose()
+        runCatching { localVideoSource?.dispose() }
         localVideoSource = null
-        localAudioTrack?.dispose()
+        runCatching { localAudioTrack?.dispose() }
         localAudioTrack = null
-        localAudioSource?.dispose()
+        runCatching { localAudioSource?.dispose() }
         localAudioSource = null
         localPeerId = null
+    }
+
+    /**
+     * Recuperação de ICE no envio: `Disconnected` ganha uma janela de graça
+     * (trocas de Wi-Fi/4G costumam se resolver sozinhas) e `Failed` recria a
+     * sessão com uma nova oferta, até [MAX_OUTBOUND_ICE_RETRIES] vezes.
+     */
+    private fun handleOutboundIceState(
+        session: OutboundSession,
+        newState: PeerConnection.IceConnectionState,
+    ) {
+        if (outboundSessions[session.targetPeerId] !== session) return
+        session.iceState = newState
+        when (newState) {
+            PeerConnection.IceConnectionState.CONNECTED,
+            PeerConnection.IceConnectionState.COMPLETED,
+            -> {
+                outboundRetries[session.targetPeerId] = 0
+                session.disconnectCheckScheduled = false
+            }
+
+            PeerConnection.IceConnectionState.DISCONNECTED -> {
+                if (!session.disconnectCheckScheduled) {
+                    session.disconnectCheckScheduled = true
+                    executor.schedule(
+                        {
+                            if (outboundSessions[session.targetPeerId] === session &&
+                                session.iceState == PeerConnection.IceConnectionState.DISCONNECTED
+                            ) {
+                                dropOutboundSession(session)
+                                scheduleOutboundRetry(session.streamPeerId, session.targetPeerId)
+                            }
+                        },
+                        ICE_DISCONNECTED_GRACE_MS,
+                        TimeUnit.MILLISECONDS,
+                    )
+                }
+            }
+
+            PeerConnection.IceConnectionState.FAILED -> {
+                dropOutboundSession(session)
+                scheduleOutboundRetry(session.streamPeerId, session.targetPeerId)
+            }
+
+            else -> Unit
+        }
+    }
+
+    private fun dropOutboundSession(session: OutboundSession) {
+        if (outboundSessions[session.targetPeerId] === session) {
+            outboundSessions.remove(session.targetPeerId)
+        }
+        runCatching { session.peerConnection.dispose() }
+    }
+
+    private fun scheduleOutboundRetry(myPeerId: String, targetPeerId: String) {
+        if (disposed || localVideoTrack == null || localPeerId != myPeerId) return
+        val attempts = outboundRetries[targetPeerId] ?: 0
+        if (attempts >= MAX_OUTBOUND_ICE_RETRIES) return
+        outboundRetries[targetPeerId] = attempts + 1
+        val ticket = ++retryTicketSeq
+        outboundRetryTickets[targetPeerId] = ticket
+        executor.schedule(
+            {
+                if (!disposed &&
+                    localVideoTrack != null &&
+                    localPeerId == myPeerId &&
+                    outboundRetryTickets[targetPeerId] == ticket &&
+                    !outboundSessions.containsKey(targetPeerId)
+                ) {
+                    createOutboundSession(myPeerId, targetPeerId)
+                    reapplyOutboundEncodings()
+                }
+            },
+            OUTBOUND_RETRY_DELAY_MS,
+            TimeUnit.MILLISECONDS,
+        )
     }
 
     private fun flushPendingCandidates(pc: PeerConnection, pending: MutableList<IceCandidate>) {
@@ -586,6 +799,10 @@ class WebRtcManager(
     }
 
     companion object {
+        private const val MAX_OUTBOUND_ICE_RETRIES = 3
+        private const val OUTBOUND_RETRY_DELAY_MS = 1_500L
+        private const val ICE_DISCONNECTED_GRACE_MS = 10_000L
+
         private val initLock = Any()
 
         @Volatile

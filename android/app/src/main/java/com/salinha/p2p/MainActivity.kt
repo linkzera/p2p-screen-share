@@ -12,10 +12,12 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.view.Surface
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -28,19 +30,33 @@ import com.salinha.p2p.state.RoomViewModel
 import com.salinha.p2p.ui.HomeScreen
 import com.salinha.p2p.ui.RoomScreen
 import com.salinha.p2p.ui.SalinhaTheme
+import com.salinha.p2p.webrtc.captureDimensions
 
 class MainActivity : ComponentActivity() {
     private val viewModel: RoomViewModel by viewModels()
 
     private var isFullscreen by mutableStateOf(false)
     private var isInPip by mutableStateOf(false)
+    private var isRequestingCapture by mutableStateOf(false)
+    private var includeMicrophone by mutableStateOf(false)
 
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            viewModel.startScreenShare(result.data!!)
+        isRequestingCapture = false
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            val preset = viewModel.uiState.value.qualityPreset
+            val (width, height) = captureDimensions(preset, isLandscapeScreen())
+            viewModel.startScreenShare(data, width, height, includeMicrophone)
         }
+    }
+
+    private val microphonePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (!granted) includeMicrophone = false
+        requestNotificationThenConsent()
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -67,6 +83,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             SalinhaTheme {
                 val uiState by viewModel.uiState.collectAsState()
+                // Android 12+: permite o sistema entrar em PiP sozinho ao sair do
+                // app com live ativa (transição suave, sem depender do
+                // onUserLeaveHint, que fica para versões anteriores).
+                val hasActiveLive =
+                    uiState.roomCode != null && uiState.peers.any { it.isStreaming }
+                LaunchedEffect(hasActiveLive) {
+                    setPictureInPictureAutoEnter(hasActiveLive)
+                }
                 if (uiState.roomCode == null) {
                     HomeScreen(
                         uiState = uiState,
@@ -81,6 +105,7 @@ class MainActivity : ComponentActivity() {
                         eglBase = viewModel.eglBase,
                         isFullscreen = isFullscreen,
                         isInPipMode = isInPip,
+                        isStartingScreenShare = isRequestingCapture || uiState.isStartingStream,
                         onToggleFullscreen = ::toggleFullscreen,
                         onFocusStream = viewModel::focusStream,
                         onToggleHideStream = viewModel::toggleHideStream,
@@ -105,12 +130,27 @@ class MainActivity : ComponentActivity() {
         super.onUserLeaveHint()
         val state = viewModel.uiState.value
         val hasActiveLive = state.roomCode != null && state.peers.any { it.isStreaming }
-        if (hasActiveLive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        // Android 12+ entra via setAutoEnterEnabled; aqui cobrimos 8–11.
+        if (hasActiveLive &&
+            !isFinishing &&
+            !isInPictureInPictureMode &&
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+        ) {
             val params = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(16, 9))
                 .build()
-            enterPictureInPictureMode(params)
+            // Alguns launchers/multi-window rejeitam a entrada em PiP.
+            runCatching { enterPictureInPictureMode(params) }
         }
+    }
+
+    private fun setPictureInPictureAutoEnter(enabled: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val params = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+            .setAutoEnterEnabled(enabled)
+            .build()
+        runCatching { setPictureInPictureParams(params) }
     }
 
     override fun onPictureInPictureModeChanged(
@@ -137,10 +177,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        // Em PiP a janela é pequena: não faz sentido reconfigurar a captura por
+        // causa dela (e a rotação reportada não é a da tela cheia).
+        if (isInPictureInPictureMode) return
         val preset = viewModel.uiState.value.qualityPreset
         val isLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val w = if (isLandscape) preset.width else preset.height
-        val h = if (isLandscape) preset.height else preset.width
+        val (w, h) = captureDimensions(preset, isLandscape)
         viewModel.updateCaptureOrientation(w, h)
     }
 
@@ -158,21 +200,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestScreenShare() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                return
-            }
+    private fun isLandscapeScreen(): Boolean {
+        val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
+        }
+        return rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270
+    }
+
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun requestScreenShare(includeMic: Boolean) {
+        // Evita dois pedidos de consentimento em sequência (o token do
+        // MediaProjection só pode ser usado uma vez).
+        if (isRequestingCapture) return
+        val state = viewModel.uiState.value
+        if (state.roomCode == null || state.isLocalStreaming || state.isStartingStream) return
+
+        isRequestingCapture = true
+        includeMicrophone = includeMic
+        if (includeMic && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        requestNotificationThenConsent()
+    }
+
+    private fun requestNotificationThenConsent() {
+        if (!isRequestingCapture) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
         }
         launchScreenCaptureConsent()
     }
 
     private fun launchScreenCaptureConsent() {
+        if (!isRequestingCapture) return
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())

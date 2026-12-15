@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.automirrored.filled.StopScreenShare
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CameraAlt
@@ -23,7 +24,8 @@ import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
-import androidx.compose.material.icons.filled.StopScreenShare
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Badge
@@ -64,11 +66,12 @@ fun RoomScreen(
     eglBase: EglBase?,
     isFullscreen: Boolean,
     isInPipMode: Boolean,
+    isStartingScreenShare: Boolean = false,
     onToggleFullscreen: () -> Unit,
     onFocusStream: (String) -> Unit,
     onToggleHideStream: (String) -> Unit,
     onVolumeChange: (String, Float) -> Unit,
-    onStartScreenShare: () -> Unit,
+    onStartScreenShare: (Boolean) -> Unit,
     onStartCameraShare: () -> Unit,
     onSwitchCamera: () -> Unit,
     onStopScreenShare: () -> Unit,
@@ -77,6 +80,7 @@ fun RoomScreen(
     onLeaveRoom: () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
+    var includeMicrophone by remember { mutableStateOf(false) }
     val focusedPeerId = uiState.focusedStreamPeerId
         ?: uiState.peers.firstOrNull { it.isStreaming }?.peerId
     val focusedStream = focusedPeerId?.let { uiState.remoteStreams[it] }
@@ -173,13 +177,34 @@ fun RoomScreen(
                                 containerColor = MaterialTheme.colorScheme.error,
                             ),
                         ) {
-                            Icon(Icons.Default.StopScreenShare, contentDescription = null)
+                            Icon(Icons.AutoMirrored.Filled.StopScreenShare, contentDescription = null)
                             Text(" Parar")
                         }
                     } else {
-                        OutlinedButton(onClick = onStartScreenShare) {
+                        IconButton(
+                            onClick = { includeMicrophone = !includeMicrophone },
+                            enabled = !isStartingScreenShare,
+                        ) {
+                            Icon(
+                                if (includeMicrophone) Icons.Default.Mic else Icons.Default.MicOff,
+                                contentDescription = if (includeMicrophone) {
+                                    "Desligar microfone na transmissão"
+                                } else {
+                                    "Ligar microfone na transmissão"
+                                },
+                                tint = if (includeMicrophone) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { onStartScreenShare(includeMicrophone) },
+                            enabled = !isStartingScreenShare,
+                        ) {
                             Icon(Icons.Default.Cast, contentDescription = null)
-                            Text(" Transmitir")
+                            Text(if (isStartingScreenShare) " Iniciando..." else " Transmitir")
                         }
                         IconButton(onClick = onStartCameraShare) {
                             Icon(Icons.Default.CameraAlt, contentDescription = "Transmitir câmera")
