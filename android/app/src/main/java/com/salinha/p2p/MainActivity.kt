@@ -53,8 +53,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         // Keep Bluetooth headphones in high-quality A2DP media mode when watching streams.
-        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        audioManager.mode = AudioManager.MODE_NORMAL
+        runCatching {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            audioManager?.mode = AudioManager.MODE_NORMAL
+        }
 
         setContent {
             SalinhaTheme {
@@ -80,6 +82,7 @@ class MainActivity : ComponentActivity() {
                         onStartScreenShare = ::requestScreenShare,
                         onStopScreenShare = viewModel::stopScreenShare,
                         onSelectQuality = viewModel::setQualityPreset,
+                        onDismissError = viewModel::clearError,
                         onLeaveRoom = {
                             if (isFullscreen) toggleFullscreen()
                             viewModel.leaveRoom()

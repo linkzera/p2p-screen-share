@@ -33,6 +33,30 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Run Android unit tests and lint
+      - name: Run Android unit tests, lint and release R8 build
         working-directory: android
-        run: gradle testDebugUnitTest lintDebug --no-daemon
+        run: gradle testDebugUnitTest lintDebug assembleRelease --no-daemon
+
+      - name: Verify critical JNI/WebRTC classes survive R8 minification
+        run: |
+          python3 - <<'PY'
+          import glob, sys, zipfile
+
+          apks = glob.glob("android/app/build/outputs/apk/release/*.apk")
+          if not apks:
+              sys.exit("Release APK not found")
+          apk_path = apks[0]
+          with zipfile.ZipFile(apk_path) as z:
+              dex_blobs = [z.read(name) for name in z.namelist() if name.endswith(".dex")]
+          combined = b"".join(dex_blobs)
+          required = [
+              b"Lorg/jni_zero/JniZero;",
+              b"Lorg/webrtc/PeerConnectionFactory;",
+              b"Lcom/salinha/p2p/MainActivity;",
+              b"Lcom/salinha/p2p/state/RoomViewModel;",
+          ]
+          missing = [sym.decode() for sym in required if sym not in combined]
+          if missing:
+              sys.exit(f"Missing required classes in release APK ({apk_path}): {missing}")
+          print(f"Verified {len(required)} required classes in {apk_path}")
+          PY

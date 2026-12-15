@@ -177,14 +177,16 @@ class SignalingClient(
                     _connectionState.value = ConnectionState.CONNECTED
                     _events.tryEmit(SignalingEvent.Connected)
 
-                    activeRoom?.let { room ->
-                        send(
-                            ClientMessage.JoinRoom(
-                                roomCode = room.roomCode,
-                                displayName = room.displayName.ifBlank { null },
-                                password = room.password,
-                            ),
-                        )
+                    if (isReconnect) {
+                        activeRoom?.let { room ->
+                            send(
+                                ClientMessage.JoinRoom(
+                                    roomCode = room.roomCode,
+                                    displayName = room.displayName.ifBlank { null },
+                                    password = room.password,
+                                ),
+                            )
+                        }
                     }
                 }
 

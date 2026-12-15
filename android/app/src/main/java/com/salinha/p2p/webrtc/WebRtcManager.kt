@@ -54,7 +54,7 @@ class WebRtcManager(
 ) {
     private val appContext = context.applicationContext
     private val executor = Executors.newSingleThreadExecutor()
-    val eglBase: EglBase = EglBase.create()
+    val eglBase: EglBase
 
     private val iceServers: List<PeerConnection.IceServer> =
         IceServersConfig.parse(BuildConfig.DEFAULT_ICE_SERVERS_JSON)
@@ -98,25 +98,32 @@ class WebRtcManager(
     val remoteStreams: StateFlow<Map<String, RemoteStreamUi>> = _remoteStreams.asStateFlow()
 
     init {
-        PeerConnectionFactory.initialize(
-            PeerConnectionFactory.InitializationOptions.builder(appContext)
-                .setEnableInternalTracer(false)
-                .createInitializationOptions(),
-        )
+        ensureFactoryInitialized(appContext)
+        val createdEglBase = EglBase.create()
+        try {
+            val audioModule = JavaAudioDeviceModule.builder(appContext)
+                .setUseHardwareAcousticEchoCanceler(false)
+                .setUseHardwareNoiseSuppressor(false)
+                .createAudioDeviceModule()
 
-        val audioModule = JavaAudioDeviceModule.builder(appContext)
-            .setUseHardwareAcousticEchoCanceler(false)
-            .setUseHardwareNoiseSuppressor(false)
-            .createAudioDeviceModule()
+            val encoderFactory = DefaultVideoEncoderFactory(createdEglBase.eglBaseContext, true, true)
+            val decoderFactory = DefaultVideoDecoderFactory(createdEglBase.eglBaseContext)
 
-        val encoderFactory = DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
-        val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
-
-        peerConnectionFactory = PeerConnectionFactory.builder()
-            .setAudioDeviceModule(audioModule)
-            .setVideoEncoderFactory(encoderFactory)
-            .setVideoDecoderFactory(decoderFactory)
-            .createPeerConnectionFactory()
+            peerConnectionFactory = try {
+                PeerConnectionFactory.builder()
+                    .setAudioDeviceModule(audioModule)
+                    .setVideoEncoderFactory(encoderFactory)
+                    .setVideoDecoderFactory(decoderFactory)
+                    .createPeerConnectionFactory()
+            } finally {
+                audioModule.release()
+            }
+            eglBase = createdEglBase
+        } catch (t: Throwable) {
+            runCatching { createdEglBase.release() }
+            runCatching { executor.shutdownNow() }
+            throw t
+        }
     }
 
     fun handleOffer(fromPeerId: String, streamPeerId: String, payload: SessionDescriptionPayload) {
@@ -302,47 +309,53 @@ class WebRtcManager(
         includeMicrophone: Boolean,
         targetPeerIds: List<String>,
         onProjectionStopped: () -> Unit,
+        onError: (Throwable) -> Unit = {},
     ) {
         executor.execute {
-            stopScreenShareInternal()
-            this.localPeerId = localPeerId
-            this.currentQuality = quality
+            try {
+                stopScreenShareInternal()
+                this.localPeerId = localPeerId
+                this.currentQuality = quality
 
-            val capturer = ScreenCapturerAndroid(
-                mediaProjectionResultData,
-                object : android.media.projection.MediaProjection.Callback() {
-                    override fun onStop() {
-                        onProjectionStopped()
+                val capturer = ScreenCapturerAndroid(
+                    mediaProjectionResultData,
+                    object : android.media.projection.MediaProjection.Callback() {
+                        override fun onStop() {
+                            onProjectionStopped()
+                        }
+                    },
+                )
+                val helper = SurfaceTextureHelper.create("SalinhaScreenCapture", eglBase.eglBaseContext)
+                val videoSource = peerConnectionFactory.createVideoSource(true)
+                localVideoCapturer = capturer
+                surfaceTextureHelper = helper
+                localVideoSource = videoSource
+
+                capturer.initialize(helper, appContext, videoSource.capturerObserver)
+                capturer.startCapture(quality.width, quality.height, quality.fps)
+
+                val videoTrack = peerConnectionFactory.createVideoTrack("salinha_video_$localPeerId", videoSource)
+                videoTrack.setEnabled(true)
+                localVideoTrack = videoTrack
+
+                if (includeMicrophone) {
+                    val audioConstraints = MediaConstraints().apply {
+                        mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                        mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
                     }
-                },
-            )
-            val helper = SurfaceTextureHelper.create("SalinhaScreenCapture", eglBase.eglBaseContext)
-            val videoSource = peerConnectionFactory.createVideoSource(true)
-            capturer.initialize(helper, appContext, videoSource.capturerObserver)
-            capturer.startCapture(quality.width, quality.height, quality.fps)
-
-            val videoTrack = peerConnectionFactory.createVideoTrack("salinha_video_$localPeerId", videoSource)
-            videoTrack.setEnabled(true)
-
-            if (includeMicrophone) {
-                val audioConstraints = MediaConstraints().apply {
-                    mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                    val audioSource = peerConnectionFactory.createAudioSource(audioConstraints)
+                    val audioTrack = peerConnectionFactory.createAudioTrack("salinha_audio_$localPeerId", audioSource)
+                    audioTrack.setEnabled(true)
+                    localAudioSource = audioSource
+                    localAudioTrack = audioTrack
                 }
-                val audioSource = peerConnectionFactory.createAudioSource(audioConstraints)
-                val audioTrack = peerConnectionFactory.createAudioTrack("salinha_audio_$localPeerId", audioSource)
-                audioTrack.setEnabled(true)
-                localAudioSource = audioSource
-                localAudioTrack = audioTrack
-            }
 
-            localVideoCapturer = capturer
-            surfaceTextureHelper = helper
-            localVideoSource = videoSource
-            localVideoTrack = videoTrack
-
-            targetPeerIds.forEach { targetId ->
-                createOutboundSession(localPeerId, targetId)
+                targetPeerIds.forEach { targetId ->
+                    createOutboundSession(localPeerId, targetId)
+                }
+            } catch (t: Throwable) {
+                stopScreenShareInternal()
+                onError(t)
             }
         }
     }
@@ -535,6 +548,26 @@ class WebRtcManager(
                 volume = s.volume,
                 iceState = s.iceState,
             )
+        }
+    }
+
+    companion object {
+        private val initLock = Any()
+
+        @Volatile
+        private var factoryInitialized = false
+
+        private fun ensureFactoryInitialized(appContext: Context) {
+            if (factoryInitialized) return
+            synchronized(initLock) {
+                if (factoryInitialized) return
+                PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(appContext)
+                        .setEnableInternalTracer(false)
+                        .createInitializationOptions(),
+                )
+                factoryInitialized = true
+            }
         }
     }
 }
