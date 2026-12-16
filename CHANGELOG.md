@@ -2,6 +2,10 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.8.8
+
+- **Janela PiP no desktop**: a janela PiP mostra só a transmissão, sem moldura e sem sombra do Windows e sem barra interna de controles; redimensiona pelas bordas e cantos, arrastar no centro move a janela, e mutar/fechar ficam no menu do botão direito.
+
 ## v0.8.7
 
 - **Transmissão de câmera no Android**: permite transmitir com a câmera frontal ou traseira e alternar entre elas durante a live.
