@@ -62,28 +62,6 @@ describe('signaling server', () => {
     }
   }
 
-  async function waitForHealthzCounts(
-    port: number,
-    want: { rooms: number; peers: number },
-    timeoutMs: number,
-  ): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    for (let attempt = 0; ; attempt++) {
-      const counts = await fetchHealthzCounts(port);
-      if (counts.rooms === want.rooms && counts.peers === want.peers) {
-        return;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `healthz timeout: wanted rooms=${want.rooms} peers=${want.peers}, got ${counts.rooms}/${counts.peers}`,
-        );
-      }
-      if (attempt > 0) {
-        await new Promise((r) => setTimeout(r, 15));
-      }
-    }
-  }
-
   const joinRetryErrorCodes = new Set(['ROOM_ENDED', 'ROOM_FULL', 'RATE_LIMITED'] as const);
 
   /** Aguarda até `join-room` retornar `room-joined` (ex.: após tombstone TTL). */
