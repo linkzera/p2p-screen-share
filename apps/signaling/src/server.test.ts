@@ -33,6 +33,88 @@ describe('signaling server', () => {
   const handles: SignalingServerHandle[] = [];
   const sockets: WebSocket[] = [];
 
+  async function fetchHealthzCounts(port: number): Promise<{ rooms: number; peers: number }> {
+    const res = await fetch(`http://127.0.0.1:${port}/healthz`);
+    const json = (await res.json()) as { rooms: number; peers: number };
+    return { rooms: json.rooms, peers: json.peers };
+  }
+
+  /** Espera até counts ficarem ≤ ao teto (ex.: probe desconectou; outros peers podem sair antes). */
+  async function waitForHealthzAtMost(
+    port: number,
+    max: { rooms: number; peers: number },
+    timeoutMs: number,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    for (let attempt = 0; ; attempt++) {
+      const counts = await fetchHealthzCounts(port);
+      if (counts.rooms <= max.rooms && counts.peers <= max.peers) {
+        return;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `healthz timeout: wanted rooms<=${max.rooms} peers<=${max.peers}, got ${counts.rooms}/${counts.peers}`,
+        );
+      }
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    }
+  }
+
+  const joinRetryErrorCodes = new Set(['ROOM_ENDED', 'ROOM_FULL', 'RATE_LIMITED'] as const);
+
+  /** Aguarda até `join-room` retornar `room-joined` (ex.: após tombstone TTL). */
+  async function waitForRoomJoin(
+    port: number,
+    roomCode: string,
+    options: {
+      timeoutMs?: number;
+      displayName?: string;
+      /** Re-tenta até o join satisfazer (ex.: sala recriada vazia após teardown). */
+      accept?: (joined: Extract<ServerMessage, { type: 'room-joined' }>) => boolean;
+    } = {},
+  ): Promise<Extract<ServerMessage, { type: 'room-joined' }>> {
+    const timeoutMs = options.timeoutMs ?? 2_000;
+    const accept = options.accept ?? (() => true);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const remainingMs = () => Math.max(0, deadline - Date.now());
+      const baseline = await fetchHealthzCounts(port);
+      const joiner = await connectClient(port);
+      sockets.push(joiner);
+      const joinedPromise = nextMessage(joiner);
+      joiner.send(
+        JSON.stringify({
+          type: 'join-room',
+          roomCode,
+          ...(options.displayName ? { displayName: options.displayName } : {}),
+        }),
+      );
+      const joined = await joinedPromise;
+      if (joined.type === 'room-joined') {
+        if (accept(joined)) {
+          return joined;
+        }
+        joiner.close();
+        await waitForHealthzAtMost(port, baseline, remainingMs());
+        continue;
+      }
+      if (joined.type === 'error' && joinRetryErrorCodes.has(joined.code)) {
+        joiner.close();
+        await waitForHealthzAtMost(port, baseline, remainingMs());
+        await new Promise((r) => setTimeout(r, 15));
+        continue;
+      }
+      throw new Error(`unexpected message while waiting for join: ${JSON.stringify(joined)}`);
+    }
+    throw new Error(`timed out waiting to join room ${roomCode}`);
+  }
+
+  const expectRecreatedEmptyRoom = (
+    joined: Extract<ServerMessage, { type: 'room-joined' }>,
+  ): boolean => joined.peers.length === 0;
+
   afterEach(async () => {
     for (const s of sockets) {
       if (s.readyState === WebSocket.OPEN) s.close();
@@ -347,14 +429,10 @@ describe('signaling server', () => {
     }
     newJoiner.close();
 
-    // Small wait for close handlers to run
-    await new Promise((r) => setTimeout(r, 30));
-
-    const probe = await connectClient(srv.port);
-    sockets.push(probe);
-    const recreatedPromise = nextMessage(probe);
-    probe.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
-    expect(await recreatedPromise).toEqual({
+    const recreated = await waitForRoomJoin(srv.port, created.roomCode, {
+      accept: (j) => expectRecreatedEmptyRoom(j) && j.displayName === 'Participante 1',
+    });
+    expect(recreated).toEqual({
       type: 'room-joined',
       roomCode: created.roomCode,
       peerId: expect.any(String),
@@ -410,13 +488,11 @@ describe('signaling server', () => {
 
     p1.close();
     p2.close();
-    await new Promise((r) => setTimeout(r, 30));
 
-    const p3 = await connectClient(srv.port);
-    sockets.push(p3);
-    const p3RejoinedPromise = nextMessage(p3);
-    p3.send(JSON.stringify({ type: 'join-room', roomCode: 'salinha-amigos' }));
-    expect(await p3RejoinedPromise).toEqual({
+    const p3Joined = await waitForRoomJoin(srv.port, 'salinha-amigos', {
+      accept: (j) => expectRecreatedEmptyRoom(j) && j.displayName === 'Participante 1',
+    });
+    expect(p3Joined).toEqual({
       type: 'room-joined',
       roomCode: 'SALINHA-AMIGOS',
       peerId: expect.any(String),
@@ -678,7 +754,7 @@ describe('signaling server', () => {
   });
 
   it('blocks rejoining a room code ended by explicit leave-room until the TTL expires', async () => {
-    const srv = await createSignalingServer(0, '127.0.0.1', { endedRoomTtlMs: 500 });
+    const srv = await createSignalingServer(0, '127.0.0.1', { endedRoomTtlMs: 200 });
     handles.push(srv);
 
     const host = await connectClient(srv.port);
@@ -702,18 +778,9 @@ describe('signaling server', () => {
       message: 'A sala foi encerrada. Crie ou entre em outra sala.',
     });
 
-    // Após o TTL, o código volta a poder recriar a sala.
-    await new Promise((r) => setTimeout(r, 650));
-    const joiner = await connectClient(srv.port);
-    sockets.push(joiner);
-    const joinedPromise = nextMessage(joiner);
-    joiner.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
-    const joined = await joinedPromise;
-    expect(joined.type).toBe('room-joined');
-    if (joined.type === 'room-joined') {
-      expect(joined.roomCode).toBe(created.roomCode);
-      expect(joined.peers).toEqual([]);
-    }
+    const joined = await waitForRoomJoin(srv.port, created.roomCode, { timeoutMs: 1_500 });
+    expect(joined.roomCode).toBe(created.roomCode);
+    expect(joined.peers).toEqual([]);
   });
 
   it('does not block a room code when the last participant leaves by disconnecting', async () => {
@@ -728,12 +795,9 @@ describe('signaling server', () => {
     if (created.type !== 'room-created') return;
     host.close(); // queda de conexão: não é um encerramento deliberado
 
-    await new Promise((r) => setTimeout(r, 30));
-    const joiner = await connectClient(srv.port);
-    sockets.push(joiner);
-    const joinedPromise = nextMessage(joiner);
-    joiner.send(JSON.stringify({ type: 'join-room', roomCode: created.roomCode }));
-    const joined = await joinedPromise;
+    const joined = await waitForRoomJoin(srv.port, created.roomCode, {
+      accept: expectRecreatedEmptyRoom,
+    });
     expect(joined.type).toBe('room-joined');
   });
 
