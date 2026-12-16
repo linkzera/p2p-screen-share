@@ -156,6 +156,8 @@ jobs:
     if: ${{ !cancelled() && needs.verify.result == 'success' && needs.create-release.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
 
     steps:
       - name: Require signaling URL for tagged releases

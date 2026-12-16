@@ -2,6 +2,7 @@ package com.salinha.p2p.signaling
 
 import com.salinha.p2p.protocol.ClientMessage
 import com.salinha.p2p.protocol.ServerMessage
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
@@ -60,7 +61,7 @@ class SignalingClientTest {
         try {
             val client = SignalingClient()
             val wsUrl = server.url("/").toString().replaceFirst("http://", "ws://")
-            val roomCreated = async {
+            val roomCreated = async(start = CoroutineStart.UNDISPATCHED) {
                 withTimeout(5_000) {
                     client.events.filterIsInstance<SignalingEvent.MessageReceived>().first()
                 }
@@ -108,7 +109,7 @@ class SignalingClientTest {
             val client = SignalingClient()
             client.setActiveRoom(ActiveRoomSession("ABC123", "Amigo", null))
             val wsUrl = server.url("/").toString().replaceFirst("http://", "ws://")
-            val roomJoined = async {
+            val roomJoined = async(start = CoroutineStart.UNDISPATCHED) {
                 withTimeout(5_000) {
                     client.events.filterIsInstance<SignalingEvent.MessageReceived>().first()
                 }

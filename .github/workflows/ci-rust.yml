@@ -91,6 +91,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     needs: rust-fmt
+    env:
+      RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
 
     steps:
       - uses: actions/checkout@v5
