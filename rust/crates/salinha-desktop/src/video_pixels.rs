@@ -4,9 +4,7 @@ use eframe::egui::Color32;
 pub(crate) fn rgba_bytes_into_color32_pixels(rgba: Vec<u8>) -> Vec<Color32> {
     debug_assert_eq!(rgba.len() % 4, 0);
     rgba.chunks_exact(4)
-        .map(|chunk| {
-            Color32::from_rgba_unmultiplied(chunk[0], chunk[1], chunk[2], chunk[3])
-        })
+        .map(|chunk| Color32::from_rgba_unmultiplied(chunk[0], chunk[1], chunk[2], chunk[3]))
         .collect()
 }
 
