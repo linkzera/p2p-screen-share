@@ -57,7 +57,7 @@ Para alterações Rust, execute também os três comandos Cargo acima. Para Andr
 
 ## Convenções
 
-- **Versões**: a fonte única é `package.json`; execute `npm run version:sync` para propagar a versão aos pacotes npm, workspace Cargo e `android/version.properties`. `npm run version:check` verifica a sincronização.
+- **Versões**: a fonte única é `package.json`; execute `npm run version:sync` para propagar a versão aos pacotes npm, `rust/Cargo.toml`, pacotes `salinha-*` em `rust/Cargo.lock` e `android/version.properties`. `npm run version:check` verifica a sincronização e falha se o lock divergir ou não tiver pacotes `salinha-*`.
 - Tipos TypeScript estritos; evite `any` e asserts `!` sem necessidade.
 - Mudanças de protocolo devem manter compatibilidade e limites de tamanho e atualizar os consumidores TS, Rust e Android quando aplicável.
 - Teste comportamento observável; para bugs, reproduza o problema antes da correção quando viável. Use mocks apenas nas fronteiras externas.
