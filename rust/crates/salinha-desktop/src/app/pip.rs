@@ -103,6 +103,10 @@ impl SalinhaApp {
                 });
 
                 Self::draw_video_slot(textures, ui, &peer_id, &frame_slot);
+
+                // Sem moldura do SO não há borda para redimensionar: faixas
+                // finas nas bordas e cantos iniciam o resize nativo.
+                pip_resize_handles(ui);
             },
         );
 
@@ -119,3 +123,32 @@ impl SalinhaApp {
     }
 }
 
+/// Faixas invisíveis nas bordas/cantos da PiP sem moldura que mostram o cursor
+/// de resize e repassam o arraste para o SO (`BeginResize`).
+fn pip_resize_handles(ui: &egui::Ui) {
+    use egui::{CursorIcon, Rect, ResizeDirection, Sense, ViewportCommand, pos2};
+
+    const EDGE: f32 = 6.0;
+    const CORNER: f32 = 14.0;
+
+    let r = ui.ctx().viewport_rect();
+    let (l, t, rr, b) = (r.left(), r.top(), r.right(), r.bottom());
+    let handles = [
+        (Rect::from_min_max(pos2(l, t), pos2(l + CORNER, t + CORNER)), ResizeDirection::NorthWest, CursorIcon::ResizeNorthWest),
+        (Rect::from_min_max(pos2(rr - CORNER, t), pos2(rr, t + CORNER)), ResizeDirection::NorthEast, CursorIcon::ResizeNorthEast),
+        (Rect::from_min_max(pos2(l, b - CORNER), pos2(l + CORNER, b)), ResizeDirection::SouthWest, CursorIcon::ResizeSouthWest),
+        (Rect::from_min_max(pos2(rr - CORNER, b - CORNER), pos2(rr, b)), ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast),
+        (Rect::from_min_max(pos2(l + CORNER, t), pos2(rr - CORNER, t + EDGE)), ResizeDirection::North, CursorIcon::ResizeNorth),
+        (Rect::from_min_max(pos2(l + CORNER, b - EDGE), pos2(rr - CORNER, b)), ResizeDirection::South, CursorIcon::ResizeSouth),
+        (Rect::from_min_max(pos2(l, t + CORNER), pos2(l + EDGE, b - CORNER)), ResizeDirection::West, CursorIcon::ResizeWest),
+        (Rect::from_min_max(pos2(rr - EDGE, t + CORNER), pos2(rr, b - CORNER)), ResizeDirection::East, CursorIcon::ResizeEast),
+    ];
+    for (i, (rect, dir, cursor)) in handles.into_iter().enumerate() {
+        let resp = ui
+            .interact(rect, egui::Id::new(("salinha-pip-resize", i)), Sense::drag())
+            .on_hover_and_drag_cursor(cursor);
+        if resp.drag_started() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
+        }
+    }
+}
