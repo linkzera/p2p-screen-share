@@ -129,6 +129,7 @@ pub struct SalinhaApp {
     pending_auto_stream: Option<PendingAutoStream>,
     show_lobby_server: bool,
     lobby_focus_target: Option<&'static str>,
+    capture_catalog_loaded: bool,
 }
 
 impl SalinhaApp {
@@ -137,13 +138,12 @@ impl SalinhaApp {
 
         let prefs = load_prefs();
         salinha_media::set_hw_accel_disabled(prefs.disable_hw_accel);
-        let sources = list_video_sources().unwrap_or_default();
-        let selected_source_id = sources.first().map(|s| s.id.clone()).unwrap_or_default();
-        let audio_apps = if supports_app_audio_isolation() {
-            list_audio_apps()
-        } else {
-            Vec::new()
-        };
+        let selected_source_id = prefs
+            .last_capture
+            .as_ref()
+            .map(|c| c.source_id.clone())
+            .unwrap_or_default();
+        let audio_apps = Vec::new();
         let matched_audio_pid = find_matching_audio_pid(&selected_source_id, &audio_apps);
         let default_audio_mode = match matched_audio_pid {
             Some(pid) => AudioCaptureMode::App(pid),
@@ -187,7 +187,7 @@ impl SalinhaApp {
             prefs,
             room_input,
             password_input: String::new(),
-            sources,
+            sources: Vec::new(),
             selected_source_id,
             audio_apps,
             selected_audio_pid,
@@ -229,7 +229,17 @@ impl SalinhaApp {
             pending_auto_stream: None,
             show_lobby_server: false,
             lobby_focus_target: None,
+            capture_catalog_loaded: false,
         }
+    }
+
+    pub(super) fn ensure_capture_catalog(&mut self) {
+        if self.capture_catalog_loaded {
+            return;
+        }
+        self.refresh_sources();
+        self.capture_catalog_loaded = true;
+        self.sync_audio_to_selected_source();
     }
 
     fn sync_audio_to_selected_source(&mut self) {
@@ -755,9 +765,9 @@ impl SalinhaApp {
             if frame.width > 0 && frame.height > 0 && frame.revision != current_rev {
                 Some((
                     frame.revision,
-                    ColorImage::from_rgba_unmultiplied(
+                    ColorImage::new(
                         [frame.width as usize, frame.height as usize],
-                        &frame.rgba,
+                        frame.pixels.clone(),
                     ),
                 ))
             } else {

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use eframe::egui;
+use eframe::egui::{self, Color32};
 use salinha_media::{AudioCaptureMode, AudioPlayer};
 use salinha_rtc::{EncodedAudioFrame, EncodedVideoFrame, InboundVideoStats, QualityPreset};
 
@@ -33,7 +33,8 @@ pub struct SharedVideoFrame {
     pub width: u32,
     pub height: u32,
     pub revision: u64,
-    pub rgba: Vec<u8>,
+    /// Pixels já no formato da textura egui; preenchidos na thread de decode/preview.
+    pub pixels: Vec<Color32>,
 }
 
 #[derive(Debug, Clone)]

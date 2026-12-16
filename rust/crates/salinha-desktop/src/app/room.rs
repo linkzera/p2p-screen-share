@@ -130,6 +130,7 @@ impl SalinhaApp {
     }
 
     pub(super) fn render_stage(&mut self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
+        self.ensure_capture_catalog();
         // Bottom docked stream control bar
         egui::Panel::bottom("control_dock")
             .frame(
