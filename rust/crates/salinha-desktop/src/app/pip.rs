@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use eframe::egui::{self, RichText};
+use eframe::egui;
 
 use crate::session::{SessionCommand, SessionSnapshot};
-use crate::theme::{self, TEXT_PRIMARY};
 
 use super::SalinhaApp;
 
@@ -31,6 +30,8 @@ impl SalinhaApp {
 
     /// Mini-janela flutuante (PiP) sempre no topo com o stream do peer.
     /// Equivalente nativo do PiP do browser: viewport secundária `always_on_top`.
+    /// Sem moldura: janela sem decorações, sem sombra e sem barra interna;
+    /// mover = arrastar o vídeo, mutar/fechar = botão direito ou o tile.
     pub(super) fn render_pip_viewport(&mut self, ctx: &egui::Context, snap: &SessionSnapshot) {
         let Some(pip_id) = self.pip_peer_id.clone() else {
             self.pip_was_open = false;
@@ -67,31 +68,40 @@ impl SalinhaApp {
                 .with_inner_size([480.0, 320.0])
                 .with_min_inner_size([240.0, 180.0])
                 .with_always_on_top()
-                .with_resizable(true),
+                .with_resizable(true)
+                // Sem barra de título/bordas do SO e sem sombra: só o vídeo.
+                .with_decorations(false)
+                .with_has_shadow(false),
             |ui, _class| {
                 still_open = true;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&display_name)
-                            .size(13.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(theme::secondary_button("Fechar")).clicked() {
-                            close_requested = true;
-                        }
-                        let mute_label = if muted { "Desmutar" } else { "Mutar" };
-                        if ui.add(theme::secondary_button(mute_label)).clicked() {
-                            let _ = cmd_tx.send(SessionCommand::SetPeerAudio {
-                                peer_id: peer_id.clone(),
-                                muted: !muted,
-                                volume,
-                            });
-                        }
-                    });
+                // Arrastar em qualquer ponto do vídeo move a janela (não há
+                // mais barra de título).
+                let drag = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("salinha-pip-drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                // Botão direito abre um menu com as ações que ficavam na barra.
+                drag.context_menu(|ui| {
+                    let mute_label = if muted { "Desmutar" } else { "Mutar" };
+                    if ui.button(mute_label).clicked() {
+                        let _ = cmd_tx.send(SessionCommand::SetPeerAudio {
+                            peer_id: peer_id.clone(),
+                            muted: !muted,
+                            volume,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Fechar PiP").clicked() {
+                        close_requested = true;
+                        ui.close();
+                    }
                 });
-                ui.add_space(4.0);
+
                 Self::draw_video_slot(textures, ui, &peer_id, &frame_slot);
             },
         );
@@ -108,3 +118,4 @@ impl SalinhaApp {
         }
     }
 }
+
