@@ -119,9 +119,9 @@ class SignalingClientTest {
                 client.connectionState.first { it == ConnectionState.CONNECTED }
             }
             assertEquals(
+                "join-room não deve ser enviado automaticamente na conexão inicial",
                 0,
                 received.count { it.contains("\"join-room\"") },
-                "join-room não deve ser enviado automaticamente na conexão inicial",
             )
             assertTrue(client.send(ClientMessage.JoinRoom(roomCode = "ABC123", displayName = "Amigo")))
 
