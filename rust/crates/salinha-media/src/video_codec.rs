@@ -341,7 +341,7 @@ fn decode_openh264(
                 if w > 0 && h > 0 {
                     let needed = w * h * 4;
                     if out_rgba.len() != needed {
-                        out_rgba.resize(needed, 255);
+                        out_rgba.resize(needed, 0);
                     }
                     yuv.write_rgba8(out_rgba);
                     latest_dims = Some((w as u32, h as u32));

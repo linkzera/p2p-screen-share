@@ -7,6 +7,7 @@ mod peer_audio;
 mod session;
 mod theme;
 mod update;
+mod video_pixels;
 
 use app::SalinhaApp;
 use eframe::egui;

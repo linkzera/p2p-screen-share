@@ -31,6 +31,7 @@ impl SalinhaApp {
     }
 
     pub(super) fn render_lobby(&mut self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
+        self.ensure_capture_catalog();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_PRIMARY))
             .show(ui, |ui| {

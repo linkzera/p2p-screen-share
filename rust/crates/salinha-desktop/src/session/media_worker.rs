@@ -16,6 +16,8 @@ use salinha_rtc::{
 use tokio::sync::mpsc;
 use tracing::warn;
 
+use crate::video_pixels::{color32_pixels_into_rgba_bytes, rgba_bytes_into_color32_pixels};
+
 use super::state::{InternalMediaMsg, SessionSnapshot, SharedVideoFrame};
 
 /// Teto para aguardar threads de mídia no encerramento: um hang de driver
@@ -181,15 +183,16 @@ fn swap_shared_frame(
     rgba: Vec<u8>,
 ) -> Vec<u8> {
     let mut recycled = Vec::new();
+    let pixels = rgba_bytes_into_color32_pixels(rgba);
     if let Ok(mut guard) = slot.lock() {
         if let Some(prev) = guard.take() {
-            recycled = prev.rgba;
+            recycled = color32_pixels_into_rgba_bytes(prev.pixels);
         }
         *guard = Some(SharedVideoFrame {
             width,
             height,
             revision,
-            rgba,
+            pixels,
         });
     }
     recycled
@@ -448,7 +451,7 @@ pub(super) fn spawn_media_capture_worker(
                                     width: frame.width,
                                     height: frame.height,
                                     revision: preview_rev,
-                                    rgba: frame.data,
+                                    pixels: rgba_bytes_into_color32_pixels(frame.data),
                                 });
                             }
                             egui_ctx.request_repaint();
