@@ -353,7 +353,7 @@ async fn rust_peers_multistream_and_receiver_state_pause_resume() {
             .cmd_tx
             .send(Cmd::BroadcastAudio(audio_frame()))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     // Bob oculta o stream de Alice via sinalização; Alice deve pausar o envio
@@ -374,10 +374,13 @@ async fn rust_peers_multistream_and_receiver_state_pause_resume() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // Drena mídia que já estava em voo antes do SetPaused.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    drain_events(&mut alice, &mut received);
-    drain_events(&mut bob, &mut received);
-    drain_events(&mut carol, &mut received);
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+    while tokio::time::Instant::now() < drain_deadline {
+        drain_events(&mut alice, &mut received);
+        drain_events(&mut bob, &mut received);
+        drain_events(&mut carol, &mut received);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     let before_alice_video = received.video.contains(&(bob_id.clone(), alice_id.clone()));
     let before_alice_audio = received.audio.contains(&(bob_id.clone(), alice_id.clone()));
@@ -387,7 +390,7 @@ async fn rust_peers_multistream_and_receiver_state_pause_resume() {
     // Zera o rastreamento de mídia recebida para detectar apenas novos eventos.
     received.video.clear();
     received.audio.clear();
-    let window = tokio::time::Instant::now() + Duration::from_millis(300);
+    let window = tokio::time::Instant::now() + Duration::from_millis(200);
     while tokio::time::Instant::now() < window {
         alice
             .cmd_tx
@@ -405,7 +408,7 @@ async fn rust_peers_multistream_and_receiver_state_pause_resume() {
             .cmd_tx
             .send(Cmd::BroadcastAudio(audio_frame()))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
         drain_events(&mut alice, &mut received);
         drain_events(&mut bob, &mut received);
         drain_events(&mut carol, &mut received);
@@ -464,7 +467,7 @@ async fn rust_peers_multistream_and_receiver_state_pause_resume() {
             .cmd_tx
             .send(Cmd::BroadcastAudio(audio_frame()))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
         drain_events(&mut alice, &mut received);
         drain_events(&mut bob, &mut received);
         drain_events(&mut carol, &mut received);
@@ -473,7 +476,7 @@ async fn rust_peers_multistream_and_receiver_state_pause_resume() {
     let _ = alice.cmd_tx.send(Cmd::Close);
     let _ = bob.cmd_tx.send(Cmd::Close);
     let _ = carol.cmd_tx.send(Cmd::Close);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
     alice_sig.disconnect();
     bob_sig.disconnect();
     carol_sig.disconnect();

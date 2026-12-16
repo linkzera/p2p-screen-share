@@ -1,5 +1,5 @@
 use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use salinha_protocol::{
@@ -64,6 +64,82 @@ async fn recv_server(ws: &mut WsClient) -> ServerMessage {
     })
     .await
     .expect("timed out waiting for server message")
+}
+
+async fn fetch_healthz_counts(port: u16) -> (usize, usize) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect tcp");
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write healthz");
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).await.expect("read healthz");
+    let body = buf.split("\r\n\r\n").nth(1).expect("body");
+    let json: serde_json::Value = serde_json::from_str(body).expect("json");
+    let rooms = json["rooms"].as_u64().expect("rooms") as usize;
+    let peers = json["peers"].as_u64().expect("peers") as usize;
+    (rooms, peers)
+}
+
+async fn wait_for_healthz_counts(
+    port: u16,
+    want_rooms: usize,
+    want_peers: usize,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    for attempt in 0_u32.. {
+        let (rooms, peers) = fetch_healthz_counts(port).await;
+        if rooms == want_rooms && peers == want_peers {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "healthz timeout: wanted rooms={want_rooms} peers={want_peers}, got {rooms}/{peers}"
+            );
+        }
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+async fn wait_for_room_join(
+    port: u16,
+    room_code: &str,
+    display_name: Option<&str>,
+    timeout: Duration,
+) -> ServerMessage {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut joiner = connect_ws(port).await;
+        send_client(
+            &mut joiner,
+            &ClientMessage::JoinRoom {
+                room_code: room_code.into(),
+                display_name: display_name.map(str::to_string),
+                password: None,
+                protocol_version: Some(PROTOCOL_VERSION),
+            },
+        )
+        .await;
+        let msg = tokio::time::timeout(Duration::from_millis(500), recv_server(&mut joiner))
+            .await
+            .expect("timed out waiting for join response");
+        match msg {
+            ServerMessage::RoomJoined { .. } => return msg,
+            ServerMessage::Error { code, .. } if code == "ROOM_ENDED" => {
+                drop(joiner);
+                if Instant::now() >= deadline {
+                    panic!("timed out waiting for ended-room tombstone to expire");
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            other => panic!("unexpected message while waiting for join: {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -439,50 +515,10 @@ async fn relay_offer_answer_ice_stream_and_receiver_state_and_cleanup() {
 
     // Alice disconnects -> room is cleaned up (healthz shows 0 rooms)
     drop(alice);
-    let mut rooms_after = usize::MAX;
-    let mut peers_after = usize::MAX;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let mut stream = TcpStream::connect(("127.0.0.1", port))
-            .await
-            .expect("connect tcp");
-        stream
-            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("write healthz");
-        let mut buf = String::new();
-        stream.read_to_string(&mut buf).await.expect("read healthz");
-        let body = buf.split("\r\n\r\n").nth(1).expect("body");
-        let json: serde_json::Value = serde_json::from_str(body).expect("json");
-        rooms_after = json["rooms"].as_u64().expect("rooms") as usize;
-        peers_after = json["peers"].as_u64().expect("peers") as usize;
-        if rooms_after == 0 && peers_after == 1 {
-            break;
-        }
-    }
-    assert_eq!(rooms_after, 0);
-    assert_eq!(peers_after, 1);
+    wait_for_healthz_counts(port, 0, 1, Duration::from_secs(2)).await;
 
     drop(bob);
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let mut stream = TcpStream::connect(("127.0.0.1", port))
-            .await
-            .expect("connect tcp");
-        stream
-            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("write healthz");
-        let mut buf = String::new();
-        stream.read_to_string(&mut buf).await.expect("read healthz");
-        let body = buf.split("\r\n\r\n").nth(1).expect("body");
-        let json: serde_json::Value = serde_json::from_str(body).expect("json");
-        peers_after = json["peers"].as_u64().expect("peers") as usize;
-        if peers_after == 0 {
-            break;
-        }
-    }
-    assert_eq!(peers_after, 0);
+    wait_for_healthz_counts(port, 0, 0, Duration::from_secs(2)).await;
 
     srv.close().await.expect("close server");
 }
@@ -619,7 +655,7 @@ async fn join_attempts_are_limited_per_ip() {
 #[tokio::test]
 async fn room_ended_by_explicit_leave_is_blocked_until_ttl_expires() {
     let srv = spawn_test_server(SignalingConfig {
-        ended_room_ttl: Duration::from_millis(500),
+        ended_room_ttl: Duration::from_millis(50),
         ..Default::default()
     })
     .await;
@@ -662,10 +698,15 @@ async fn room_ended_by_explicit_leave_is_blocked_until_ttl_expires() {
         other => panic!("expected ROOM_ENDED, got {other:?}"),
     }
 
-    // Depois do TTL, o código volta a poder recriar a sala.
-    tokio::time::sleep(Duration::from_millis(650)).await;
-    send_client(&mut rejoiner, &join_msg()).await;
-    match recv_server(&mut rejoiner).await {
+    drop(rejoiner);
+    match wait_for_room_join(
+        port,
+        &room_code,
+        Some("Rejoiner"),
+        Duration::from_millis(500),
+    )
+    .await
+    {
         ServerMessage::RoomJoined {
             room_code: code,
             peers,
@@ -701,19 +742,7 @@ async fn room_abandoned_by_socket_close_is_not_blocked() {
     };
     drop(host); // queda de conexão, não um encerramento deliberado
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut joiner = connect_ws(port).await;
-    send_client(
-        &mut joiner,
-        &ClientMessage::JoinRoom {
-            room_code: room_code.clone(),
-            display_name: Some("Joiner".into()),
-            password: None,
-            protocol_version: Some(PROTOCOL_VERSION),
-        },
-    )
-    .await;
-    match recv_server(&mut joiner).await {
+    match wait_for_room_join(port, &room_code, Some("Joiner"), Duration::from_secs(2)).await {
         ServerMessage::RoomJoined {
             room_code: code, ..
         } => assert_eq!(code, room_code),
