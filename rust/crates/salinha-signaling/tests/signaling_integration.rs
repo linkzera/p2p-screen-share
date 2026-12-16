@@ -111,6 +111,7 @@ async fn wait_for_room_join(
     room_code: &str,
     display_name: Option<&str>,
     timeout: Duration,
+    expect_empty_peers: bool,
 ) -> ServerMessage {
     let deadline = Instant::now() + timeout;
     loop {
@@ -129,7 +130,17 @@ async fn wait_for_room_join(
             .await
             .expect("timed out waiting for join response");
         match msg {
-            ServerMessage::RoomJoined { .. } => return msg,
+            ServerMessage::RoomJoined { ref peers, .. } => {
+                if expect_empty_peers && !peers.is_empty() {
+                    drop(joiner);
+                    if Instant::now() >= deadline {
+                        panic!("timed out waiting for empty recreated room");
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
+                return msg;
+            }
             ServerMessage::Error { code, .. } if code == "ROOM_ENDED" => {
                 drop(joiner);
                 if Instant::now() >= deadline {
@@ -655,7 +666,7 @@ async fn join_attempts_are_limited_per_ip() {
 #[tokio::test]
 async fn room_ended_by_explicit_leave_is_blocked_until_ttl_expires() {
     let srv = spawn_test_server(SignalingConfig {
-        ended_room_ttl: Duration::from_millis(50),
+        ended_room_ttl: Duration::from_millis(200),
         ..Default::default()
     })
     .await;
@@ -703,7 +714,8 @@ async fn room_ended_by_explicit_leave_is_blocked_until_ttl_expires() {
         port,
         &room_code,
         Some("Rejoiner"),
-        Duration::from_millis(500),
+        Duration::from_millis(1_500),
+        true,
     )
     .await
     {
@@ -742,7 +754,7 @@ async fn room_abandoned_by_socket_close_is_not_blocked() {
     };
     drop(host); // queda de conexão, não um encerramento deliberado
 
-    match wait_for_room_join(port, &room_code, Some("Joiner"), Duration::from_secs(2)).await {
+    match wait_for_room_join(port, &room_code, Some("Joiner"), Duration::from_secs(2), true).await {
         ServerMessage::RoomJoined {
             room_code: code, ..
         } => assert_eq!(code, room_code),

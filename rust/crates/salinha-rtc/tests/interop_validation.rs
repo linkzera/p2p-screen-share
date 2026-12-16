@@ -379,8 +379,14 @@ async fn rust_peers_multistream_and_receiver_state_pause_resume() {
         drain_events(&mut alice, &mut received);
         drain_events(&mut bob, &mut received);
         drain_events(&mut carol, &mut received);
+        if tokio::time::Instant::now() >= drain_deadline {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    drain_events(&mut alice, &mut received);
+    drain_events(&mut bob, &mut received);
+    drain_events(&mut carol, &mut received);
 
     let before_alice_video = received.video.contains(&(bob_id.clone(), alice_id.clone()));
     let before_alice_audio = received.audio.contains(&(bob_id.clone(), alice_id.clone()));
