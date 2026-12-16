@@ -24,7 +24,7 @@ cargo clippy --workspace --all-targets --locked
 cargo test --workspace --locked
 ```
 
-Para rodar o desktop: `cargo run --locked -p salinha-desktop` (em `rust/`). Iteração local mais rápida com perfil intermediário: `cargo build --profile dev-release --locked -p salinha-desktop` (mesmo strip do release, sem LTO). Pacotes Linux, após `cargo build --release --locked -p salinha-desktop`: `scripts/package-linux.sh --all` (AppImage e `.deb`) e `scripts/package-flatpak.sh` (requer `flatpak-builder`). No Linux, instale `mold` e `clang` para links mais rápidos (já usados no CI).
+Para rodar o desktop: `cargo run --locked -p salinha-desktop` (em `rust/`). Iteração local mais rápida com perfil intermediário: `cargo build --profile dev-release --locked -p salinha-desktop` (mesmo strip do release, sem LTO). Pacotes Linux, após `cargo build --release --locked -p salinha-desktop`: `scripts/package-linux.sh --all` (AppImage e `.deb`) e `scripts/package-flatpak.sh` (requer `flatpak-builder`). No Linux, instale `mold` e use `export RUSTFLAGS='-C link-arg=-fuse-ld=mold'` para links mais rápidos (o CI Linux define isso no workflow; o build Docker do signaling não usa mold).
 
 ### Android
 
