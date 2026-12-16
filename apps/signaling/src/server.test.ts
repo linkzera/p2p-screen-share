@@ -39,6 +39,29 @@ describe('signaling server', () => {
     return { rooms: json.rooms, peers: json.peers };
   }
 
+  /** Espera até counts ficarem ≤ ao teto (ex.: probe desconectou; outros peers podem sair antes). */
+  async function waitForHealthzAtMost(
+    port: number,
+    max: { rooms: number; peers: number },
+    timeoutMs: number,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    for (let attempt = 0; ; attempt++) {
+      const counts = await fetchHealthzCounts(port);
+      if (counts.rooms <= max.rooms && counts.peers <= max.peers) {
+        return;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `healthz timeout: wanted rooms<=${max.rooms} peers<=${max.peers}, got ${counts.rooms}/${counts.peers}`,
+        );
+      }
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    }
+  }
+
   async function waitForHealthzCounts(
     port: number,
     want: { rooms: number; peers: number },
@@ -96,12 +119,12 @@ describe('signaling server', () => {
           return joined;
         }
         joiner.close();
-        await waitForHealthzCounts(port, baseline, remainingMs());
+        await waitForHealthzAtMost(port, baseline, remainingMs());
         continue;
       }
       if (joined.type === 'error' && joinRetryErrorCodes.has(joined.code)) {
         joiner.close();
-        await waitForHealthzCounts(port, baseline, remainingMs());
+        await waitForHealthzAtMost(port, baseline, remainingMs());
         await new Promise((r) => setTimeout(r, 15));
         continue;
       }

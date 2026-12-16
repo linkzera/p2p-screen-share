@@ -83,6 +83,29 @@ async fn fetch_healthz_counts(port: u16) -> (usize, usize) {
     (rooms, peers)
 }
 
+async fn wait_for_healthz_at_most(
+    port: u16,
+    max_rooms: usize,
+    max_peers: usize,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    for attempt in 0_u32.. {
+        let (rooms, peers) = fetch_healthz_counts(port).await;
+        if rooms <= max_rooms && peers <= max_peers {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "healthz timeout: wanted rooms<={max_rooms} peers<={max_peers}, got {rooms}/{peers}"
+            );
+        }
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
 async fn wait_for_healthz_counts(
     port: u16,
     want_rooms: usize,
@@ -138,7 +161,7 @@ async fn wait_for_room_join(
             ServerMessage::RoomJoined { ref peers, .. } => {
                 if expect_empty_peers && !peers.is_empty() {
                     drop(joiner);
-                    wait_for_healthz_counts(port, rooms_before, peers_before, remaining).await;
+                    wait_for_healthz_at_most(port, rooms_before, peers_before, remaining).await;
                     continue;
                 }
                 return msg;
@@ -147,7 +170,7 @@ async fn wait_for_room_join(
                 if code == "ROOM_ENDED" || code == "ROOM_FULL" || code == "RATE_LIMITED" =>
             {
                 drop(joiner);
-                wait_for_healthz_counts(port, rooms_before, peers_before, remaining).await;
+                wait_for_healthz_at_most(port, rooms_before, peers_before, remaining).await;
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
             other => panic!("unexpected message while waiting for join: {other:?}"),
