@@ -45,8 +45,7 @@ describe('signaling server', () => {
     } = {},
   ): Promise<Extract<ServerMessage, { type: 'room-joined' }>> {
     const timeoutMs = options.timeoutMs ?? 2_000;
-    const accept =
-      options.accept ?? (() => true);
+    const accept = options.accept ?? (() => true);
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const joiner = await connectClient(port);

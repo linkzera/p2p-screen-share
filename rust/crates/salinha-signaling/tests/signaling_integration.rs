@@ -754,7 +754,15 @@ async fn room_abandoned_by_socket_close_is_not_blocked() {
     };
     drop(host); // queda de conexão, não um encerramento deliberado
 
-    match wait_for_room_join(port, &room_code, Some("Joiner"), Duration::from_secs(2), true).await {
+    match wait_for_room_join(
+        port,
+        &room_code,
+        Some("Joiner"),
+        Duration::from_secs(2),
+        true,
+    )
+    .await
+    {
         ServerMessage::RoomJoined {
             room_code: code, ..
         } => assert_eq!(code, room_code),
