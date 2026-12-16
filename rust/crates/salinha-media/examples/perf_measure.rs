@@ -125,14 +125,9 @@ fn main() {
                 black_box(rgba_to_color32_pixels(&rgba));
             },
         );
-        bench(
-            &format!("ui_texture_pixels_clone_{w}x{h}"),
-            3,
-            150,
-            || {
-                black_box(color_pixels.clone());
-            },
-        );
+        bench(&format!("ui_texture_pixels_clone_{w}x{h}"), 3, 150, || {
+            black_box(color_pixels.clone());
+        });
     }
 
     let snap = SnapshotMeta {
