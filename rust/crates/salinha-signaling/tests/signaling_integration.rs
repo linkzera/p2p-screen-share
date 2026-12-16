@@ -115,6 +115,11 @@ async fn wait_for_room_join(
 ) -> ServerMessage {
     let deadline = Instant::now() + timeout;
     loop {
+        if Instant::now() >= deadline {
+            panic!("timed out waiting to join room {room_code}");
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (rooms_before, peers_before) = fetch_healthz_counts(port).await;
         let mut joiner = connect_ws(port).await;
         send_client(
             &mut joiner,
@@ -133,20 +138,17 @@ async fn wait_for_room_join(
             ServerMessage::RoomJoined { ref peers, .. } => {
                 if expect_empty_peers && !peers.is_empty() {
                     drop(joiner);
-                    if Instant::now() >= deadline {
-                        panic!("timed out waiting for empty recreated room");
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    wait_for_healthz_counts(port, rooms_before, peers_before, remaining).await;
                     continue;
                 }
                 return msg;
             }
-            ServerMessage::Error { code, .. } if code == "ROOM_ENDED" => {
+            ServerMessage::Error { ref code, .. }
+                if code == "ROOM_ENDED" || code == "ROOM_FULL" || code == "RATE_LIMITED" =>
+            {
                 drop(joiner);
-                if Instant::now() >= deadline {
-                    panic!("timed out waiting for ended-room tombstone to expire");
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                wait_for_healthz_counts(port, rooms_before, peers_before, remaining).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
             }
             other => panic!("unexpected message while waiting for join: {other:?}"),
         }

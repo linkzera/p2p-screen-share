@@ -33,6 +33,36 @@ describe('signaling server', () => {
   const handles: SignalingServerHandle[] = [];
   const sockets: WebSocket[] = [];
 
+  async function fetchHealthzCounts(port: number): Promise<{ rooms: number; peers: number }> {
+    const res = await fetch(`http://127.0.0.1:${port}/healthz`);
+    const json = (await res.json()) as { rooms: number; peers: number };
+    return { rooms: json.rooms, peers: json.peers };
+  }
+
+  async function waitForHealthzCounts(
+    port: number,
+    want: { rooms: number; peers: number },
+    timeoutMs: number,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    for (let attempt = 0; ; attempt++) {
+      const counts = await fetchHealthzCounts(port);
+      if (counts.rooms === want.rooms && counts.peers === want.peers) {
+        return;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `healthz timeout: wanted rooms=${want.rooms} peers=${want.peers}, got ${counts.rooms}/${counts.peers}`,
+        );
+      }
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    }
+  }
+
+  const joinRetryErrorCodes = new Set(['ROOM_ENDED', 'ROOM_FULL', 'RATE_LIMITED'] as const);
+
   /** Aguarda até `join-room` retornar `room-joined` (ex.: após tombstone TTL). */
   async function waitForRoomJoin(
     port: number,
@@ -48,6 +78,8 @@ describe('signaling server', () => {
     const accept = options.accept ?? (() => true);
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      const remainingMs = () => Math.max(0, deadline - Date.now());
+      const baseline = await fetchHealthzCounts(port);
       const joiner = await connectClient(port);
       sockets.push(joiner);
       const joinedPromise = nextMessage(joiner);
@@ -64,12 +96,13 @@ describe('signaling server', () => {
           return joined;
         }
         joiner.close();
-        await new Promise((r) => setTimeout(r, 5));
+        await waitForHealthzCounts(port, baseline, remainingMs());
         continue;
       }
-      if (joined.type === 'error' && joined.code === 'ROOM_ENDED') {
+      if (joined.type === 'error' && joinRetryErrorCodes.has(joined.code)) {
         joiner.close();
-        await new Promise((r) => setTimeout(r, 5));
+        await waitForHealthzCounts(port, baseline, remainingMs());
+        await new Promise((r) => setTimeout(r, 15));
         continue;
       }
       throw new Error(`unexpected message while waiting for join: ${JSON.stringify(joined)}`);
