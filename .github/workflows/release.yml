@@ -9,6 +9,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -82,8 +89,7 @@ jobs:
 
   # Rust (fmt/clippy/test) já é validado pelo workflow "CI Rust" no push da master;
   # não repetimos aqui para economizar ~12 min de runner Windows (2x o custo do Linux).
-  # Mesmo job ID (`windows-rust`) de `ci-rust.yml` para compartilhar chave primária
-  # e restore-keys do Swatinem/rust-cache sem sofrer com o bug #239 de `shared-key`.
+  # Job ID `windows-rust` e cache release de `salinha-desktop` aquecido na master em `ci-rust.yml`.
   windows-rust:
     name: build-windows-rust
     needs: [verify, create-release]
@@ -113,6 +119,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
+          cache-all-crates: true
           save-if: false
 
       - uses: mozilla-actions/sccache-action@v0.0.11
@@ -149,6 +156,8 @@ jobs:
     if: ${{ !cancelled() && needs.verify.result == 'success' && needs.create-release.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
 
     steps:
       - name: Require signaling URL for tagged releases
@@ -170,6 +179,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            mold \
+            clang \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
             libglib2.0-dev \
@@ -187,6 +198,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
+          cache-all-crates: true
           save-if: 'false'
 
       - uses: mozilla-actions/sccache-action@v0.0.11
@@ -206,6 +218,14 @@ jobs:
         run: |
           version=$(node -p "require('./package.json').version")
           bash scripts/package-linux.sh --all --out release-linux --version "$version"
+
+      - name: Cache Flatpak runtime
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/flatpak
+          key: flatpak-runtime-25.08-${{ runner.os }}
+          restore-keys: |
+            flatpak-runtime-25.08-${{ runner.os }}-
 
       - name: Install Flatpak runtime
         shell: bash

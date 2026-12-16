@@ -16,7 +16,21 @@ license = "MIT"
 [profile.dev]
 debug = "line-tables-only"
 
+# Dependências em opt-level 3 aceleram `cargo run`/`cargo test` local sem mudar o release.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.build-override]
+opt-level = 3
+
 [profile.release]
+strip = true
+
+# Build local mais rápido com comportamento próximo ao release (não usado em CI/release).
+[profile.dev-release]
+inherits = "release"
+codegen-units = 16
+lto = false
 strip = true
 
 [workspace.dependencies]

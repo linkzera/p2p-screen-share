@@ -2,6 +2,9 @@ package com.salinha.p2p.signaling
 
 import com.salinha.p2p.protocol.ClientMessage
 import com.salinha.p2p.protocol.ServerMessage
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -58,16 +61,19 @@ class SignalingClientTest {
         try {
             val client = SignalingClient()
             val wsUrl = server.url("/").toString().replaceFirst("http://", "ws://")
+            val roomCreated = async(start = CoroutineStart.UNDISPATCHED) {
+                withTimeout(5_000) {
+                    client.events.filterIsInstance<SignalingEvent.MessageReceived>().first()
+                }
+            }
             client.connect(wsUrl)
 
             withTimeout(5_000) {
-                client.events.first { it is SignalingEvent.Connected }
+                client.connectionState.first { it == ConnectionState.CONNECTED }
             }
             assertTrue(client.send(ClientMessage.CreateRoom(displayName = "Amigo")))
 
-            val msgEvent = withTimeout(5_000) {
-                client.events.first { it is SignalingEvent.MessageReceived }
-            } as SignalingEvent.MessageReceived
+            val msgEvent = roomCreated.await() as SignalingEvent.MessageReceived
             val created = msgEvent.message as ServerMessage.RoomCreated
             assertEquals("XYZ999", created.roomCode)
             client.disconnect()
@@ -103,16 +109,24 @@ class SignalingClientTest {
             val client = SignalingClient()
             client.setActiveRoom(ActiveRoomSession("ABC123", "Amigo", null))
             val wsUrl = server.url("/").toString().replaceFirst("http://", "ws://")
+            val roomJoined = async(start = CoroutineStart.UNDISPATCHED) {
+                withTimeout(5_000) {
+                    client.events.filterIsInstance<SignalingEvent.MessageReceived>().first()
+                }
+            }
             client.connect(wsUrl)
 
             withTimeout(5_000) {
-                client.events.first { it is SignalingEvent.Connected }
+                client.connectionState.first { it == ConnectionState.CONNECTED }
             }
+            assertEquals(
+                "join-room não deve ser enviado automaticamente na conexão inicial",
+                0,
+                received.count { it.contains("\"join-room\"") },
+            )
             assertTrue(client.send(ClientMessage.JoinRoom(roomCode = "ABC123", displayName = "Amigo")))
 
-            withTimeout(5_000) {
-                client.events.first { it is SignalingEvent.MessageReceived }
-            }
+            roomJoined.await()
             assertEquals(1, received.count { it.contains("\"join-room\"") })
             client.disconnect()
         } finally {

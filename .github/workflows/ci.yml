@@ -5,13 +5,17 @@ on:
     branches: [master, main]
     paths-ignore:
       - 'rust/**'
+      - 'android/**'
       - '.github/workflows/ci-rust.yml'
+      - '.github/workflows/ci-android.yml'
       - 'Dockerfile'
       - '.dockerignore'
   pull_request:
     paths-ignore:
       - 'rust/**'
+      - 'android/**'
       - '.github/workflows/ci-rust.yml'
+      - '.github/workflows/ci-android.yml'
       - 'Dockerfile'
       - '.dockerignore'
   workflow_dispatch:
