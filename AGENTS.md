@@ -207,8 +207,8 @@ Fórmula operacional:
     6. `npm run build`.
   - Em `rust/`, siga a ordem do CI:
     1. `cargo fmt --check`.
-    2. `cargo clippy --workspace --all-targets --release --locked`.
-    3. `cargo test --workspace --release --locked`.
+    2. `cargo clippy --workspace --all-targets --locked`.
+    3. `cargo test --workspace --locked`.
   - Execute o conjunto npm, Rust ou ambos conforme os arquivos/contratos afetados; os comandos acima são os definidos nos manifests/workflows, não uma afirmação de execução local permanente.
 - **Crítica (protocolo, signaling, RTC, captura/portal, auth, dependências ou release):**
   - Gates Padrão aplicáveis + regressão ampliada, compatibilidade TS/Rust/Android (`PROTOCOL_VERSION`, limites/parsers nos três lados) e revisão independente (no Antigravity CLI via `define_subagent` com `EnableWriteTools: false` + `invoke_subagent` em `pro` seguindo o contrato de `.opencode/agents/reviewer.md`; no OpenCode via `.opencode/agents/reviewer.md`).
