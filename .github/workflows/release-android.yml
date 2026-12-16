@@ -8,6 +8,10 @@ on:
         required: false
         default: ''
 
+concurrency:
+  group: release-android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-publish-apk:
     runs-on: ubuntu-latest

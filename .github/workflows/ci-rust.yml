@@ -1,10 +1,7 @@
 name: CI Rust
 
-# Runs only when Rust code (or this workflow) changes. Runner Windows custa 2x o
-# Linux em repositório privado, então o job é limitado por paths e compila tudo
-# em perfil release com o mesmo job ID (`windows-rust`) usado em `release.yml`
-# para que o cache salvo na master seja restaurado (hit exato ou restore-keys)
-# pelo build de release das tags.
+# Windows-only para clippy/test (2× custo de runner privado). Linux valida cross-platform.
+# Em push na master, aquece o cache release de `salinha-desktop` para `release.yml`.
 on:
   push:
     branches: [master, main]
@@ -26,27 +23,43 @@ concurrency:
   group: ci-rust-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: '0'
+
 jobs:
-  windows-rust:
-    name: verify-rust
-    runs-on: windows-latest
-    timeout-minutes: 40
+  rust-fmt:
+    name: verify-rust-fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
 
-      # Barato e sem compilação: falha rápido antes de restaurar o cache.
       - name: Check Rust formatting
         working-directory: rust
         run: cargo fmt --check
 
+  windows-rust:
+    name: verify-rust
+    runs-on: windows-latest
+    timeout-minutes: 45
+    needs: rust-fmt
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
+          cache-all-crates: true
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
 
       - uses: mozilla-actions/sccache-action@v0.0.11
@@ -65,10 +78,19 @@ jobs:
           SCCACHE_GHA_ENABLED: 'true'
         run: cargo test --workspace --locked
 
+      - name: Warm release cache (desktop)
+        if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
+        working-directory: rust
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: 'true'
+        run: cargo build --release --locked -p salinha-desktop
+
   linux-cross-platform:
     name: verify-rust-linux
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
+    needs: rust-fmt
 
     steps:
       - uses: actions/checkout@v5
@@ -77,6 +99,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            mold \
+            clang \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
             libglib2.0-dev \
@@ -90,12 +114,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
+          cache-all-crates: true
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Clippy workspace (Linux)
         working-directory: rust
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: 'true'
         run: cargo clippy --workspace --all-targets --locked
 
       - name: Test workspace (Linux)
         working-directory: rust
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: 'true'
         run: cargo test --workspace --locked
+
+      - name: Warm release cache (desktop)
+        if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
+        working-directory: rust
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: 'true'
+        run: cargo build --release --locked -p salinha-desktop
