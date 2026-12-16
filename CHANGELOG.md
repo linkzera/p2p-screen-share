@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.8.9
+
+- **Desempenho do desktop**: preparação de textura movida para a thread de decode, com buffers RGBA/Color32 reutilizados e conversão segura de RGBA para Color32; a listagem de fontes de captura passa a ser adiada até o lobby/sala.
+- **Build e CI**: compilação Rust/Android e caches do CI otimizados (sccache, mold no CI Linux, perfil `dev-release` para iteração local e cache do runtime Flatpak no release).
+- **Testes**: suítes JS e Rust mais rápidas com projetos do Vitest na raiz, esperas ativas no lugar de sleeps fixos e configuração do nextest.
+
 ## v0.8.8
 
 - **Janela PiP no desktop**: a janela PiP mostra só a transmissão, sem moldura e sem sombra do Windows e sem barra interna de controles; redimensiona pelas bordas e cantos, arrastar no centro move a janela, e mutar/fechar ficam no menu do botão direito.
