@@ -2,6 +2,10 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.8.12
+
+- **Sala (desktop e Android)**: transmissões ocultas deixam de ocupar tiles ou o player principal; a grade reorganiza só as visíveis e uma faixa compacta permite mostrá-las de novo.
+
 ## v0.8.11
 
 - **Correção da transmissão no Windows**: a captura de tela sem padding de linha enviava frames vazios, deixando o preview local parado em “Aguardando primeiro frame…” e nenhum quadro codificado; o buffer da captura agora é copiado/movido conforme o formato retornado pela API de captura.
