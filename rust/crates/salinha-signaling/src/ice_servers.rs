@@ -123,13 +123,20 @@ fn validate_ice_servers(value: &Value) -> Option<Vec<IceServerEntry>> {
     Some(out)
 }
 
+fn url_is_turn_or_turns(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("turn:") || lower.starts_with("turns:")
+}
+
 fn servers_have_turn(servers: &[IceServerEntry]) -> bool {
     servers.iter().any(|entry| match &entry.urls {
-        IceUrls::One(u) => u.to_ascii_lowercase().starts_with("turn"),
-        IceUrls::Many(list) => list
-            .iter()
-            .any(|u| u.to_ascii_lowercase().starts_with("turn")),
+        IceUrls::One(u) => url_is_turn_or_turns(u),
+        IceUrls::Many(list) => list.iter().any(|u| url_is_turn_or_turns(u)),
     })
+}
+
+fn stale_turn_cache_allowed(fetched_at: Instant) -> bool {
+    fetched_at.elapsed() < Duration::from_secs(METERED_CREDENTIAL_EXPIRY_SECS)
 }
 
 fn metered_configured() -> bool {
@@ -156,10 +163,24 @@ struct RotatingCredential {
     expires_at: Instant,
 }
 
-#[derive(Default)]
+struct IceCacheEntry {
+    servers: Vec<IceServerEntry>,
+    fetched_at: Instant,
+    refresh_after: Instant,
+}
+
 struct IceServersState {
-    cache: Option<(Vec<IceServerEntry>, Instant)>,
+    cache: Option<IceCacheEntry>,
     rotating: Option<RotatingCredential>,
+}
+
+impl Default for IceServersState {
+    fn default() -> Self {
+        Self {
+            cache: None,
+            rotating: None,
+        }
+    }
 }
 
 pub struct IceServersProvider {
@@ -180,12 +201,18 @@ impl IceServersProvider {
 
     pub async fn get_ice_servers(&self) -> Result<Vec<IceServerEntry>, ()> {
         let guard = self.state.lock().await;
-        if let Some((servers, expires)) = &guard.cache {
-            if Instant::now() < *expires {
-                return Ok(servers.clone());
+        if let Some(entry) = &guard.cache {
+            if Instant::now() < entry.refresh_after {
+                return Ok(entry.servers.clone());
             }
         }
-        let stale = guard.cache.as_ref().map(|(servers, _)| servers.clone());
+        let stale = guard.cache.as_ref().and_then(|entry| {
+            if servers_have_turn(&entry.servers) && stale_turn_cache_allowed(entry.fetched_at) {
+                Some(entry.servers.clone())
+            } else {
+                None
+            }
+        });
         drop(guard);
 
         match self.resolve_uncached().await {
@@ -193,7 +220,12 @@ impl IceServersProvider {
                 let has_turn = servers_have_turn(&servers);
                 let mut guard = self.state.lock().await;
                 if has_turn || !metered_configured() {
-                    guard.cache = Some((servers.clone(), Instant::now() + CACHE_TTL));
+                    let now = Instant::now();
+                    guard.cache = Some(IceCacheEntry {
+                        servers: servers.clone(),
+                        fetched_at: now,
+                        refresh_after: now + CACHE_TTL,
+                    });
                 }
                 Ok(servers)
             }

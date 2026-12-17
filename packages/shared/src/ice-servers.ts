@@ -50,7 +50,7 @@ export function validateIceServersJson(value: unknown): IceServerEntry[] | null 
 export function iceServersHaveTurn(servers: IceServerEntry[]): boolean {
   for (const entry of servers) {
     const urls = typeof entry.urls === 'string' ? [entry.urls] : entry.urls;
-    if (urls.some((url) => url.toLowerCase().startsWith('turn'))) {
+    if (urls.some((url) => /^turns?:/i.test(url))) {
       return true;
     }
   }

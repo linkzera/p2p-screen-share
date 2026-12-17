@@ -8,7 +8,7 @@ use salinha_protocol::{
     normalize_room_code, sanitize_display_name, ClientMessage, ServerMessage, PROTOCOL_VERSION,
 };
 use salinha_rtc::{
-    apply_relay_bitrate_cap, compute_outbound_video_encoding, prefetch_ice_servers_from_signaling,
+    apply_relay_bitrate_cap, compute_outbound_video_encoding, prefetch_ice_servers_for_join,
     InboundVideoStats, QualityPreset, RoomRtcManager, RtcEvent, SignalingClient,
     SignalingClientConfig, SignalingClientHandle, SignalingEvent,
 };
@@ -183,14 +183,7 @@ pub(super) async fn run_session_loop(
                         session_audio.clear();
                         outbound_relay_peers.clear();
 
-                        let prefetch_url = signaling_url.clone();
-                        tokio::spawn(async move {
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(4),
-                                prefetch_ice_servers_from_signaling(&prefetch_url),
-                            )
-                            .await;
-                        });
+                        prefetch_ice_servers_for_join(&signaling_url).await;
 
                         if let Some(prev) = sig_handle.take() {
                             prev.disconnect();

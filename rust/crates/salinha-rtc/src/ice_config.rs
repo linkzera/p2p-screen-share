@@ -5,7 +5,8 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 const CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
-const STALE_TURN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const STALE_TURN_TTL: Duration = Duration::from_secs(172_800);
+const PREFETCH_JOIN_WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Clone)]
 struct CachedIce {
@@ -56,7 +57,21 @@ fn parse_valid_ice_json(raw: &str) -> Option<String> {
 }
 
 fn json_has_turn(raw: &str) -> bool {
-    raw.to_ascii_lowercase().contains("turn:")
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("turn:") || lower.contains("turns:")
+}
+
+pub fn signaling_ice_cache_is_fresh(signaling_ws_url: &str) -> bool {
+    let Some(signaling_key) = signaling_ws_to_http_base(signaling_ws_url) else {
+        return false;
+    };
+    let Ok(guard) = runtime_cache().read() else {
+        return false;
+    };
+    let Some(entry) = guard.as_ref() else {
+        return false;
+    };
+    entry.signaling_key == signaling_key && entry.fetched_at.elapsed() <= CACHE_TTL
 }
 
 fn json_has_turn_credentials(raw: &str) -> bool {
@@ -130,6 +145,28 @@ pub fn effective_ice_servers_json() -> String {
         }
     }
     default_stun_only_json()
+}
+
+/// Waits up to [`PREFETCH_JOIN_WAIT`] for ICE when cache is cold, then continues prefetch in background.
+pub async fn prefetch_ice_servers_for_join(signaling_ws_url: &str) {
+    if signaling_ice_cache_is_fresh(signaling_ws_url) {
+        return;
+    }
+    let url = signaling_ws_url.to_owned();
+    match tokio::time::timeout(
+        PREFETCH_JOIN_WAIT,
+        prefetch_ice_servers_from_signaling(&url),
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(_) => {
+            let url = signaling_ws_url.to_owned();
+            tokio::spawn(async move {
+                prefetch_ice_servers_from_signaling(&url).await;
+            });
+        }
+    }
 }
 
 /// Fetches ICE/TURN servers from the signaling HTTP API unless env overrides exist.

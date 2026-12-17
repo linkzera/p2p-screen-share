@@ -151,7 +151,13 @@ export async function getIceServersForClients(): Promise<IceServerEntry[]> {
         return servers;
       })
       .catch((err: unknown) => {
-        if (stale && stale.length > 0) {
+        const staleAgeMs = cache ? now - cache.fetchedAt : Number.POSITIVE_INFINITY;
+        const staleTurnOk =
+          stale &&
+          stale.length > 0 &&
+          iceServersHaveTurn(stale) &&
+          staleAgeMs < METERED_CREDENTIAL_EXPIRY_SECS * 1000;
+        if (staleTurnOk) {
           return stale;
         }
         if (meteredConfigured()) {
