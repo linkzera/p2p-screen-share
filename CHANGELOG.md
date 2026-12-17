@@ -2,6 +2,10 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.8.11
+
+- **Correção da transmissão no Windows**: a captura de tela sem padding de linha enviava frames vazios, deixando o preview local parado em “Aguardando primeiro frame…” e nenhum quadro codificado; o buffer da captura agora é copiado/movido conforme o formato retornado pela API de captura.
+
 ## v0.8.10
 
 - **Desempenho ao transmitir (desktop)**: o preview local passa a ser produzido no tamanho do encode, com buffer reaproveitado e ritmo conforme a janela (desligado quando minimizado ou com o preview oculto, reduzido com o jogo em foco); a textura de vídeo sai do slot sem clonar os pixels na thread de UI; a captura não copia mais o frame duas vezes; e a conversão RGBA→I420 deixou de paralelizar por todos os cores a cada frame, reduzindo a contenção com o jogo sendo transmitido.
