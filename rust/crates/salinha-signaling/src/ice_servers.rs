@@ -9,6 +9,10 @@ use tracing::warn;
 const ROTATION_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const METERED_CREDENTIAL_EXPIRY_SECS: u64 = 172_800;
 const CACHE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+fn credential_refresh_mutex() -> &'static tokio::sync::Mutex<()> {
+    static MUTEX: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    MUTEX.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct IceServerEntry {
@@ -119,6 +123,28 @@ fn validate_ice_servers(value: &Value) -> Option<Vec<IceServerEntry>> {
     Some(out)
 }
 
+fn servers_have_turn(servers: &[IceServerEntry]) -> bool {
+    servers.iter().any(|entry| match &entry.urls {
+        IceUrls::One(u) => u.to_ascii_lowercase().starts_with("turn"),
+        IceUrls::Many(list) => list
+            .iter()
+            .any(|u| u.to_ascii_lowercase().starts_with("turn")),
+    })
+}
+
+fn metered_configured() -> bool {
+    env_trim("METERED_APP_NAME").is_some()
+        && (env_trim("METERED_SECRET_KEY").is_some() || env_trim("METERED_API_KEY").is_some())
+}
+
+fn network_error(context: &str) -> String {
+    format!("{context}: falha de rede")
+}
+
+async fn http_error(context: &str, response: reqwest::Response) -> String {
+    format!("{context}: HTTP {}", response.status())
+}
+
 #[derive(Deserialize)]
 struct MeteredCredentialCreated {
     #[serde(default, rename = "apiKey")]
@@ -152,24 +178,35 @@ impl IceServersProvider {
         }
     }
 
-    pub async fn get_ice_servers(&self) -> Vec<IceServerEntry> {
-        let mut guard = self.state.lock().await;
+    pub async fn get_ice_servers(&self) -> Result<Vec<IceServerEntry>, ()> {
+        let guard = self.state.lock().await;
         if let Some((servers, expires)) = &guard.cache {
             if Instant::now() < *expires {
-                return servers.clone();
+                return Ok(servers.clone());
             }
         }
+        let stale = guard.cache.as_ref().map(|(servers, _)| servers.clone());
         drop(guard);
 
         match self.resolve_uncached().await {
             Ok(servers) => {
+                let has_turn = servers_have_turn(&servers);
                 let mut guard = self.state.lock().await;
-                guard.cache = Some((servers.clone(), Instant::now() + CACHE_TTL));
-                servers
+                if has_turn || !metered_configured() {
+                    guard.cache = Some((servers.clone(), Instant::now() + CACHE_TTL));
+                }
+                Ok(servers)
             }
             Err(err) => {
-                warn!("[signaling] ICE servers indisponíveis: {err}; usando só STUN público");
-                default_stun_servers()
+                warn!("[signaling] ICE servers indisponíveis: {err}");
+                if let Some(servers) = stale {
+                    return Ok(servers);
+                }
+                if metered_configured() {
+                    Err(())
+                } else {
+                    Ok(default_stun_servers())
+                }
             }
         }
     }
@@ -212,25 +249,35 @@ impl IceServersProvider {
         }
         drop(guard);
 
-        let url = format!(
-            "https://{app_name}.metered.live/api/v1/turn/credential?secretKey={}",
-            percent_encode(secret_key)
-        );
-        let created: MeteredCredentialCreated = self
+        let _refresh_guard = credential_refresh_mutex().lock().await;
+        let guard = self.state.lock().await;
+        let now = Instant::now();
+        if let Some(rot) = &guard.rotating {
+            if rot.expires_at > now + ROTATION_INTERVAL / 2 {
+                return Ok(rot.api_key.clone());
+            }
+        }
+        drop(guard);
+
+        let url = format!("https://{app_name}.metered.live/api/v1/turn/credential");
+        let response = self
             .http
             .post(url)
+            .query(&[("secretKey", secret_key)])
             .json(&serde_json::json!({
                 "expiryInSeconds": METERED_CREDENTIAL_EXPIRY_SECS,
                 "label": "salinha-signaling",
             }))
             .send()
             .await
-            .map_err(|e| e.to_string())?
-            .error_for_status()
-            .map_err(|e| e.to_string())?
+            .map_err(|_| network_error("Metered credential create"))?;
+        if !response.status().is_success() {
+            return Err(http_error("Metered credential create", response).await);
+        }
+        let created: MeteredCredentialCreated = response
             .json()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "Metered credential create: resposta inválida".to_string())?;
 
         let api_key = created
             .api_key
@@ -254,17 +301,19 @@ impl IceServersProvider {
             "https://{app_name}.metered.live/api/v1/turn/credentials?apiKey={}",
             percent_encode(api_key)
         );
-        let value: Value = self
+        let response = self
             .http
             .get(url)
             .send()
             .await
-            .map_err(|e| e.to_string())?
-            .error_for_status()
-            .map_err(|e| e.to_string())?
+            .map_err(|_| network_error("Metered credentials"))?;
+        if !response.status().is_success() {
+            return Err(http_error("Metered credentials", response).await);
+        }
+        let value: Value = response
             .json()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "Metered credentials: resposta inválida".to_string())?;
         validate_ice_servers(&value).ok_or_else(|| "lista ICE Metered inválida".to_string())
     }
 }

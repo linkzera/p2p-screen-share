@@ -65,10 +65,19 @@ fn classify_local(addr: SocketAddr, turn_relayed: Option<SocketAddr>) -> &'stati
 }
 
 fn classify_remote(addr: SocketAddr, remote_candidate_lines: &[String]) -> &'static str {
+    let mut fallback = "unknown";
     for line in remote_candidate_lines {
-        if sdp_line_matches_addr(line, addr) {
-            return sdp_typ_label(line).unwrap_or("unknown");
+        if let Some((typ, matched)) = sdp_typ_for_endpoint(line, addr) {
+            if matched {
+                if typ.eq_ignore_ascii_case("relay") {
+                    return "relay";
+                }
+                fallback = sdp_typ_label(typ).unwrap_or(fallback);
+            }
         }
+    }
+    if fallback != "unknown" {
+        return fallback;
     }
     if addr.ip().is_unspecified() {
         return "unknown";
@@ -76,27 +85,82 @@ fn classify_remote(addr: SocketAddr, remote_candidate_lines: &[String]) -> &'sta
     "unknown"
 }
 
-fn sdp_typ_label(candidate: &str) -> Option<&'static str> {
-    let lower = candidate.to_ascii_lowercase();
-    if lower.contains(" typ relay") {
-        Some("relay")
-    } else if lower.contains(" typ srflx") {
-        Some("srflx")
-    } else if lower.contains(" typ prflx") {
-        Some("prflx")
-    } else if lower.contains(" typ host") {
-        Some("host")
-    } else {
-        None
+fn sdp_typ_label(typ: &str) -> Option<&'static str> {
+    match typ.to_ascii_lowercase().as_str() {
+        "relay" => Some("relay"),
+        "srflx" => Some("srflx"),
+        "prflx" => Some("prflx"),
+        "host" => Some("host"),
+        _ => None,
     }
 }
 
-fn sdp_line_matches_addr(candidate: &str, addr: SocketAddr) -> bool {
-    let ip = addr.ip().to_string();
-    let port = addr.port().to_string();
-    candidate.contains(&ip) && candidate.contains(&port)
+fn sdp_typ_for_endpoint(candidate: &str, addr: SocketAddr) -> Option<(&str, bool)> {
+    let lower = candidate.to_ascii_lowercase();
+    if !lower.contains("candidate:") {
+        return None;
+    }
+    let parts: Vec<&str> = candidate.split_whitespace().collect();
+    if parts.len() < 8 {
+        return None;
+    }
+    let ip = parts.get(4)?;
+    let port: u16 = parts.get(5)?.parse().ok()?;
+    let typ_idx = parts.iter().position(|p| *p == "typ")?;
+    let typ = parts.get(typ_idx + 1)?;
+    let matched = endpoint_matches_addr(addr, ip, port);
+    Some((typ, matched))
+}
+
+fn endpoint_matches_addr(addr: SocketAddr, ip: &str, port: u16) -> bool {
+    if addr.port() != port {
+        return false;
+    }
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => ip == v4.to_string(),
+        std::net::IpAddr::V6(v6) => {
+            if ip == v6.to_string() {
+                return true;
+            }
+            if let Ok(parsed) = ip.parse::<std::net::IpAddr>() {
+                parsed == std::net::IpAddr::V6(v6)
+            } else {
+                false
+            }
+        }
+    }
 }
 
 pub fn pair_changed(prev: Option<&IcePathSummary>, next: &IcePathSummary) -> bool {
     prev.map(|p| p != next).unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn matches_candidate_endpoint_not_substring() {
+        let line =
+            "candidate:1 1 udp 2130706431 192.168.1.10 54321 typ host generation 0".to_string();
+        let addr = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 10), 54321));
+        let remote = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 1), 9));
+        assert_eq!(classify_remote(addr, &[line.clone()]), "host");
+        assert_eq!(classify_remote(remote, &[line]), "unknown");
+    }
+
+    #[test]
+    fn prefers_relay_when_endpoint_matches() {
+        let relay = "candidate:2 1 udp 1 10.0.0.2 9 typ relay raddr 0.0.0.0 rport 0".to_string();
+        let addr = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 9));
+        assert_eq!(classify_remote(addr, &[relay]), "relay");
+    }
+
+    #[test]
+    fn ipv6_endpoint_match() {
+        let line = "candidate:1 1 udp 1 2001:db8::1 3478 typ srflx".to_string();
+        let addr = SocketAddr::from((Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 3478));
+        assert_eq!(classify_remote(addr, &[line]), "srflx");
+    }
 }

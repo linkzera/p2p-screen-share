@@ -43,6 +43,7 @@ export const DEFAULT_RATE_CAPACITY = 240;
 export const DEFAULT_RATE_REFILL_PER_SECOND = 120;
 export const DEFAULT_MAX_RATE_VIOLATIONS = 10;
 export const DEFAULT_JOIN_ATTEMPTS_PER_MINUTE = 60;
+export const DEFAULT_ICE_SERVERS_FETCHES_PER_MINUTE = 120;
 /**
  * TTL do "tombstone" de sala encerrada: quando o último participante sai com
  * `leave-room` explícito, o código fica bloqueado por este período para que
@@ -113,6 +114,7 @@ export interface SignalingServerOptions {
   maxPeers?: number;
   maxConnectionsPerIp?: number;
   joinAttemptsPerMinute?: number;
+  iceServersFetchesPerMinute?: number;
   rateLimit?: RateLimitOptions;
   /** Trust X-Forwarded-For (only behind a trusted reverse proxy, e.g. TRUST_PROXY=1). */
   trustProxy?: boolean;
@@ -142,6 +144,7 @@ export async function createSignalingServer(
   const endedRooms = new Map<string, number>();
   const connectionsByIp = new Map<string, number>();
   const joinAttemptsByIp = new Map<string, number[]>();
+  const iceServersFetchesByIp = new Map<string, number[]>();
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const maxRooms = options.maxRooms ?? DEFAULT_MAX_ROOMS;
   const maxPeers = options.maxPeers ?? DEFAULT_MAX_PEERS;
@@ -183,16 +186,28 @@ export async function createSignalingServer(
       return;
     }
     if (pathname === '/api/ice-servers' && req.method === 'GET') {
+      const ip = getClientIp(req);
+      if (!recordIceServersFetch(ip)) {
+        res.writeHead(429, {
+          'cache-control': 'private, no-store',
+          'content-type': 'text/plain; charset=utf-8',
+        });
+        res.end('Too Many Requests');
+        return;
+      }
       void getIceServersForClients()
         .then((iceServers) => {
           res.writeHead(200, {
             'content-type': 'application/json',
-            'cache-control': 'private, max-age=300',
+            'cache-control': 'private, no-store',
           });
           res.end(JSON.stringify(iceServers));
         })
         .catch(() => {
-          res.writeHead(500, { 'content-type': 'application/json' });
+          res.writeHead(503, {
+            'cache-control': 'private, no-store',
+            'content-type': 'application/json',
+          });
           res.end(JSON.stringify({ error: 'ice_servers_unavailable' }));
         });
       return;
@@ -308,6 +323,29 @@ export async function createSignalingServer(
       return false;
     }
     peer.rateTokens -= 1;
+    return true;
+  }
+
+  const iceServersFetchesPerMinute =
+    options.iceServersFetchesPerMinute ?? DEFAULT_ICE_SERVERS_FETCHES_PER_MINUTE;
+
+  function recordIceServersFetch(ip: string): boolean {
+    const now = Date.now();
+    const recent = (iceServersFetchesByIp.get(ip) ?? []).filter((t) => now - t < JOIN_WINDOW_MS);
+    if (recent.length >= iceServersFetchesPerMinute) {
+      iceServersFetchesByIp.set(ip, recent);
+      return false;
+    }
+    recent.push(now);
+    iceServersFetchesByIp.set(ip, recent);
+    if (iceServersFetchesByIp.size > 10_000) {
+      const cutoff = now - JOIN_WINDOW_MS;
+      for (const [key, stamps] of iceServersFetchesByIp) {
+        if (stamps.every((t) => t < cutoff)) {
+          iceServersFetchesByIp.delete(key);
+        }
+      }
+    }
     return true;
   }
 
@@ -722,6 +760,7 @@ export async function createSignalingServer(
       endedRooms.clear();
       connectionsByIp.clear();
       joinAttemptsByIp.clear();
+      iceServersFetchesByIp.clear();
     },
   };
 }

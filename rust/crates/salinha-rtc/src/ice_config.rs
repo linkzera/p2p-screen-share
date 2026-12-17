@@ -5,10 +5,13 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 const CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const STALE_TURN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone)]
 struct CachedIce {
     json: String,
+    signaling_key: String,
+    has_turn: bool,
     fetched_at: Instant,
 }
 
@@ -52,18 +55,46 @@ fn parse_valid_ice_json(raw: &str) -> Option<String> {
     Some(raw.trim().to_owned())
 }
 
+fn json_has_turn(raw: &str) -> bool {
+    raw.to_ascii_lowercase().contains("turn:")
+}
+
+fn json_has_turn_credentials(raw: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(raw.trim()) else {
+        return false;
+    };
+    let Some(arr) = value.as_array() else {
+        return false;
+    };
+    arr.iter().any(|item| {
+        item.get("username")
+            .and_then(|v| v.as_str())
+            .is_some_and(|u| !u.is_empty())
+            && item
+                .get("credential")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| !c.is_empty())
+    })
+}
+
+fn should_cache_signaling_response(raw: &str) -> bool {
+    json_has_turn(raw) || json_has_turn_credentials(raw)
+}
+
 fn default_stun_only_json() -> String {
     r#"[{"urls":"stun:stun.l.google.com:19302"},{"urls":"stun:stun.cloudflare.com:3478"}]"#
         .to_owned()
 }
 
-pub fn set_cached_ice_servers_json(json: String) {
+pub fn set_cached_ice_servers_json(signaling_key: &str, json: String) {
     if parse_valid_ice_json(&json).is_none() {
         return;
     }
     if let Ok(mut guard) = runtime_cache().write() {
         *guard = Some(CachedIce {
+            has_turn: json_has_turn(&json),
             json,
+            signaling_key: signaling_key.to_owned(),
             fetched_at: Instant::now(),
         });
     }
@@ -72,10 +103,14 @@ pub fn set_cached_ice_servers_json(json: String) {
 pub fn cached_ice_servers_json() -> Option<String> {
     let guard = runtime_cache().read().ok()?;
     let entry = guard.as_ref()?;
-    if entry.fetched_at.elapsed() > CACHE_TTL {
-        return None;
+    let age = entry.fetched_at.elapsed();
+    if age <= CACHE_TTL {
+        return Some(entry.json.clone());
     }
-    Some(entry.json.clone())
+    if entry.has_turn && age <= STALE_TURN_TTL {
+        return Some(entry.json.clone());
+    }
+    None
 }
 
 pub fn effective_ice_servers_json() -> String {
@@ -111,11 +146,18 @@ pub async fn prefetch_ice_servers_from_signaling(signaling_ws_url: &str) {
         debug!("[ice] usando VITE_ICE_SERVERS embutido no build");
         return;
     }
-    if cached_ice_servers_json().is_some() {
+    let Some(signaling_key) = signaling_ws_to_http_base(signaling_ws_url) else {
+        warn!("[ice] URL de sinalização inválida para buscar ICE servers");
         return;
+    };
+    if let Ok(guard) = runtime_cache().read() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.signaling_key == signaling_key && entry.fetched_at.elapsed() <= CACHE_TTL {
+                return;
+            }
+        }
     }
     let Some(url) = ice_servers_http_url(signaling_ws_url) else {
-        warn!("[ice] URL de sinalização inválida para buscar ICE servers");
         return;
     };
     let client = reqwest::Client::builder()
@@ -124,8 +166,8 @@ pub async fn prefetch_ice_servers_from_signaling(signaling_ws_url: &str) {
         .unwrap_or_else(|_| reqwest::Client::new());
     let response = match client.get(url).send().await {
         Ok(res) => res,
-        Err(err) => {
-            warn!("[ice] falha ao buscar ICE servers: {err}");
+        Err(_) => {
+            warn!("[ice] falha de rede ao buscar ICE servers");
             return;
         }
     };
@@ -135,14 +177,16 @@ pub async fn prefetch_ice_servers_from_signaling(signaling_ws_url: &str) {
     }
     let body = match response.text().await {
         Ok(text) => text,
-        Err(err) => {
-            warn!("[ice] falha ao ler corpo ICE servers: {err}");
+        Err(_) => {
+            warn!("[ice] falha ao ler corpo ICE servers");
             return;
         }
     };
-    if parse_valid_ice_json(&body).is_some() {
-        set_cached_ice_servers_json(body);
+    if parse_valid_ice_json(&body).is_some() && should_cache_signaling_response(&body) {
+        set_cached_ice_servers_json(&signaling_key, body);
         debug!("[ice] ICE servers obtidos do servidor de sinalização");
+    } else if parse_valid_ice_json(&body).is_some() {
+        debug!("[ice] resposta ICE sem TURN/credenciais; não armazenada em cache");
     } else {
         warn!("[ice] resposta /api/ice-servers inválida");
     }

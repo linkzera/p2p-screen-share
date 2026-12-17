@@ -47,6 +47,16 @@ export function validateIceServersJson(value: unknown): IceServerEntry[] | null 
   return out;
 }
 
+export function iceServersHaveTurn(servers: IceServerEntry[]): boolean {
+  for (const entry of servers) {
+    const urls = typeof entry.urls === 'string' ? [entry.urls] : entry.urls;
+    if (urls.some((url) => url.toLowerCase().startsWith('turn'))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function parseIceServersJson(raw: string): IceServerEntry[] | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;

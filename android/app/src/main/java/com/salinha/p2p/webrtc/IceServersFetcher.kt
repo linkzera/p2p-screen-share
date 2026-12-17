@@ -15,7 +15,7 @@ object IceServersFetcher {
 
     suspend fun fetchIceServersJson(signalingWsUrl: String): String? = withContext(Dispatchers.IO) {
         val parsed = SignalingUrlValidator.parse(signalingWsUrl) ?: return@withContext null
-        val scheme = if (parsed.isSecure) "https" else "http"
+        val scheme = if (parsed.url.startsWith("wss://", ignoreCase = true)) "https" else "http"
         val base = parsed.url.substringAfter("://").substringBefore("?")
         val url = "$scheme://$base/api/ice-servers"
         val request = Request.Builder().url(url).get().build()

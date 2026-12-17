@@ -68,7 +68,11 @@ class WebRtcManager(
         IceServersConfig.parse(BuildConfig.DEFAULT_ICE_SERVERS_JSON)
 
     fun updateIceServersFromJson(rawJson: String?) {
-        iceServers = IceServersConfig.parse(rawJson ?: BuildConfig.DEFAULT_ICE_SERVERS_JSON)
+        if (rawJson.isNullOrBlank()) return
+        val parsed = IceServersConfig.parse(rawJson)
+        if (parsed.isNotEmpty()) {
+            iceServers = parsed
+        }
     }
 
     private val peerConnectionFactory: PeerConnectionFactory

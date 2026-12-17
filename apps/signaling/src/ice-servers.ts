@@ -1,5 +1,6 @@
 import {
   DEFAULT_PUBLIC_STUN_ICE_SERVERS,
+  iceServersHaveTurn,
   parseIceServersJson,
   validateIceServersJson,
   type IceServerEntry,
@@ -7,6 +8,7 @@ import {
 
 const ROTATION_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const METERED_CREDENTIAL_EXPIRY_SECS = 172_800; // 48h (overlap with 24h rotation)
+const ICE_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 
 type MeteredCredentialResponse = {
   username?: string;
@@ -22,6 +24,7 @@ type CachedIceServers = {
 
 let cache: CachedIceServers | null = null;
 let inFlight: Promise<IceServerEntry[]> | null = null;
+let credentialInFlight: Promise<string> | null = null;
 let rotatingCredential: {
   apiKey: string;
   createdAt: number;
@@ -31,6 +34,12 @@ let rotatingCredential: {
 function envTrim(name: string): string | undefined {
   const v = process.env[name]?.trim();
   return v ? v : undefined;
+}
+
+function meteredConfigured(): boolean {
+  return Boolean(
+    envTrim('METERED_APP_NAME') && (envTrim('METERED_SECRET_KEY') || envTrim('METERED_API_KEY')),
+  );
 }
 
 function defaultStunOnly(): IceServerEntry[] {
@@ -56,30 +65,39 @@ async function ensureRotatingCredentialApiKey(appName: string, secretKey: string
   if (rotatingCredential && rotatingCredential.expiresAt > now + ROTATION_INTERVAL_MS / 2) {
     return rotatingCredential.apiKey;
   }
+  if (credentialInFlight) {
+    return credentialInFlight;
+  }
 
-  const createUrl = `https://${appName}.metered.live/api/v1/turn/credential?secretKey=${encodeURIComponent(secretKey)}`;
-  const res = await fetch(createUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      expiryInSeconds: METERED_CREDENTIAL_EXPIRY_SECS,
-      label: 'salinha-signaling',
-    }),
+  credentialInFlight = (async () => {
+    const createUrl = `https://${appName}.metered.live/api/v1/turn/credential?secretKey=${encodeURIComponent(secretKey)}`;
+    const res = await fetch(createUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        expiryInSeconds: METERED_CREDENTIAL_EXPIRY_SECS,
+        label: 'salinha-signaling',
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`Metered credential create failed (${res.status})`);
+    }
+    const json = (await res.json()) as MeteredCredentialResponse;
+    const apiKey = json.apiKey?.trim();
+    if (!apiKey) {
+      throw new Error('Metered credential create response missing apiKey');
+    }
+    rotatingCredential = {
+      apiKey,
+      createdAt: now,
+      expiresAt: now + ROTATION_INTERVAL_MS,
+    };
+    return apiKey;
+  })().finally(() => {
+    credentialInFlight = null;
   });
-  if (!res.ok) {
-    throw new Error(`Metered credential create failed (${res.status})`);
-  }
-  const json = (await res.json()) as MeteredCredentialResponse;
-  const apiKey = json.apiKey?.trim();
-  if (!apiKey) {
-    throw new Error('Metered credential create response missing apiKey');
-  }
-  rotatingCredential = {
-    apiKey,
-    createdAt: now,
-    expiresAt: now + ROTATION_INTERVAL_MS,
-  };
-  return apiKey;
+
+  return credentialInFlight;
 }
 
 async function resolveIceServersUncached(): Promise<IceServerEntry[]> {
@@ -107,29 +125,43 @@ async function resolveIceServersUncached(): Promise<IceServerEntry[]> {
   return defaultStunOnly();
 }
 
-/** Returns ICE servers for `GET /api/ice-servers` (cached; STUN-only fallback on errors). */
+function cacheResolvedServers(servers: IceServerEntry[], now: number): void {
+  const hasTurn = iceServersHaveTurn(servers);
+  if (hasTurn || !meteredConfigured()) {
+    cache = {
+      servers,
+      fetchedAt: now,
+      expiresAt: now + (hasTurn ? ICE_CACHE_TTL_MS : ROTATION_INTERVAL_MS / 2),
+    };
+  }
+}
+
+/** Returns ICE servers for `GET /api/ice-servers` (cached; stale TURN on Metered errors). */
 export async function getIceServersForClients(): Promise<IceServerEntry[]> {
   const now = Date.now();
   if (cache && cache.expiresAt > now) {
     return cache.servers;
   }
+  const stale = cache?.servers;
 
   if (!inFlight) {
-    inFlight = (async () => {
-      try {
-        const servers = await resolveIceServersUncached();
-        cache = {
-          servers,
-          fetchedAt: now,
-          expiresAt: now + ROTATION_INTERVAL_MS / 2,
-        };
+    inFlight = resolveIceServersUncached()
+      .then((servers) => {
+        cacheResolvedServers(servers, now);
         return servers;
-      } catch {
+      })
+      .catch((err: unknown) => {
+        if (stale && stale.length > 0) {
+          return stale;
+        }
+        if (meteredConfigured()) {
+          throw err;
+        }
         return defaultStunOnly();
-      } finally {
+      })
+      .finally(() => {
         inFlight = null;
-      }
-    })();
+      });
   }
   return inFlight;
 }
@@ -138,5 +170,6 @@ export async function getIceServersForClients(): Promise<IceServerEntry[]> {
 export function resetIceServersCacheForTests(): void {
   cache = null;
   inFlight = null;
+  credentialInFlight = null;
   rotatingCredential = null;
 }

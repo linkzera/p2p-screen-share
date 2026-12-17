@@ -183,7 +183,14 @@ pub(super) async fn run_session_loop(
                         session_audio.clear();
                         outbound_relay_peers.clear();
 
-                        prefetch_ice_servers_from_signaling(&signaling_url).await;
+                        let prefetch_url = signaling_url.clone();
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(4),
+                                prefetch_ice_servers_from_signaling(&prefetch_url),
+                            )
+                            .await;
+                        });
 
                         if let Some(prev) = sig_handle.take() {
                             prev.disconnect();
@@ -805,7 +812,8 @@ pub(super) async fn run_session_loop(
                         if outbound {
                             outbound_relay_peers.remove(&peer_id);
                             if let Some(worker) = stream_worker.as_ref() {
-                                let peer_count = snapshot.lock().unwrap().peers.len().max(1);
+                                let peer_count = s.peers.len().max(1);
+                                drop(s);
                                 push_stream_encoding(
                                     worker,
                                     current_quality,

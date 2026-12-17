@@ -17,6 +17,7 @@ use crate::SignalingConfig;
 
 const ROOM_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const JOIN_WINDOW: Duration = Duration::from_secs(60);
+const ICE_SERVERS_FETCHES_PER_MINUTE: usize = 120;
 const MAX_ENDED_ROOMS: usize = 10_000;
 
 pub type PeerSender = mpsc::Sender<Message>;
@@ -49,6 +50,7 @@ pub struct SignalingState {
     pub ended_rooms: HashMap<String, Instant>,
     pub connections_by_ip: HashMap<String, usize>,
     pub join_attempts_by_ip: HashMap<String, Vec<Instant>>,
+    pub ice_servers_fetches_by_ip: HashMap<String, Vec<Instant>>,
 }
 
 impl SignalingState {
@@ -60,7 +62,38 @@ impl SignalingState {
             ended_rooms: HashMap::new(),
             connections_by_ip: HashMap::new(),
             join_attempts_by_ip: HashMap::new(),
+            ice_servers_fetches_by_ip: HashMap::new(),
         }
+    }
+
+    pub fn record_ice_servers_fetch(&mut self, ip: &str) -> bool {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(JOIN_WINDOW);
+
+        let allowed = {
+            let entry = self
+                .ice_servers_fetches_by_ip
+                .entry(ip.to_owned())
+                .or_default();
+            if let Some(cutoff) = cutoff {
+                entry.retain(|&t| t > cutoff);
+            }
+            if entry.len() >= ICE_SERVERS_FETCHES_PER_MINUTE {
+                false
+            } else {
+                entry.push(now);
+                true
+            }
+        };
+
+        if self.ice_servers_fetches_by_ip.len() > 10_000 {
+            if let Some(cutoff) = cutoff {
+                self.ice_servers_fetches_by_ip
+                    .retain(|_, stamps| stamps.iter().any(|&t| t > cutoff));
+            }
+        }
+
+        allowed
     }
 
     pub fn can_accept_connection(&self, ip: &str) -> bool {
