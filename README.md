@@ -163,12 +163,12 @@ O servidor aceita `HOST` e `PORT` (padrões `0.0.0.0` e `8787`), registra logs v
 
 Configure **apenas no servidor** (nunca em builds públicos):
 
-| Variável | Uso |
-| --- | --- |
-| `METERED_APP_NAME` | Subdomínio Metered (ex.: `mla2` em `https://mla2.metered.live`). |
+| Variável             | Uso                                                                                                                                                      |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `METERED_APP_NAME`   | Subdomínio Metered (ex.: `mla2` em `https://mla2.metered.live`).                                                                                         |
 | `METERED_SECRET_KEY` | Secret key da conta Metered. Com `METERED_APP_NAME`, o servidor cria credenciais expirando em 48h e renova a cada 24h, depois expõe ICE via API Metered. |
-| `METERED_API_KEY` | Alternativa: API key de credencial já criada no Metered (`GET .../turn/credentials?apiKey=...`). |
-| `ICE_SERVERS_JSON` | Fallback estático: JSON de servidores ICE (útil em dev ou quando não usa Metered). |
+| `METERED_API_KEY`    | Alternativa: API key de credencial já criada no Metered (`GET .../turn/credentials?apiKey=...`).                                                         |
+| `ICE_SERVERS_JSON`   | Fallback estático: JSON de servidores ICE (útil em dev ou quando não usa Metered).                                                                       |
 
 Sem nenhuma das variáveis acima, `/api/ice-servers` devolve somente STUN público (`stun.l.google.com`, `stun.cloudflare.com`).
 

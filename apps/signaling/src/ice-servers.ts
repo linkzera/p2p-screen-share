@@ -22,13 +22,11 @@ type CachedIceServers = {
 
 let cache: CachedIceServers | null = null;
 let inFlight: Promise<IceServerEntry[]> | null = null;
-let rotatingCredential:
-  | {
-      apiKey: string;
-      createdAt: number;
-      expiresAt: number;
-    }
-  | null = null;
+let rotatingCredential: {
+  apiKey: string;
+  createdAt: number;
+  expiresAt: number;
+} | null = null;
 
 function envTrim(name: string): string | undefined {
   const v = process.env[name]?.trim();
@@ -53,15 +51,9 @@ async function fetchMeteredIceServers(appName: string, apiKey: string): Promise<
   return parsed;
 }
 
-async function ensureRotatingCredentialApiKey(
-  appName: string,
-  secretKey: string,
-): Promise<string> {
+async function ensureRotatingCredentialApiKey(appName: string, secretKey: string): Promise<string> {
   const now = Date.now();
-  if (
-    rotatingCredential &&
-    rotatingCredential.expiresAt > now + ROTATION_INTERVAL_MS / 2
-  ) {
+  if (rotatingCredential && rotatingCredential.expiresAt > now + ROTATION_INTERVAL_MS / 2) {
     return rotatingCredential.apiKey;
   }
 
