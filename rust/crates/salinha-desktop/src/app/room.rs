@@ -100,9 +100,13 @@ impl SalinhaApp {
                         .stroke(Stroke::new(1.0, BORDER))
                         .corner_radius(CornerRadius::same(255));
                         if ui.add(btn).clicked() {
+                            let hiding = !peer.hidden;
+                            if hiding {
+                                self.clear_peer_view_overlays(&peer.peer_id, ui.ctx());
+                            }
                             self.session.send(SessionCommand::SetPeerHidden {
                                 peer_id: peer.peer_id.clone(),
-                                hidden: !peer.hidden,
+                                hidden: hiding,
                             });
                         }
                     }
@@ -121,6 +125,47 @@ impl SalinhaApp {
                         for peer_id in ids {
                             self.session.send(SessionCommand::SetPeerHidden {
                                 peer_id,
+                                hidden: false,
+                            });
+                        }
+                    }
+                });
+            });
+    }
+
+    /// Faixa compacta para transmissões ocultas: não ocupam tiles na grade.
+    fn render_hidden_streams_strip(&mut self, ui: &mut egui::Ui, hidden_peers: &[&RemotePeerView]) {
+        if hidden_peers.is_empty() {
+            return;
+        }
+        egui::Frame::new()
+            .fill(BG_SECONDARY)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Ocultas ({}) — clique para mostrar",
+                            hidden_peers.len()
+                        ))
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                    );
+                    for peer in hidden_peers {
+                        let btn = egui::Button::new(
+                            RichText::new(format!("{} • oculta", peer.display_name))
+                                .size(12.5)
+                                .strong()
+                                .color(TEXT_SECONDARY),
+                        )
+                        .fill(BG_TERTIARY)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(CornerRadius::same(255));
+                        if ui.add(btn).clicked() {
+                            self.session.send(SessionCommand::SetPeerHidden {
+                                peer_id: peer.peer_id.clone(),
                                 hidden: false,
                             });
                         }
@@ -408,9 +453,22 @@ impl SalinhaApp {
             .show(ui, |ui| {
                 let streaming_peers: Vec<&RemotePeerView> =
                     snap.peers.iter().filter(|p| p.is_streaming).collect();
+                let visible_streaming_peers: Vec<&RemotePeerView> = streaming_peers
+                    .iter()
+                    .copied()
+                    .filter(|p| !p.hidden)
+                    .collect();
+                let hidden_streaming_peers: Vec<&RemotePeerView> = streaming_peers
+                    .iter()
+                    .copied()
+                    .filter(|p| p.hidden)
+                    .collect();
 
                 if let Some(focused_id) = self.focused_peer_id.clone() {
-                    if let Some(peer) = streaming_peers.iter().find(|p| p.peer_id == focused_id) {
+                    if let Some(peer) = visible_streaming_peers
+                        .iter()
+                        .find(|p| p.peer_id == focused_id)
+                    {
                         let size = ui.available_size();
                         ui.allocate_ui(size, |ui| {
                             self.render_remote_tile(ui, peer, true);
@@ -420,11 +478,16 @@ impl SalinhaApp {
                     self.focused_peer_id = None;
                 }
 
+                if !hidden_streaming_peers.is_empty() {
+                    self.render_hidden_streams_strip(ui, &hidden_streaming_peers);
+                    ui.add_space(8.0);
+                }
+
                 let show_preview = snap.is_streaming && self.show_local_preview;
                 // A grade mostra apenas transmissões ativas: quem está apenas
                 // assistindo fica só na barra de participantes, sem um card
                 // "conectando" que não corresponde a nenhuma transmissão.
-                let total_tiles = streaming_peers.len() + usize::from(show_preview);
+                let total_tiles = visible_streaming_peers.len() + usize::from(show_preview);
 
                 if total_tiles == 0 {
                     ui.centered_and_justified(|ui| {
@@ -466,8 +529,11 @@ impl SalinhaApp {
                     Remote(&'a RemotePeerView),
                     LocalPreview,
                 }
-                let mut tiles: Vec<TileKind<'_>> =
-                    streaming_peers.iter().copied().map(TileKind::Remote).collect();
+                let mut tiles: Vec<TileKind<'_>> = visible_streaming_peers
+                    .iter()
+                    .copied()
+                    .map(TileKind::Remote)
+                    .collect();
                 if show_preview {
                     tiles.push(TileKind::LocalPreview);
                 }
@@ -503,6 +569,19 @@ impl SalinhaApp {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn streaming_peers_for_grid<'a>(
+    peers: &'a [RemotePeerView],
+    show_local_preview: bool,
+) -> (Vec<&'a RemotePeerView>, usize) {
+    let visible: Vec<&RemotePeerView> = peers
+        .iter()
+        .filter(|p| p.is_streaming && !p.hidden)
+        .collect();
+    let total = visible.len() + usize::from(show_local_preview);
+    (visible, total)
+}
+
 fn compute_grid_layout(count: usize, avail: Vec2) -> (usize, usize) {
     if count <= 1 {
         return (1, 1);
@@ -521,4 +600,59 @@ fn compute_grid_layout(count: usize, avail: Vec2) -> (usize, usize) {
         return (3, 2);
     }
     (3, 3)
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use std::sync::{Arc, Mutex};
+
+    use salinha_rtc::InboundVideoStats;
+
+    use super::*;
+    use crate::session::PeerRtcState;
+
+    fn test_peer(id: &str, streaming: bool, hidden: bool) -> RemotePeerView {
+        RemotePeerView {
+            peer_id: id.into(),
+            display_name: id.into(),
+            is_streaming: streaming,
+            hidden,
+            muted: false,
+            volume: 1.0,
+            rtc_state: PeerRtcState::Connected,
+            stats: InboundVideoStats::default(),
+            frame_slot: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[test]
+    fn grid_excludes_hidden_streaming_peers() {
+        let peers = vec![
+            test_peer("a", true, false),
+            test_peer("b", true, true),
+            test_peer("c", false, false),
+        ];
+        let (visible, total) = streaming_peers_for_grid(&peers, false);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].peer_id, "a");
+        assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn hiding_streams_reduces_grid_tile_count() {
+        let peers = vec![
+            test_peer("a", true, false),
+            test_peer("b", true, false),
+            test_peer("c", true, true),
+        ];
+        let (_, total_visible) = streaming_peers_for_grid(&peers, false);
+        let (_, total_with_local) = streaming_peers_for_grid(&peers, true);
+        assert_eq!(total_visible, 2);
+        assert_eq!(total_with_local, 3);
+        assert_eq!(
+            compute_grid_layout(total_visible, Vec2::new(900.0, 600.0)),
+            (2, 1)
+        );
+        assert_eq!(compute_grid_layout(3, Vec2::new(900.0, 600.0)), (2, 2));
+    }
 }

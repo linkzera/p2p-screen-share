@@ -28,6 +28,20 @@ impl SalinhaApp {
         }
     }
 
+    pub(super) fn clear_peer_view_overlays(&mut self, peer_id: &str, ctx: &egui::Context) {
+        if self.focused_peer_id.as_deref() == Some(peer_id) {
+            self.focused_peer_id = None;
+            if self.window_fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                self.window_fullscreen = false;
+            }
+        }
+        if self.pip_peer_id.as_deref() == Some(peer_id) {
+            self.pip_peer_id = None;
+            self.pip_was_open = false;
+        }
+    }
+
     /// Mini-janela flutuante (PiP) sempre no topo com o stream do peer.
     /// Equivalente nativo do PiP do browser: viewport secundária `always_on_top`.
     /// Sem moldura: janela sem decorações, sem sombra e sem barra interna;
@@ -44,10 +58,12 @@ impl SalinhaApp {
             self.textures.remove(&pip_id);
             return;
         };
-        if !peer.is_streaming {
-            // Sem viewport nova enquanto o peer não transmite: a janela do SO
-            // fecha por falta de viewport, mas o PiP reabre sozinho quando o
-            // stream voltar (comportamento intencional de "seguir" o peer).
+        if !peer.is_streaming || peer.hidden {
+            // Sem viewport nova enquanto o peer não transmite ou está oculto.
+            if peer.hidden {
+                self.pip_peer_id = None;
+                self.pip_was_open = false;
+            }
             return;
         }
 
