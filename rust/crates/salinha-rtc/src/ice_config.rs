@@ -5,7 +5,8 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 const CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
-const STALE_TURN_TTL: Duration = Duration::from_secs(172_800);
+/// Metered creds ~48h from issuance; signaling may cache ICE lists up to 12h before a client fetch.
+const STALE_TURN_TTL: Duration = Duration::from_secs(126_000); // 48h − 12h − 1h safety margin
 const PREFETCH_JOIN_WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Clone)]
