@@ -1233,14 +1233,37 @@ pub struct TurnSession {
     tcp_parts: Option<TcpParts>,
 }
 
+fn sanitize_stun_bytes(mut value: Vec<u8>) -> Vec<u8> {
+    while value.last() == Some(&0) {
+        value.pop();
+    }
+    value
+}
+
+fn verify_response_integrity(
+    msg: &ParsedMessage<'_>,
+    key: &[u8],
+    preferred: IntegrityAlgorithm,
+) -> Option<IntegrityAlgorithm> {
+    let order = match preferred {
+        IntegrityAlgorithm::Sha256 => [preferred, IntegrityAlgorithm::Sha1],
+        IntegrityAlgorithm::Sha1 => [preferred, IntegrityAlgorithm::Sha256],
+    };
+    order
+        .into_iter()
+        .find(|&algo| verify_integrity_with_algorithm(msg, key, algo))
+}
+
 fn update_session_auth(
     session: &mut TurnSession,
     response: &ParsedMessage<'_>,
 ) -> Result<(), TurnError> {
     let nonce = find_attr(response, ATTR_NONCE)
         .ok_or_else(|| TurnError::Protocol("resposta autenticada sem NONCE".into()))?;
-    let realm: Vec<u8> = find_attr(response, ATTR_REALM)
-        .map_or_else(|| session.realm.clone(), |value| value.to_vec());
+    let realm: Vec<u8> = find_attr(response, ATTR_REALM).map_or_else(
+        || session.realm.clone(),
+        |value| sanitize_stun_bytes(value.to_vec()),
+    );
     let negotiated = negotiate_auth(
         &session.username,
         &realm,
@@ -1249,7 +1272,7 @@ fn update_session_auth(
         find_attr(response, ATTR_PASSWORD_ALGORITHMS),
     )?;
     session.realm = realm;
-    session.nonce = nonce.to_vec();
+    session.nonce = sanitize_stun_bytes(nonce.to_vec());
     session.key = negotiated.key;
     session.integrity = negotiated.integrity;
     session.password_algorithm = negotiated.password_algorithm;
@@ -1827,12 +1850,16 @@ async fn allocate_on_server(
             if code != 401 {
                 return Err(TurnError::ServerError(code));
             }
-            let realm = find_attr(&resp, ATTR_REALM)
-                .ok_or_else(|| TurnError::Protocol("401 sem REALM".into()))?
-                .to_vec();
-            let nonce = find_attr(&resp, ATTR_NONCE)
-                .ok_or_else(|| TurnError::Protocol("401 sem NONCE".into()))?
-                .to_vec();
+            let realm = sanitize_stun_bytes(
+                find_attr(&resp, ATTR_REALM)
+                    .ok_or_else(|| TurnError::Protocol("401 sem REALM".into()))?
+                    .to_vec(),
+            );
+            let nonce = sanitize_stun_bytes(
+                find_attr(&resp, ATTR_NONCE)
+                    .ok_or_else(|| TurnError::Protocol("401 sem NONCE".into()))?
+                    .to_vec(),
+            );
             let negotiated = negotiate_auth(
                 username,
                 &realm,
@@ -1872,7 +1899,7 @@ async fn allocate_on_server(
         .recv_matching(server, &[tx], buffered)
         .await
         .ok_or(TurnError::Timeout(server))?;
-    let resp = check_authenticated_response_with_integrity(
+    let (resp, verified_integrity) = check_authenticated_response_integrity_flexible(
         &resp_raw,
         &tx,
         &negotiated.key,
@@ -1892,7 +1919,7 @@ async fn allocate_on_server(
                 username: username.to_owned(),
                 password: password.to_owned(),
                 key: negotiated.key,
-                integrity: negotiated.integrity,
+                integrity: verified_integrity,
                 password_algorithm: negotiated.password_algorithm,
                 password_algorithms: negotiated.password_algorithms,
                 password_algorithm_attr: negotiated.password_algorithm_attr,
@@ -2096,6 +2123,23 @@ fn check_authenticated_response_with_integrity<'a>(
         ));
     }
     Ok(resp)
+}
+
+fn check_authenticated_response_integrity_flexible<'a>(
+    resp_raw: &'a [u8],
+    tx_id: &[u8; 12],
+    key: &[u8],
+    algo: IntegrityAlgorithm,
+) -> Result<(ParsedMessage<'a>, IntegrityAlgorithm), TurnError> {
+    let resp =
+        parse_message(resp_raw).ok_or_else(|| TurnError::Protocol("resposta ilegível".into()))?;
+    if resp.tx_id != *tx_id {
+        return Err(TurnError::Protocol("tx_id divergente".into()));
+    }
+    let verified = verify_response_integrity(&resp, key, algo).ok_or_else(|| {
+        TurnError::Protocol("MESSAGE-INTEGRITY ausente ou inválida para o esquema negociado".into())
+    })?;
+    Ok((resp, verified))
 }
 
 fn check_success_with_integrity<'a>(
@@ -2629,6 +2673,39 @@ mod tests {
             compute_integrity(&pkt[..pkt.len() - 36], &key, IntegrityAlgorithm::Sha256),
             expected_mac.to_vec()
         );
+    }
+
+    #[test]
+    fn verify_response_integrity_accepts_alternate_algorithm() {
+        let key_sha256 =
+            PasswordAlgorithm::Sha256.derive_key("metered", b"metered.live", "test-secret");
+        let tx_id = [9u8; 12];
+        let pkt = encode_request_with_integrity(
+            0x0103,
+            tx_id,
+            &[
+                Attr::Username(b"metered"),
+                Attr::Realm(b"metered.live"),
+                Attr::Nonce(b"nonce"),
+            ],
+            &key_sha256,
+            IntegrityAlgorithm::Sha256,
+        );
+        let parsed = parse_message(&pkt).expect("parse");
+        assert_eq!(
+            verify_response_integrity(&parsed, &key_sha256, IntegrityAlgorithm::Sha1),
+            Some(IntegrityAlgorithm::Sha256)
+        );
+    }
+
+    #[test]
+    fn sanitize_realm_trailing_nul_affects_key_derivation() {
+        let with_nul = b"example.org\0".to_vec();
+        let clean = sanitize_stun_bytes(with_nul);
+        assert_eq!(clean, b"example.org");
+        let k1 = long_term_key("user", b"example.org", "pass");
+        let k2 = long_term_key("user", &clean, "pass");
+        assert_eq!(k1, k2);
     }
 
     #[test]

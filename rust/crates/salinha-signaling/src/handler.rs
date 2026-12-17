@@ -16,6 +16,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, Mutex};
 use tracing::warn;
 
+use crate::ice_servers::shared_ice_servers_provider;
 use crate::state::SignalingState;
 
 #[derive(Serialize)]
@@ -25,6 +26,42 @@ pub struct HealthResponse {
     rooms: usize,
     peers: usize,
     protocol_version: u32,
+}
+
+pub async fn ice_servers_handler(
+    State(state): State<Arc<Mutex<SignalingState>>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let ip = {
+        let guard = state.lock().await;
+        extract_client_ip(&headers, addr, guard.config.trust_proxy)
+    };
+    let allowed = {
+        let mut guard = state.lock().await;
+        guard.record_ice_servers_fetch(&ip)
+    };
+    if !allowed {
+        return (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests").into_response();
+    }
+
+    match shared_ice_servers_provider().get_ice_servers().await {
+        Ok(servers) => (
+            StatusCode::OK,
+            [
+                (header::CACHE_CONTROL, "private, no-store"),
+                (header::CONTENT_TYPE, "application/json"),
+            ],
+            Json(servers),
+        )
+            .into_response(),
+        Err(()) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "private, no-store")],
+            "ICE servers unavailable",
+        )
+            .into_response(),
+    }
 }
 
 pub async fn health_handler(

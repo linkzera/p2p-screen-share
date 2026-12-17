@@ -17,6 +17,7 @@ import com.salinha.p2p.signaling.ConnectionState
 import com.salinha.p2p.signaling.SignalingClient
 import com.salinha.p2p.signaling.SignalingEvent
 import com.salinha.p2p.signaling.shouldGiveUpAutoRejoin
+import com.salinha.p2p.webrtc.IceServersFetcher
 import com.salinha.p2p.webrtc.MobileQualityPreset
 import com.salinha.p2p.webrtc.RemoteStreamUi
 import com.salinha.p2p.webrtc.WebRtcManager
@@ -551,8 +552,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleSignalingEvent(event: SignalingEvent) {
         when (event) {
             is SignalingEvent.Connected -> {
-                pendingAction?.invoke()
-                pendingAction = null
+                viewModelScope.launch {
+                    val iceJson = IceServersFetcher.fetchIceServersJson(_signalingUrl.value)
+                    awaitRtcManager()?.updateIceServersFromJson(iceJson)
+                    pendingAction?.invoke()
+                    pendingAction = null
+                }
             }
 
             is SignalingEvent.Reconnecting -> {

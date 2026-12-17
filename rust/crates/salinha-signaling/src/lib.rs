@@ -1,4 +1,5 @@
 pub mod handler;
+pub mod ice_servers;
 pub mod state;
 
 use std::net::SocketAddr;
@@ -105,6 +106,7 @@ pub fn build_router(state: Arc<Mutex<SignalingState>>) -> Router {
         .route("/", get(root_or_ws_handler))
         .route("/healthz", get(health_handler))
         .route("/health", get(health_handler))
+        .route("/api/ice-servers", get(handler::ice_servers_handler))
         .fallback(ws_fallback_handler)
         .with_state(state)
 }

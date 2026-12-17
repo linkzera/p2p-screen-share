@@ -861,4 +861,15 @@ describe('signaling server', () => {
     if (cJoined.type !== 'room-joined') return;
     expect(cJoined.peers.map((p) => p.peerId)).toContain(bJoined.peerId);
   });
+
+  it('exposes GET /api/ice-servers with public STUN defaults', async () => {
+    const srv = await createSignalingServer(0);
+    handles.push(srv);
+    const res = await fetch(`http://127.0.0.1:${srv.port}/api/ice-servers`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Array<{ urls: string | string[] }>;
+    expect(body.length).toBeGreaterThan(0);
+    const firstUrl = Array.isArray(body[0]!.urls) ? body[0]!.urls[0] : body[0]!.urls;
+    expect(firstUrl).toMatch(/^stun:/);
+  });
 });

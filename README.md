@@ -149,15 +149,28 @@ docker build -t salinha-signaling .
 docker run --rm -p 8787:8787 salinha-signaling
 ```
 
-O servidor aceita `HOST` e `PORT` (padrões `0.0.0.0` e `8787`), registra logs via `RUST_LOG` e expõe `GET /healthz`. Em produção, coloque-o atrás de TLS e use `wss://` para os clientes.
+O servidor aceita `HOST` e `PORT` (padrões `0.0.0.0` e `8787`), registra logs via `RUST_LOG` e expõe `GET /healthz` e `GET /api/ice-servers` (lista ICE/TURN para clientes). Em produção, coloque-o atrás de TLS e use `wss://` para os clientes.
 
 ## Configuração de rede
 
 - `VITE_SIGNALING_URL`: URL padrão do servidor, incorporada nos builds desktop e Android. Builds de release publicados exigem que esteja configurada.
-- `VITE_ICE_SERVERS`: JSON opcional de servidores ICE/TURN, também incorporado no build. Sem TURN, redes com NAT simétrico/CGNAT podem impedir a conexão P2P.
-- `SALINHA_SIGNALING_URL` e `SALINHA_ICE_SERVERS`: overrides em runtime para o cliente desktop Rust.
+- `VITE_ICE_SERVERS` / `SALINHA_ICE_SERVERS`: override opcional de ICE/TURN (JSON). Quando definido, os clientes usam essa lista em vez de buscar no servidor de sinalização. Releases públicos podem omitir TURN embutido e depender de `GET /api/ice-servers`.
+- Clientes desktop/Android buscam ICE em tempo de execução em `GET /api/ice-servers` no mesmo host da URL de sinalização (`ws://` → `http://`, `wss://` → `https://`), com cache local e fallback para STUN público se a requisição falhar.
 - `HOST` e `PORT`: endereço e porta do servidor de sinalização.
 - `TRUST_PROXY=1`: use somente quando houver um reverse proxy confiável que defina `X-Forwarded-For`.
+
+### ICE/TURN no servidor de sinalização (Render / Docker)
+
+Configure **apenas no servidor** (nunca em builds públicos):
+
+| Variável             | Uso                                                                                                                                                      |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `METERED_APP_NAME`   | Subdomínio Metered (ex.: `mla2` em `https://mla2.metered.live`).                                                                                         |
+| `METERED_SECRET_KEY` | Secret key da conta Metered. Com `METERED_APP_NAME`, o servidor cria credenciais expirando em 48h e renova a cada 24h, depois expõe ICE via API Metered. |
+| `METERED_API_KEY`    | Alternativa: API key de credencial já criada no Metered (`GET .../turn/credentials?apiKey=...`).                                                         |
+| `ICE_SERVERS_JSON`   | Fallback estático: JSON de servidores ICE (útil em dev ou quando não usa Metered).                                                                       |
+
+Sem nenhuma das variáveis acima, `/api/ice-servers` devolve somente STUN público (`stun.l.google.com`, `stun.cloudflare.com`).
 
 ## Segurança e privacidade
 

@@ -8,8 +8,9 @@ use salinha_protocol::{
     normalize_room_code, sanitize_display_name, ClientMessage, ServerMessage, PROTOCOL_VERSION,
 };
 use salinha_rtc::{
-    compute_outbound_video_encoding, InboundVideoStats, QualityPreset, RoomRtcManager, RtcEvent,
-    SignalingClient, SignalingClientConfig, SignalingClientHandle, SignalingEvent,
+    apply_relay_bitrate_cap, compute_outbound_video_encoding, prefetch_ice_servers_for_join,
+    InboundVideoStats, QualityPreset, RoomRtcManager, RtcEvent, SignalingClient,
+    SignalingClientConfig, SignalingClientHandle, SignalingEvent,
 };
 use tokio::sync::mpsc;
 
@@ -34,6 +35,25 @@ const AUTO_REJOIN_MAX_ATTEMPTS: u32 = 10;
 /// Decide se o loop de sessão deve desistir da reentrada automática.
 fn should_give_up_auto_rejoin(attempt: u32, in_room: bool) -> bool {
     in_room && attempt > AUTO_REJOIN_MAX_ATTEMPTS
+}
+
+fn push_stream_encoding(
+    worker: &ActiveStreamWorker,
+    quality: QualityPreset,
+    peer_count: usize,
+    relay_active: bool,
+) {
+    let enc = apply_relay_bitrate_cap(
+        compute_outbound_video_encoding(quality, peer_count),
+        relay_active,
+    );
+    worker
+        .target_bitrate
+        .store(enc.max_bitrate, Ordering::Relaxed);
+    worker.target_scale_thousandths.store(
+        (enc.scale_resolution_down_by * 1000.0).round() as u32,
+        Ordering::Relaxed,
+    );
 }
 
 /// Desmonta a sessão de sala (LeaveRoom, ROOM_ENDED e desistência da
@@ -121,6 +141,7 @@ pub(super) async fn run_session_loop(
     let mut decode_workers: HashMap<String, PeerDecodeWorker> = HashMap::new();
     let mut audio_decoders: HashMap<String, OpusAudioDecoder> = HashMap::new();
     let mut hidden_peers: HashSet<String> = HashSet::new();
+    let mut outbound_relay_peers: HashSet<String> = HashSet::new();
     let mut peer_frames: HashMap<String, Arc<Mutex<Option<SharedVideoFrame>>>> = HashMap::new();
     // Override de áudio da sessão atual (por peer_id). Precedência sobre o mapa
     // salvo por nome; peers novos sempre começam mutados (paridade Electron).
@@ -161,6 +182,9 @@ pub(super) async fn run_session_loop(
                         hidden_peers.clear();
                         peer_frames.clear();
                         session_audio.clear();
+                        outbound_relay_peers.clear();
+
+                        prefetch_ice_servers_for_join(&signaling_url).await;
 
                         if let Some(prev) = sig_handle.take() {
                             prev.disconnect();
@@ -231,7 +255,10 @@ pub(super) async fn run_session_loop(
                         }
 
                         let peer_count = snapshot.lock().unwrap().peers.len().max(1);
-                        let encoding = compute_outbound_video_encoding(quality, peer_count);
+                        let encoding = apply_relay_bitrate_cap(
+                            compute_outbound_video_encoding(quality, peer_count),
+                            !outbound_relay_peers.is_empty(),
+                        );
                         let stop_flag = Arc::new(AtomicBool::new(false));
                         let force_keyframe = Arc::new(AtomicBool::new(true));
                         let target_bitrate = Arc::new(std::sync::atomic::AtomicU32::new(encoding.max_bitrate));
@@ -287,8 +314,12 @@ pub(super) async fn run_session_loop(
                         current_quality = q;
                         if let Some(worker) = stream_worker.as_ref() {
                             let peer_count = snapshot.lock().unwrap().peers.len().max(1);
-                            let enc = compute_outbound_video_encoding(q, peer_count);
-                            worker.target_bitrate.store(enc.max_bitrate, Ordering::Relaxed);
+                            push_stream_encoding(
+                                worker,
+                                q,
+                                peer_count,
+                                !outbound_relay_peers.is_empty(),
+                            );
                         }
                         let mut s = snapshot.lock().unwrap();
                         s.quality = q;
@@ -561,11 +592,11 @@ pub(super) async fn run_session_loop(
                                 }
                                 if let Some(worker) = stream_worker.as_ref() {
                                     let peer_count = snapshot.lock().unwrap().peers.len().max(1);
-                                    let enc = compute_outbound_video_encoding(current_quality, peer_count);
-                                    worker.target_bitrate.store(enc.max_bitrate, Ordering::Relaxed);
-                                    worker.target_scale_thousandths.store(
-                                        (enc.scale_resolution_down_by * 1000.0).round() as u32,
-                                        Ordering::Relaxed,
+                                    push_stream_encoding(
+                                        worker,
+                                        current_quality,
+                                        peer_count,
+                                        !outbound_relay_peers.is_empty(),
                                     );
                                 }
                             }
@@ -583,13 +614,14 @@ pub(super) async fn run_session_loop(
                                     s.peers.retain(|p| &p.peer_id != peer_id);
                                     s.push_diag(format!("Participante saiu: {peer_id}"));
                                 }
+                                outbound_relay_peers.remove(peer_id);
                                 if let Some(worker) = stream_worker.as_ref() {
                                     let peer_count = snapshot.lock().unwrap().peers.len().max(1);
-                                    let enc = compute_outbound_video_encoding(current_quality, peer_count);
-                                    worker.target_bitrate.store(enc.max_bitrate, Ordering::Relaxed);
-                                    worker.target_scale_thousandths.store(
-                                        (enc.scale_resolution_down_by * 1000.0).round() as u32,
-                                        Ordering::Relaxed,
+                                    push_stream_encoding(
+                                        worker,
+                                        current_quality,
+                                        peer_count,
+                                        !outbound_relay_peers.is_empty(),
                                     );
                                 }
                             }
@@ -771,6 +803,50 @@ pub(super) async fn run_session_loop(
                             } else {
                                 PeerRtcState::Failed
                             };
+                        }
+                        if outbound {
+                            outbound_relay_peers.remove(&peer_id);
+                            if let Some(worker) = stream_worker.as_ref() {
+                                let peer_count = s.peers.len().max(1);
+                                drop(s);
+                                push_stream_encoding(
+                                    worker,
+                                    current_quality,
+                                    peer_count,
+                                    !outbound_relay_peers.is_empty(),
+                                );
+                            }
+                        }
+                    }
+                    Some(RtcEvent::IcePathSelected {
+                        peer_id,
+                        outbound,
+                        local_kind,
+                        remote_kind,
+                        transport,
+                        via_relay,
+                    }) => {
+                        let mut s = snapshot.lock().unwrap();
+                        s.push_diag(format!(
+                            "ICE {peer_id} ({}): local={local_kind} remote={remote_kind} transport={transport}{}",
+                            if outbound { "envio" } else { "recepção" },
+                            if via_relay { " via TURN" } else { "" },
+                        ));
+                    }
+                    Some(RtcEvent::OutboundRelayPath { peer_id, active }) => {
+                        if active {
+                            outbound_relay_peers.insert(peer_id);
+                        } else {
+                            outbound_relay_peers.remove(&peer_id);
+                        }
+                        if let Some(worker) = stream_worker.as_ref() {
+                            let peer_count = snapshot.lock().unwrap().peers.len().max(1);
+                            push_stream_encoding(
+                                worker,
+                                current_quality,
+                                peer_count,
+                                !outbound_relay_peers.is_empty(),
+                            );
                         }
                     }
                     None => {

@@ -1,4 +1,6 @@
 pub mod encoding;
+pub mod ice_config;
+pub mod ice_path;
 pub mod peer_manager;
 pub mod signaling;
 pub mod stun;
@@ -9,8 +11,14 @@ use std::sync::Arc;
 pub use salinha_protocol::{ClientMessage, PeerInfo, ServerMessage, PROTOCOL_VERSION};
 
 pub use encoding::{
-    compute_outbound_video_encoding, DegradationPreference, OutboundVideoEncoding, QualityPreset,
+    apply_relay_bitrate_cap, compute_outbound_video_encoding, DegradationPreference,
+    OutboundVideoEncoding, QualityPreset, RELAY_MAX_BITRATE_BPS,
 };
+pub use ice_config::{
+    effective_ice_servers_json, ice_servers_http_url, prefetch_ice_servers_for_join,
+    prefetch_ice_servers_from_signaling, set_cached_ice_servers_json, signaling_ice_cache_is_fresh,
+};
+pub use ice_path::IcePathSummary;
 pub use peer_manager::{RoomRtcManager, RtcError, RtcEvent};
 pub use signaling::{
     compute_reconnect_delay_ms, SignalingClient, SignalingClientConfig, SignalingClientHandle,

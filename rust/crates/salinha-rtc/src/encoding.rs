@@ -52,6 +52,9 @@ pub enum DegradationPreference {
     MaintainFramerate,
 }
 
+/// Upper bound for outbound video when the nominated ICE pair uses TURN relay.
+pub const RELAY_MAX_BITRATE_BPS: u32 = 1_200_000;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutboundVideoEncoding {
     pub max_bitrate: u32,
@@ -109,6 +112,17 @@ pub fn compute_outbound_video_encoding(
     }
 }
 
+/// Applies the relay-safe bitrate ceiling when any outbound path is relayed.
+pub fn apply_relay_bitrate_cap(
+    mut encoding: OutboundVideoEncoding,
+    relay_active: bool,
+) -> OutboundVideoEncoding {
+    if relay_active {
+        encoding.max_bitrate = encoding.max_bitrate.min(RELAY_MAX_BITRATE_BPS);
+    }
+    encoding
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +147,14 @@ mod tests {
         let four = compute_outbound_video_encoding(QualityPreset::P1080F60, 4);
         assert_eq!(four.max_bitrate, 2_000_000);
         assert_eq!(four.scale_resolution_down_by, 1.5);
+    }
+
+    #[test]
+    fn relay_cap_limits_high_preset() {
+        let enc = compute_outbound_video_encoding(QualityPreset::P1080F60, 1);
+        let capped = apply_relay_bitrate_cap(enc, true);
+        assert_eq!(capped.max_bitrate, RELAY_MAX_BITRATE_BPS);
+        let uncapped = apply_relay_bitrate_cap(enc, false);
+        assert_eq!(uncapped.max_bitrate, 4_000_000);
     }
 }
