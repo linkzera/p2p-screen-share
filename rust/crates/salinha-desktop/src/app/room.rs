@@ -134,11 +134,7 @@ impl SalinhaApp {
     }
 
     /// Faixa compacta para transmissões ocultas: não ocupam tiles na grade.
-    fn render_hidden_streams_strip(
-        &mut self,
-        ui: &mut egui::Ui,
-        hidden_peers: &[&RemotePeerView],
-    ) {
+    fn render_hidden_streams_strip(&mut self, ui: &mut egui::Ui, hidden_peers: &[&RemotePeerView]) {
         if hidden_peers.is_empty() {
             return;
         }
@@ -653,7 +649,10 @@ mod grid_tests {
         let (_, total_with_local) = streaming_peers_for_grid(&peers, true);
         assert_eq!(total_visible, 2);
         assert_eq!(total_with_local, 3);
-        assert_eq!(compute_grid_layout(total_visible, Vec2::new(900.0, 600.0)), (2, 1));
+        assert_eq!(
+            compute_grid_layout(total_visible, Vec2::new(900.0, 600.0)),
+            (2, 1)
+        );
         assert_eq!(compute_grid_layout(3, Vec2::new(900.0, 600.0)), (2, 2));
     }
 }
