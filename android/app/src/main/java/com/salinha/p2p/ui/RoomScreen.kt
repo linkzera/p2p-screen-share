@@ -26,7 +26,6 @@ import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
-import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
@@ -81,15 +80,20 @@ fun RoomScreen(
 ) {
     val clipboard = LocalClipboardManager.current
     var includeMicrophone by remember { mutableStateOf(false) }
+    val streamingPeers = uiState.peers.filter { it.isStreaming }
+    val visibleStreamingPeers =
+        streamingPeers.filter { it.peerId !in uiState.hiddenStreamIds }
+    val hiddenStreamingPeers =
+        streamingPeers.filter { it.peerId in uiState.hiddenStreamIds }
     val focusedPeerId = uiState.focusedStreamPeerId
-        ?: uiState.peers.firstOrNull { it.isStreaming }?.peerId
+        ?.takeIf { id -> visibleStreamingPeers.any { it.peerId == id } }
+        ?: visibleStreamingPeers.firstOrNull()?.peerId
     val focusedStream = focusedPeerId?.let { uiState.remoteStreams[it] }
     val focusedPeer = focusedPeerId?.let { id -> uiState.peers.find { it.peerId == id } }
-    val isFocusedHidden = focusedPeerId != null && focusedPeerId in uiState.hiddenStreamIds
 
     if (isInPipMode) {
         Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-            if (focusedStream != null && !isFocusedHidden && eglBase != null) {
+            if (focusedStream != null && eglBase != null) {
                 VideoSurfaceView(
                     videoTrack = focusedStream.videoTrack,
                     eglBase = eglBase,
@@ -104,7 +108,7 @@ fun RoomScreen(
     if (isFullscreen && focusedStream != null && eglBase != null) {
         Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
             VideoSurfaceView(
-                videoTrack = if (isFocusedHidden) null else focusedStream.videoTrack,
+                videoTrack = focusedStream.videoTrack,
                 eglBase = eglBase,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -242,7 +246,35 @@ fun RoomScreen(
                 }
             }
 
-            // Player principal
+            if (hiddenStreamingPeers.isNotEmpty()) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text(
+                            text = "Ocultas (${hiddenStreamingPeers.size}) — toque para mostrar",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            hiddenStreamingPeers.forEach { peer ->
+                                OutlinedButton(onClick = { onToggleHideStream(peer.peerId) }) {
+                                    Text(peer.displayName)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Player principal (só transmissões visíveis)
             if (focusedPeer != null && focusedPeer.isStreaming) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -254,13 +286,7 @@ fun RoomScreen(
                                 .aspectRatio(16f / 9f)
                                 .background(Color.Black),
                         ) {
-                            if (isFocusedHidden) {
-                                Text(
-                                    text = "Live oculta (economizando dados)",
-                                    color = Color.White,
-                                    modifier = Modifier.align(Alignment.Center),
-                                )
-                            } else if (eglBase != null) {
+                            if (eglBase != null) {
                                 VideoSurfaceView(
                                     videoTrack = focusedStream?.videoTrack,
                                     eglBase = eglBase,
@@ -307,8 +333,8 @@ fun RoomScreen(
                             }
                             IconButton(onClick = { onToggleHideStream(focusedPeer.peerId) }) {
                                 Icon(
-                                    if (isFocusedHidden) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = "Ocultar ou mostrar live",
+                                    Icons.Default.VisibilityOff,
+                                    contentDescription = "Ocultar live",
                                 )
                             }
                         }

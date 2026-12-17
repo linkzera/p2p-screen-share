@@ -148,9 +148,13 @@ impl SalinhaApp {
                 Action::Hide => {
                     let hide_label = if peer.hidden { "Mostrar" } else { "Ocultar" };
                     if ui.add(theme::secondary_button(hide_label)).clicked() {
+                        let hiding = !peer.hidden;
+                        if hiding {
+                            self.clear_peer_view_overlays(&peer.peer_id, ui.ctx());
+                        }
                         self.session.send(SessionCommand::SetPeerHidden {
                             peer_id: peer.peer_id.clone(),
-                            hidden: !peer.hidden,
+                            hidden: hiding,
                         });
                     }
                 }
@@ -288,14 +292,6 @@ impl SalinhaApp {
                                     .color(TEXT_MUTED),
                             );
                         });
-                    });
-                } else if peer.hidden {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new("Transmissão oculta (vídeo pausado no transmissor)")
-                                .size(13.5)
-                                .color(TEXT_MUTED),
-                        );
                     });
                 } else {
                     Self::draw_video_slot(&mut self.textures, ui, &peer.peer_id, &peer.frame_slot);
