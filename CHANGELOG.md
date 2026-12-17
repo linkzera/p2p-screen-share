@@ -2,6 +2,10 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.8.10
+
+- **Desempenho ao transmitir (desktop)**: o preview local passa a ser produzido no tamanho do encode, com buffer reaproveitado e ritmo conforme a janela (desligado quando minimizado ou com o preview oculto, reduzido com o jogo em foco); a textura de vídeo sai do slot sem clonar os pixels na thread de UI; a captura não copia mais o frame duas vezes; e a conversão RGBA→I420 deixou de paralelizar por todos os cores a cada frame, reduzindo a contenção com o jogo sendo transmitido.
+
 ## v0.8.9
 
 - **Desempenho do desktop**: preparação de textura movida para a thread de decode, com buffers RGBA/Color32 reutilizados e conversão segura de RGBA para Color32; a listagem de fontes de captura passa a ser adiada até o lobby/sala.
