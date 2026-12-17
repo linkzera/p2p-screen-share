@@ -63,8 +63,13 @@ class WebRtcManager(
     @Volatile
     private var disposed = false
 
-    private val iceServers: List<PeerConnection.IceServer> =
+    @Volatile
+    private var iceServers: List<PeerConnection.IceServer> =
         IceServersConfig.parse(BuildConfig.DEFAULT_ICE_SERVERS_JSON)
+
+    fun updateIceServersFromJson(rawJson: String?) {
+        iceServers = IceServersConfig.parse(rawJson ?: BuildConfig.DEFAULT_ICE_SERVERS_JSON)
+    }
 
     private val peerConnectionFactory: PeerConnectionFactory
 

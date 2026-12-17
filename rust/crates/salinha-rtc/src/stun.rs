@@ -192,24 +192,7 @@ pub fn parse_turn_servers_from_json(raw: &str) -> Vec<TurnServerConfig> {
 }
 
 pub fn parse_turn_servers_from_env() -> Vec<TurnServerConfig> {
-    let mut servers = Vec::new();
-    for var in ["SALINHA_ICE_SERVERS", "VITE_ICE_SERVERS"] {
-        if let Ok(raw) = std::env::var(var) {
-            for s in parse_turn_servers_from_json(&raw) {
-                if !servers.contains(&s) {
-                    servers.push(s);
-                }
-            }
-        }
-    }
-    if let Some(compile_time) = option_env!("VITE_ICE_SERVERS") {
-        for s in parse_turn_servers_from_json(compile_time) {
-            if !servers.contains(&s) {
-                servers.push(s);
-            }
-        }
-    }
-    servers
+    parse_turn_servers_from_json(&crate::ice_config::effective_ice_servers_json())
 }
 
 pub fn parse_stun_servers_from_env() -> Vec<String> {
@@ -220,17 +203,8 @@ pub fn parse_stun_servers_from_env() -> Vec<String> {
         }
     };
 
-    for var in ["SALINHA_ICE_SERVERS", "VITE_ICE_SERVERS"] {
-        if let Ok(raw) = std::env::var(var) {
-            for s in parse_stun_servers_from_json(&raw) {
-                push_unique(&mut servers, s);
-            }
-        }
-    }
-    if let Some(compile_time) = option_env!("VITE_ICE_SERVERS") {
-        for s in parse_stun_servers_from_json(compile_time) {
-            push_unique(&mut servers, s);
-        }
+    for s in parse_stun_servers_from_json(&crate::ice_config::effective_ice_servers_json()) {
+        push_unique(&mut servers, s);
     }
     for default in DEFAULT_STUN_SERVERS {
         push_unique(&mut servers, (*default).to_owned());

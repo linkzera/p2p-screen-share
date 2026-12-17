@@ -11,6 +11,7 @@ import {
   type PeerInfo,
   type ServerMessage,
 } from '@p2p/shared';
+import { getIceServersForClients } from './ice-servers.js';
 
 interface Peer {
   id: string;
@@ -179,6 +180,21 @@ export async function createSignalingServer(
       });
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(body);
+      return;
+    }
+    if (pathname === '/api/ice-servers' && req.method === 'GET') {
+      void getIceServersForClients()
+        .then((iceServers) => {
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            'cache-control': 'private, max-age=300',
+          });
+          res.end(JSON.stringify(iceServers));
+        })
+        .catch(() => {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'ice_servers_unavailable' }));
+        });
       return;
     }
     if (pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {

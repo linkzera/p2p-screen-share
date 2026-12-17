@@ -8,6 +8,7 @@ license.workspace = true
 futures-util.workspace = true
 hmac = "0.13"
 rand.workspace = true
+reqwest.workspace = true
 rustls.workspace = true
 salinha-protocol = { path = "../salinha-protocol" }
 serde.workspace = true

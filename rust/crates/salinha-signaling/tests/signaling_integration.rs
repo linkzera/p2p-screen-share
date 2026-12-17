@@ -875,3 +875,20 @@ async fn joining_an_ended_room_keeps_the_current_one() {
 
     srv.close().await.expect("close server");
 }
+
+#[tokio::test]
+async fn ice_servers_endpoint_returns_stun_defaults() {
+    let srv = spawn_test_server(SignalingConfig::default()).await;
+    let port = srv.port();
+    let body = reqwest::get(format!("http://127.0.0.1:{port}/api/ice-servers"))
+        .await
+        .expect("get ice servers")
+        .text()
+        .await
+        .expect("body");
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&body).expect("json array");
+    assert!(!arr.is_empty());
+    let first = arr[0].get("urls").and_then(|u| u.as_str()).unwrap_or("");
+    assert!(first.starts_with("stun:"));
+    srv.close().await.expect("close");
+}

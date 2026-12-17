@@ -14,8 +14,9 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig}
 use thiserror::Error;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
+use crate::ice_path::{pair_changed, summarize_selected_pair, IcePathSummary};
 use crate::{stun, turn::TurnSession, EncodedAudioFrame, EncodedVideoFrame, InboundVideoStats};
 
 static CRYPTO_INIT: Once = Once::new();
@@ -60,6 +61,19 @@ pub enum RtcEvent {
         outbound: bool,
     },
     KeyframeRequested,
+    /// Nominated ICE path for observability and relay bitrate policy.
+    IcePathSelected {
+        peer_id: String,
+        outbound: bool,
+        local_kind: String,
+        remote_kind: String,
+        transport: String,
+        via_relay: bool,
+    },
+    OutboundRelayPath {
+        peer_id: String,
+        active: bool,
+    },
     Error {
         peer_id: Option<String>,
         message: String,
@@ -828,6 +842,9 @@ async fn run_outbound_session(
     let mut buf6 = vec![0_u8; 2048];
     let mut peer_closed = false;
     let mut disconnected_since: Option<Instant> = None;
+    let mut remote_candidate_lines: Vec<String> = Vec::new();
+    let mut last_ice_path: Option<IcePathSummary> = None;
+    let mut last_outbound_relay = false;
 
     loop {
         let turn_deadline = turn.as_ref().and_then(|s| s.refresh_deadline());
@@ -842,6 +859,9 @@ async fn run_outbound_session(
             &mut connected_emitted,
             &mut None,
             &mut disconnected_since,
+            &remote_candidate_lines,
+            &mut last_ice_path,
+            &mut last_outbound_relay,
             &event_tx,
         )
         .await?;
@@ -930,6 +950,10 @@ async fn run_outbound_session(
                         }
                     }
                     Some(PeerCtrlCmd::AddRemoteCandidate(cand)) => {
+                        let trimmed = cand.candidate.trim().to_owned();
+                        if !trimmed.is_empty() {
+                            remote_candidate_lines.push(trimmed);
+                        }
                         add_remote_candidate_safe(&mut rtc, &cand);
                         // TURN: instala permission proativa para o IP do candidato
                         // remoto, senão o servidor descarta checks/mídia de entrada
@@ -1051,6 +1075,9 @@ async fn run_inbound_session(
     let mut buf = vec![0_u8; 2048];
     let mut buf6 = vec![0_u8; 2048];
     let mut disconnected_since: Option<Instant> = None;
+    let mut remote_candidate_lines: Vec<String> = Vec::new();
+    let mut last_ice_path: Option<IcePathSummary> = None;
+    let mut last_outbound_relay = false;
 
     loop {
         let turn_deadline = turn.as_ref().and_then(|s| s.refresh_deadline());
@@ -1065,6 +1092,9 @@ async fn run_inbound_session(
             &mut connected_emitted,
             &mut stats_tracker,
             &mut disconnected_since,
+            &remote_candidate_lines,
+            &mut last_ice_path,
+            &mut last_outbound_relay,
             &event_tx,
         )
         .await?;
@@ -1144,6 +1174,10 @@ async fn run_inbound_session(
             cmd = ctrl_rx.recv() => {
                 match cmd {
                     Some(PeerCtrlCmd::AddRemoteCandidate(cand)) => {
+                        let trimmed = cand.candidate.trim().to_owned();
+                        if !trimmed.is_empty() {
+                            remote_candidate_lines.push(trimmed);
+                        }
                         add_remote_candidate_safe(&mut rtc, &cand);
                         if let Some(session) = turn.as_mut() {
                             if let Ok(parsed) = Candidate::from_sdp_string(cand.candidate.trim())
@@ -1215,6 +1249,9 @@ async fn drain_rtc_outputs(
     connected_emitted: &mut bool,
     stats_tracker: &mut Option<InboundStatsTracker>,
     disconnected_since: &mut Option<Instant>,
+    remote_candidate_lines: &[String],
+    last_ice_path: &mut Option<IcePathSummary>,
+    last_outbound_relay: &mut bool,
     event_tx: &mpsc::Sender<RtcEvent>,
 ) -> Result<Instant, RtcError> {
     loop {
@@ -1314,6 +1351,53 @@ async fn drain_rtc_outputs(
                             peer_id: peer_id.to_owned(),
                             frame,
                         });
+                    }
+                }
+                Event::PeerStats(stats) => {
+                    if let Some(pair) = &stats.selected_candidate_pair {
+                        let summary = summarize_selected_pair(
+                            pair,
+                            turn.as_ref().map(|s| s.relayed_addr()),
+                            remote_candidate_lines,
+                        );
+                        if pair_changed(last_ice_path.as_ref(), &summary) {
+                            info!(
+                                "[rtc] ICE selecionado peer={peer_id} outbound={outbound} local={} remote={} transport={} {}↔{}",
+                                summary.local_kind,
+                                summary.remote_kind,
+                                summary.transport,
+                                summary.local_addr,
+                                summary.remote_addr
+                            );
+                            *last_ice_path = Some(summary.clone());
+                            let _ = event_tx.try_send(RtcEvent::IcePathSelected {
+                                peer_id: peer_id.to_owned(),
+                                outbound,
+                                local_kind: summary.local_kind.to_owned(),
+                                remote_kind: summary.remote_kind.to_owned(),
+                                transport: summary.transport.to_owned(),
+                                via_relay: summary.uses_turn_relay(),
+                            });
+                        }
+                        if outbound {
+                            let relay = summary.uses_turn_relay();
+                            if *last_outbound_relay != relay {
+                                *last_outbound_relay = relay;
+                                if relay {
+                                    info!(
+                                        "[rtc] throttling: relay TURN ativo para peer={peer_id}; teto de bitrate aplicado"
+                                    );
+                                } else {
+                                    info!(
+                                        "[rtc] throttling: caminho direto restaurado para peer={peer_id}; bitrate normal"
+                                    );
+                                }
+                                let _ = event_tx.try_send(RtcEvent::OutboundRelayPath {
+                                    peer_id: peer_id.to_owned(),
+                                    active: relay,
+                                });
+                            }
+                        }
                     }
                 }
                 Event::MediaIngressStats(ingress) => {
@@ -1529,6 +1613,8 @@ mod tests {
         let mut connected_emitted = false;
         let mut disconnected_since =
             Some(Instant::now() - (ICE_DISCONNECTED_GRACE + Duration::from_secs(1)));
+        let mut last_ice_path = None;
+        let mut last_outbound_relay = false;
         let _ = drain_rtc_outputs(
             &mut rtc,
             &sockets,
@@ -1540,6 +1626,9 @@ mod tests {
             &mut connected_emitted,
             &mut None,
             &mut disconnected_since,
+            &[],
+            &mut last_ice_path,
+            &mut last_outbound_relay,
             &event_tx,
         )
         .await

@@ -16,6 +16,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, Mutex};
 use tracing::warn;
 
+use crate::ice_servers::{shared_ice_servers_provider, IceServerEntry};
 use crate::state::SignalingState;
 
 #[derive(Serialize)]
@@ -25,6 +26,11 @@ pub struct HealthResponse {
     rooms: usize,
     peers: usize,
     protocol_version: u32,
+}
+
+pub async fn ice_servers_handler() -> Json<Vec<IceServerEntry>> {
+    let servers = shared_ice_servers_provider().get_ice_servers().await;
+    Json(servers)
 }
 
 pub async fn health_handler(
