@@ -97,12 +97,21 @@ impl GraphicsCaptureApiHandler for FrameForwarder {
             return Ok(());
         }
 
-        let _ = buffer.as_nopadding_buffer(&mut self.scratch);
         let timestamp_us = now.saturating_duration_since(self.started_at).as_micros() as u64;
 
-        // Move o scratch para o frame em vez de copiar o frame inteiro outra
-        // vez: a próxima chamada realoca (o encoder roda em outra thread).
-        let data = std::mem::take(&mut self.scratch);
+        // Com padding, as_nopadding_buffer já copiou o frame empacotado para
+        // o scratch: movemos o buffer em vez de copiar outra vez (truncando
+        // para o tamanho empacotado, pois o scratch pode ser maior de um
+        // frame anterior). Sem padding, ela devolve o buffer cru do frame e
+        // o scratch fica vazio — aí a cópia única é necessária.
+        let data = if buffer.has_padding() {
+            let packed_len = buffer.as_nopadding_buffer(&mut self.scratch).len();
+            let mut data = std::mem::take(&mut self.scratch);
+            data.truncate(packed_len);
+            data
+        } else {
+            buffer.as_nopadding_buffer(&mut self.scratch).to_vec()
+        };
 
         // Non-blocking send: drop frame if encoder is busy so RAM never accumulates.
         let _ = self.frame_tx.try_send(RawRgbaFrame {
