@@ -8,7 +8,6 @@ license.workspace = true
 cpal.workspace = true
 openh264.workspace = true
 opus1.workspace = true
-rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

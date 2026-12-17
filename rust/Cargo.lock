@@ -4512,7 +4512,6 @@ dependencies = [
  "gstreamer",
  "openh264",
  "opus1",
- "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

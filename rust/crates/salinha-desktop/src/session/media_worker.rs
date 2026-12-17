@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -16,9 +16,11 @@ use salinha_rtc::{
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::video_pixels::{color32_pixels_into_rgba_bytes, rgba_bytes_into_color32_pixels};
+use crate::video_pixels::{fill_color32_pixels, fill_color32_pixels_scaled};
 
-use super::state::{InternalMediaMsg, SessionSnapshot, SharedVideoFrame};
+use super::state::{
+    preview_interval_for_mode, InternalMediaMsg, SessionSnapshot, SharedVideoFrame,
+};
 
 /// Teto para aguardar threads de mídia no encerramento: um hang de driver
 /// (WGC/WASAPI) não pode congelar o loop de sessão — o processo ficaria
@@ -91,8 +93,7 @@ impl PeerDecodeWorker {
                             match decoder.decode_into(&frame.data, &mut rgba_buf) {
                                 Ok(Some((w, h))) => {
                                     revision += 1;
-                                    rgba_buf =
-                                        swap_shared_frame(&frame_slot, w, h, revision, rgba_buf);
+                                    swap_shared_frame(&frame_slot, w, h, revision, &rgba_buf);
                                     if last_dims != (w, h) {
                                         last_dims = (w, h);
                                         update_peer_dims(&snapshot, &peer_id, w, h);
@@ -130,7 +131,7 @@ impl PeerDecodeWorker {
                     match decoder.decode_into(&frame.data, &mut rgba_buf) {
                         Ok(Some((w, h))) => {
                             revision += 1;
-                            rgba_buf = swap_shared_frame(&frame_slot, w, h, revision, rgba_buf);
+                            swap_shared_frame(&frame_slot, w, h, revision, &rgba_buf);
                             if last_dims != (w, h) {
                                 last_dims = (w, h);
                                 update_peer_dims(&snapshot, &peer_id, w, h);
@@ -175,19 +176,24 @@ impl Drop for PeerDecodeWorker {
     }
 }
 
+/// Publica o frame decodificado no slot reaproveitando o `Vec<Color32>` do
+/// frame anterior (se a UI ainda não o consumiu). O buffer RGBA continua
+/// sendo do decoder e é reutilizado entre `decode_into` sem conversão de
+/// volta — antes, cada frame pagava coletar pixels novos, converter os
+/// anteriores de volta para RGBA e clonar tudo na thread de UI.
 fn swap_shared_frame(
     slot: &Arc<Mutex<Option<SharedVideoFrame>>>,
     width: u32,
     height: u32,
     revision: u64,
-    rgba: Vec<u8>,
-) -> Vec<u8> {
-    let mut recycled = Vec::new();
-    let pixels = rgba_bytes_into_color32_pixels(rgba);
+    rgba: &[u8],
+) {
+    let mut pixels = match slot.lock() {
+        Ok(mut guard) => guard.take().map(|prev| prev.pixels).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    fill_color32_pixels(rgba, &mut pixels);
     if let Ok(mut guard) = slot.lock() {
-        if let Some(prev) = guard.take() {
-            recycled = color32_pixels_into_rgba_bytes(prev.pixels);
-        }
         *guard = Some(SharedVideoFrame {
             width,
             height,
@@ -195,7 +201,6 @@ fn swap_shared_frame(
             pixels,
         });
     }
-    recycled
 }
 
 fn update_peer_dims(snapshot: &Arc<Mutex<SessionSnapshot>>, peer_id: &str, w: u32, h: u32) {
@@ -263,6 +268,7 @@ pub(super) fn spawn_media_capture_worker(
     target_bitrate: Arc<std::sync::atomic::AtomicU32>,
     target_scale_thousandths: Arc<std::sync::atomic::AtomicU32>,
     local_preview_slot: Arc<Mutex<Option<SharedVideoFrame>>>,
+    preview_mode: Arc<AtomicU32>,
     media_tx: mpsc::Sender<InternalMediaMsg>,
     egui_ctx: egui::Context,
 ) -> ActiveStreamWorker {
@@ -270,6 +276,7 @@ pub(super) fn spawn_media_capture_worker(
     let fk_clone = Arc::clone(&force_keyframe);
     let bitrate_clone = Arc::clone(&target_bitrate);
     let scale_clone = Arc::clone(&target_scale_thousandths);
+    let preview_clone = Arc::clone(&preview_mode);
 
     let capture_thread = thread::Builder::new()
         .name("salinha-capture-encode".into())
@@ -442,19 +449,42 @@ pub(super) fn spawn_media_capture_worker(
                             }
                         }
 
-                        // Update local preview at <= 30fps to save UI upload bandwidth.
-                        if last_preview_at.elapsed() >= Duration::from_millis(33) {
-                            last_preview_at = Instant::now();
-                            preview_rev += 1;
-                            if let Ok(mut slot) = local_preview_slot.lock() {
-                                *slot = Some(SharedVideoFrame {
-                                    width: frame.width,
-                                    height: frame.height,
-                                    revision: preview_rev,
-                                    pixels: rgba_bytes_into_color32_pixels(frame.data),
-                                });
+                        // Preview local no tamanho do encode (não no da
+                        // captura nativa) e só no ritmo que a UI publicou:
+                        // desligado ou reduzido, converte e envia nada.
+                        if let Some(interval) =
+                            preview_interval_for_mode(preview_clone.load(Ordering::Relaxed))
+                        {
+                            if last_preview_at.elapsed() >= interval {
+                                last_preview_at = Instant::now();
+                                preview_rev += 1;
+                                let mut pixels = match local_preview_slot.lock() {
+                                    Ok(mut guard) => guard
+                                        .take()
+                                        .map(|prev| prev.pixels)
+                                        .unwrap_or_default(),
+                                    Err(_) => Vec::new(),
+                                };
+                                fill_color32_pixels_scaled(
+                                    &frame.data,
+                                    frame.width,
+                                    frame.height,
+                                    dst_w,
+                                    dst_h,
+                                    &mut pixels,
+                                );
+                                if pixels.len() == (dst_w as usize) * (dst_h as usize) {
+                                    if let Ok(mut slot) = local_preview_slot.lock() {
+                                        *slot = Some(SharedVideoFrame {
+                                            width: dst_w,
+                                            height: dst_h,
+                                            revision: preview_rev,
+                                            pixels,
+                                        });
+                                    }
+                                    egui_ctx.request_repaint();
+                                }
                             }
-                            egui_ctx.request_repaint();
                         }
                     }
                     Err(std_mpsc::RecvTimeoutError::Timeout) => continue,

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use salinha_rtc::QualityPreset;
 use crate::config::{load_prefs, save_prefs, UserPrefs};
 use crate::session::{
     ConnectionStatus, PeerRtcState, SessionCommand, SessionController, SessionSnapshot,
-    SharedVideoFrame,
+    SharedVideoFrame, PREVIEW_MODE_FULL, PREVIEW_MODE_LOW, PREVIEW_MODE_OFF,
 };
 use crate::theme::{
     self, ACCENT, ACCENT_BG, ACCENT_TEXT, BG_SECONDARY, BG_TERTIARY, BORDER, DANGER, DANGER_BG,
@@ -94,6 +95,9 @@ pub struct SalinhaApp {
     audio_mode: AudioCaptureMode,
     audio_mode_touched: bool,
     show_local_preview: bool,
+    /// Modo de produção do preview local publicado pela UI (ver
+    /// `PREVIEW_MODE_*`); lido pela thread de captura/encode.
+    preview_mode: Arc<AtomicU32>,
     focused_peer_id: Option<String>,
     pip_peer_id: Option<String>,
     pip_was_open: bool,
@@ -167,7 +171,8 @@ impl SalinhaApp {
         let picker_quality = prefs.quality;
 
         let room_input = prefs.last_room_code.clone();
-        let session = SessionController::new(cc.egui_ctx.clone());
+        let preview_mode = Arc::new(AtomicU32::new(PREVIEW_MODE_FULL));
+        let session = SessionController::new(cc.egui_ctx.clone(), Arc::clone(&preview_mode));
         let (update_tx, update_notice_rx) = mpsc::channel();
         let (update_install_tx, update_install_rx) = mpsc::channel();
         let (update_check_tx, update_check_rx) = mpsc::channel();
@@ -194,6 +199,7 @@ impl SalinhaApp {
             audio_mode,
             audio_mode_touched,
             show_local_preview: true,
+            preview_mode,
             focused_peer_id: None,
             pip_peer_id: None,
             pip_was_open: false,
@@ -751,7 +757,10 @@ impl SalinhaApp {
         self.show_toast("Diagnóstico copiado!", ctx);
     }
 
-    /// `revision` advances — zero `Vec<u8>` clones on the UI thread.
+    /// `revision` advances — o frame sai do slot com `take()` (O(1)) em vez
+    /// de clonar o `Vec<Color32>` inteiro sob o mutex a cada repaint: quem
+    /// produz (decode/preview) não fica bloqueado atrás da cópia na UI, e a
+    /// textura já criada continua sendo desenhada nos repaints seguintes.
     /// Função associada (sem `&mut self`) para reuso também na viewport do PiP.
     fn draw_video_slot(
         textures: &mut HashMap<String, TextureSlot>,
@@ -760,19 +769,27 @@ impl SalinhaApp {
         slot: &Arc<Mutex<Option<SharedVideoFrame>>>,
     ) {
         let current_rev = textures.get(key).map(|t| t.revision).unwrap_or(0);
-        let pending_image = slot.lock().ok().and_then(|guard| {
-            let frame = guard.as_ref()?;
-            if frame.width > 0 && frame.height > 0 && frame.revision != current_rev {
-                Some((
-                    frame.revision,
-                    ColorImage::new(
-                        [frame.width as usize, frame.height as usize],
-                        frame.pixels.clone(),
-                    ),
-                ))
-            } else {
-                None
+        let taken = match slot.lock() {
+            Ok(mut guard) => {
+                let ready = guard.as_ref().is_some_and(|frame| {
+                    frame.width > 0
+                        && frame.height > 0
+                        && frame.pixels.len() == (frame.width as usize) * (frame.height as usize)
+                        && frame.revision != current_rev
+                });
+                if ready {
+                    guard.take()
+                } else {
+                    None
+                }
             }
+            Err(_) => None,
+        };
+        let pending_image = taken.map(|frame| {
+            (
+                frame.revision,
+                ColorImage::new([frame.width as usize, frame.height as usize], frame.pixels),
+            )
         });
         if let Some((revision, image)) = pending_image {
             match textures.get_mut(key) {
@@ -815,6 +832,17 @@ impl SalinhaApp {
 impl eframe::App for SalinhaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.prune_toast(ui.ctx());
+        // Publica o ritmo do preview local: janela minimizada/preview
+        // desligado zera a conversão; em foco produz em tempo real; só
+        // visível mas desfocada (ex.: jogo no outro monitor) reduz.
+        let (focused, minimized, occluded) = ui.ctx().input(|i| {
+            let viewport = i.viewport();
+            (viewport.focused, viewport.minimized, viewport.occluded)
+        });
+        self.preview_mode.store(
+            local_preview_mode(self.show_local_preview, focused, minimized, occluded),
+            Ordering::Relaxed,
+        );
         // Esc sai da tela cheia (sem afetar PiP ou outros controles).
         if self.window_fullscreen && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
             self.exit_fullscreen(ui.ctx());
@@ -832,6 +860,24 @@ impl eframe::App for SalinhaApp {
         }
         self.render_picker(ui.ctx());
         self.render_pip_viewport(ui.ctx(), &snap);
+    }
+}
+
+/// Modo de produção do preview local conforme a preferência do usuário e a
+/// visibilidade/foco da janela principal. `None` (plataforma sem a
+/// informação) é tratado como visível e em foco, como antes desta otimização.
+fn local_preview_mode(
+    show_preview: bool,
+    focused: Option<bool>,
+    minimized: Option<bool>,
+    occluded: Option<bool>,
+) -> u32 {
+    if !show_preview || minimized == Some(true) {
+        PREVIEW_MODE_OFF
+    } else if focused.unwrap_or(true) && occluded != Some(true) {
+        PREVIEW_MODE_FULL
+    } else {
+        PREVIEW_MODE_LOW
     }
 }
 
@@ -926,6 +972,37 @@ mod tests {
             None
         );
         assert!(after_expiry.is_none());
+    }
+
+    #[test]
+    fn local_preview_mode_gates_on_visibility_and_preference() {
+        // Preferência desligada ou janela minimizada: nada de preview.
+        assert_eq!(
+            local_preview_mode(false, Some(true), Some(false), Some(false)),
+            PREVIEW_MODE_OFF
+        );
+        assert_eq!(
+            local_preview_mode(true, Some(true), Some(true), Some(false)),
+            PREVIEW_MODE_OFF
+        );
+        // Em foco e visível (ou informação indisponível): tempo real.
+        assert_eq!(
+            local_preview_mode(true, Some(true), Some(false), Some(false)),
+            PREVIEW_MODE_FULL
+        );
+        assert_eq!(
+            local_preview_mode(true, None, None, None),
+            PREVIEW_MODE_FULL
+        );
+        // Desfocada (jogo em foco) ou ocluída: reduzido, não desligado.
+        assert_eq!(
+            local_preview_mode(true, Some(false), Some(false), Some(false)),
+            PREVIEW_MODE_LOW
+        );
+        assert_eq!(
+            local_preview_mode(true, Some(true), Some(false), Some(true)),
+            PREVIEW_MODE_LOW
+        );
     }
 
     #[test]

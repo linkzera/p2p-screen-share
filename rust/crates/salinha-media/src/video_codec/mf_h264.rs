@@ -994,9 +994,14 @@ fn i420_to_nv12(i420: &I420Buffer, out: &mut Vec<u8>) {
     out.resize(y_len + uv_len * 2, 0);
     out[..y_len].copy_from_slice(&i420.y);
     let uv_dst = &mut out[y_len..];
-    for (idx, (&u, &v)) in i420.u[..uv_len].iter().zip(&i420.v[..uv_len]).enumerate() {
-        uv_dst[idx * 2] = u;
-        uv_dst[idx * 2 + 1] = v;
+    for (dst, (&u, &v)) in uv_dst
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(i420.u[..uv_len].iter().zip(&i420.v[..uv_len]))
+    {
+        dst[0] = u;
+        dst[1] = v;
     }
 }
 

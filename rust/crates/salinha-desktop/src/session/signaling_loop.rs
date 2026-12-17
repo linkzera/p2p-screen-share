@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
@@ -97,6 +97,7 @@ pub(super) async fn run_session_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     egui_ctx: egui::Context,
+    preview_mode: Arc<AtomicU32>,
 ) {
     let mut sig_handle: Option<SignalingClientHandle> = None;
     let mut sig_rx: Option<mpsc::Receiver<SignalingEvent>> = None;
@@ -247,6 +248,7 @@ pub(super) async fn run_session_loop(
                             Arc::clone(&target_bitrate),
                             Arc::clone(&target_scale_thousandths),
                             Arc::clone(&local_preview_slot),
+                            Arc::clone(&preview_mode),
                             media_tx.clone(),
                             egui_ctx.clone(),
                         );

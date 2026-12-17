@@ -357,7 +357,9 @@ pub fn start_capture(
                                 width,
                                 height,
                                 timestamp_us,
-                                data: guard.clone(),
+                                // Move em vez de clonar o frame inteiro; a
+                                // próxima conversão realoca o buffer.
+                                data: std::mem::take(&mut *guard),
                             });
                         }
                         Some(gst::FlowReturn::Ok.to_value())

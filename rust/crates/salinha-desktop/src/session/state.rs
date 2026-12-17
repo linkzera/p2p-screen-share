@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use eframe::egui::{self, Color32};
 use salinha_media::{AudioCaptureMode, AudioPlayer};
@@ -26,6 +27,26 @@ pub enum PeerRtcState {
     Connecting,
     Connected,
     Failed,
+}
+
+/// Ritmo do preview local produzido pela thread de captura: nenhum quadro.
+/// A UI publica o modo a cada frame conforme foco/visibilidade da janela —
+/// enquanto o jogo está em primeiro plano, preview em tela cheia atrás dele
+/// era CPU e upload de textura jogados fora.
+pub(crate) const PREVIEW_MODE_OFF: u32 = 0;
+/// Janela desfocada mas visível (ex.: segundo monitor): preview reduzido.
+pub(crate) const PREVIEW_MODE_LOW: u32 = 1;
+/// Janela em foco e visível: preview em tempo real, como antes.
+pub(crate) const PREVIEW_MODE_FULL: u32 = 2;
+
+/// Intervalo mínimo entre quadros do preview local para cada modo;
+/// `None` desliga a produção de preview.
+pub(crate) fn preview_interval_for_mode(mode: u32) -> Option<Duration> {
+    match mode {
+        PREVIEW_MODE_FULL => Some(Duration::from_millis(33)),
+        PREVIEW_MODE_LOW => Some(Duration::from_millis(200)),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]

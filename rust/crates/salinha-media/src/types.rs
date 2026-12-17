@@ -1,5 +1,4 @@
 use openh264::formats::YUVSource;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -82,6 +81,11 @@ pub struct I420Buffer {
     last_dw: usize,
 }
 
+// A conversão roda sequencial na thread dedicada de captura/encode: o
+// trabalho é amostrado só nos pixels de destino (no máximo 1080p), então
+// paralelizar com rayon só espalhava rajadas por todos os cores a cada
+// frame — exatamente a contenção que travava o jogo sendo transmitido.
+
 impl I420Buffer {
     pub fn ensure_size(&mut self, width: usize, height: usize) {
         let w = (width & !1).max(2);
@@ -160,7 +164,7 @@ pub fn fit_even_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u
 }
 
 /// Converts packed RGBA8 (`src_w * src_h * 4`) to planar I420 (`dst_w` x `dst_h`, even)
-/// using parallel fixed-point BT.601 math and nearest-neighbor scaling into a reusable [`I420Buffer`].
+/// using fixed-point BT.601 math and nearest-neighbor scaling into a reusable [`I420Buffer`].
 pub fn rgba_to_i420_scaled(
     src_rgba: &[u8],
     src_w: u32,
@@ -185,45 +189,51 @@ pub fn rgba_to_i420_scaled(
     out.ensure_x_map(sw, dw);
 
     let uv_w = dw / 2;
-    let x_map = &out.x_map;
+    let I420Buffer {
+        y: y_plane,
+        u: u_plane,
+        v: v_plane,
+        x_map,
+        ..
+    } = out;
 
-    out.y
-        .par_chunks_mut(dw * 2)
-        .zip(out.u.par_chunks_mut(uv_w))
-        .zip(out.v.par_chunks_mut(uv_w))
-        .enumerate()
-        .for_each(|(pair_idx, ((y_pair, u_row), v_row))| {
-            let dy0 = pair_idx * 2;
-            let dy1 = dy0 + 1;
-            let sy0 = (dy0 * sh) / dh;
-            let sy1 = (dy1 * sh) / dh;
-            let src_row0 = sy0 * sw * 4;
-            let src_row1 = sy1 * sw * 4;
+    let row_pairs = y_plane
+        .chunks_exact_mut(dw * 2)
+        .zip(u_plane.chunks_exact_mut(uv_w))
+        .zip(v_plane.chunks_exact_mut(uv_w))
+        .enumerate();
 
-            let (y_row0, y_row1) = y_pair.split_at_mut(dw);
+    for (pair_idx, ((y_pair, u_row), v_row)) in row_pairs {
+        let dy0 = pair_idx * 2;
+        let dy1 = dy0 + 1;
+        let sy0 = (dy0 * sh) / dh;
+        let sy1 = (dy1 * sh) / dh;
+        let src_row0 = &src_rgba[sy0 * sw * 4..(sy0 + 1) * sw * 4];
+        let src_row1 = &src_rgba[sy1 * sw * 4..(sy1 + 1) * sw * 4];
+        let (y_row0, y_row1) = y_pair.split_at_mut(dw);
 
-            for (dx, &sx) in x_map.iter().enumerate() {
-                let p0 = src_row0 + sx * 4;
-                let r0 = i32::from(src_rgba[p0]);
-                let g0 = i32::from(src_rgba[p0 + 1]);
-                let b0 = i32::from(src_rgba[p0 + 2]);
-                y_row0[dx] = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16).clamp(0, 255) as u8;
+        for (dx, &sx) in x_map.iter().enumerate() {
+            let p0 = sx * 4;
+            let r0 = i32::from(src_row0[p0]);
+            let g0 = i32::from(src_row0[p0 + 1]);
+            let b0 = i32::from(src_row0[p0 + 2]);
+            y_row0[dx] = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16).clamp(0, 255) as u8;
 
-                if (dx & 1) == 0 {
-                    let u_val = ((-38 * r0 - 74 * g0 + 112 * b0 + 128) >> 8) + 128;
-                    let v_val = ((112 * r0 - 94 * g0 - 18 * b0 + 128) >> 8) + 128;
-                    let uv_idx = dx / 2;
-                    u_row[uv_idx] = u_val.clamp(0, 255) as u8;
-                    v_row[uv_idx] = v_val.clamp(0, 255) as u8;
-                }
-
-                let p1 = src_row1 + sx * 4;
-                let r1 = i32::from(src_rgba[p1]);
-                let g1 = i32::from(src_rgba[p1 + 1]);
-                let b1 = i32::from(src_rgba[p1 + 2]);
-                y_row1[dx] = (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            if (dx & 1) == 0 {
+                let u_val = ((-38 * r0 - 74 * g0 + 112 * b0 + 128) >> 8) + 128;
+                let v_val = ((112 * r0 - 94 * g0 - 18 * b0 + 128) >> 8) + 128;
+                let uv_idx = dx / 2;
+                u_row[uv_idx] = u_val.clamp(0, 255) as u8;
+                v_row[uv_idx] = v_val.clamp(0, 255) as u8;
             }
-        });
+
+            let p1 = sx * 4;
+            let r1 = i32::from(src_row1[p1]);
+            let g1 = i32::from(src_row1[p1 + 1]);
+            let b1 = i32::from(src_row1[p1 + 2]);
+            y_row1[dx] = (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16).clamp(0, 255) as u8;
+        }
+    }
 
     Ok(())
 }
@@ -237,6 +247,22 @@ mod tests {
         assert_eq!(fit_even_dimensions(3840, 2160, 1920, 1080), (1920, 1080));
         assert_eq!(fit_even_dimensions(1920, 1080, 1280, 720), (1280, 720));
         assert_eq!(fit_even_dimensions(1281, 721, 1920, 1080), (1280, 720));
+    }
+
+    #[test]
+    fn converts_known_pixels_to_expected_i420_values() {
+        // 2x2: vermelho, verde / azul, branco (RGBA opaco).
+        let rgba: [u8; 16] = [
+            255, 0, 0, 255, //
+            0, 255, 0, 255, //
+            0, 0, 255, 255, //
+            255, 255, 255, 255,
+        ];
+        let mut i420 = I420Buffer::default();
+        rgba_to_i420_scaled(&rgba, 2, 2, 2, 2, &mut i420).unwrap();
+        assert_eq!(i420.y(), &[82, 144, 41, 235]);
+        assert_eq!(i420.u(), &[90]);
+        assert_eq!(i420.v(), &[240]);
     }
 
     #[test]

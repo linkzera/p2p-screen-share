@@ -97,15 +97,19 @@ impl GraphicsCaptureApiHandler for FrameForwarder {
             return Ok(());
         }
 
-        let pixels = buffer.as_nopadding_buffer(&mut self.scratch);
+        let _ = buffer.as_nopadding_buffer(&mut self.scratch);
         let timestamp_us = now.saturating_duration_since(self.started_at).as_micros() as u64;
+
+        // Move o scratch para o frame em vez de copiar o frame inteiro outra
+        // vez: a próxima chamada realoca (o encoder roda em outra thread).
+        let data = std::mem::take(&mut self.scratch);
 
         // Non-blocking send: drop frame if encoder is busy so RAM never accumulates.
         let _ = self.frame_tx.try_send(RawRgbaFrame {
             width,
             height,
             timestamp_us,
-            data: pixels.to_vec(),
+            data,
         });
         self.last_sent_at = Some(now);
         Ok(())
