@@ -40,6 +40,7 @@ repositório, branch de produção):
 | Build command    | `npm ci && npm run build:web`                      |
 | Build output dir | `apps/web/dist`                                    |
 | Variável (env)   | `VITE_SIGNALING_URL=wss://seu-servidor` (opcional) |
+| Variável (env)   | `VITE_TURN_CREDENTIALS_URL=https://...` (opcional) |
 | Variável (env)   | `VITE_ICE_SERVERS=[...]` (opcional, ver TURN)      |
 
 Plano Free do Pages: requisições a arquivos estáticos ilimitadas, 500 builds
@@ -53,25 +54,25 @@ npm run build:web
 npx wrangler pages deploy apps/web/dist --project-name=salinha-web
 ```
 
-### Sinalização (Render Free, com o Dockerfile da raiz)
+### Sinalização (Cloudflare Worker + Durable Object)
 
-O `render.yaml` na raiz define um serviço web Docker (plano Free,
-`GET /healthz` como health check). No Render: **New → Blueprint**, aponte
-para este repo e aplique. O serviço dorme após 15 min sem tráfego e acorda em
-~1 min na primeira conexão; com gente na sala, o desktop e o viewer web
-mandam keepalive a cada 4 min e a conexão não cai. Um ping externo no
-`/healthz` a menos de
-15 min mantém acordado (750 horas/mês no workspace Free).
+A opção em produção é [`apps/signaling-worker`](../signaling-worker/README.md):
+um Worker roteando WebSockets pra um único Durable Object (salas em storage,
+sockets hibernáveis), sem servidor sempre ligado nem cold start:
 
-Alternativa sempre ligada: Fly.io (uma Machine 256 MB fica dentro do crédito
-do plano Free com cartão) — `fly launch --dockerfile Dockerfile`,
-1 máquina, porta interna 8787 com `force_https`. Em qualquer caso: **use
-1 instância** — o estado das salas é em memória e escalar quebra as salas.
+```bash
+cd apps/signaling-worker
+npx wrangler deploy   # https://salinha-signaling.<sua-conta>.workers.dev
+```
 
-Depois do deploy, a URL pública da sinalização é `wss://<seu-serviço>` (no
-Render/Fly o TLS é terminado pela plataforma). Configure-a como
-`VITE_SIGNALING_URL` no Pages **antes** de buildar (é embutida no bundle), ou
-deixe seus amigos passarem `?signaling=wss://...` no link.
+Configure a URL pública como `VITE_SIGNALING_URL` no build da página (é
+embutida no bundle), ou deixe seus amigos passarem `?signaling=wss://...` no
+link. O transmissor usa a mesma URL no campo de sinalização do app.
+
+Alternativa com o mesmo protocolo: o servidor Rust em Docker
+(`render.yaml` na raiz → Render Free/Fly, **1 instância** — o estado das
+salas é em memória e escalar quebra as salas; no Free ele dorme após 15 min
+sem tráfego, e o keepalive de 4 min dos clientes mantém a sala acordada).
 
 ## Link de convite
 
