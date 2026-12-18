@@ -187,7 +187,8 @@ button.secondary {
 
 button:focus-visible,
 input:focus-visible,
-.tile:focus-visible {
+.tile:focus-visible,
+.volume-slider:focus {
   outline: 2px solid #58a6ff;
   outline-offset: 2px;
 }
@@ -305,6 +306,10 @@ input:focus-visible,
   aspect-ratio: auto;
 }
 
+.tile:fullscreen .tile-bar {
+  position: static;
+}
+
 .tile-badge {
   position: absolute;
   top: 8px;
@@ -327,6 +332,7 @@ input:focus-visible,
   right: 0;
   bottom: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 18px 10px 8px;
@@ -349,18 +355,86 @@ input:focus-visible,
   min-height: 32px;
 }
 
+.volume-slider {
+  width: clamp(64px, 18vw, 110px);
+  height: 44px;
+  margin: 0;
+  accent-color: #2ea043;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  touch-action: pan-y;
+}
+
+.volume-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: #57606a;
+}
+
+.volume-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  margin-top: -12px;
+  border-radius: 50%;
+  background: #2ea043;
+  border: 2px solid #fff;
+  cursor: pointer;
+}
+
+.volume-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: #57606a;
+}
+
+.volume-slider::-moz-range-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #2ea043;
+  border: 2px solid #fff;
+  cursor: pointer;
+}
+
+.volume-value {
+  min-width: 3ch;
+  text-align: right;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 .tile-bar button.needs-attention {
   background: #238636;
   border-color: #2ea043;
 }
 
 @media (max-width: 480px) {
+  /* No celular a barra sai de cima do vídeo e vira faixa abaixo dele:
+     o slider ganha a largura que sobra e o vídeo fica 100% visível. */
   .tile-bar {
+    position: static;
     flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px;
+    background: rgba(0, 0, 0, 0.88);
   }
 
-  .tile-title {
+  .tile-bar .tile-title {
     flex-basis: 100%;
+  }
+
+  .tile-bar button {
+    padding: 6px 8px;
+    font-size: 12px;
+    min-height: 40px;
+  }
+
+  .volume-slider {
+    flex: 1 1 96px;
   }
 }
 

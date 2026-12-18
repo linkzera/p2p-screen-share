@@ -93,6 +93,9 @@ interface Tile {
   badge: HTMLElement;
   title: HTMLElement;
   soundBtn: HTMLButtonElement;
+  volumeInput: HTMLInputElement;
+  volumeValue: HTMLOutputElement;
+  lastVolume: number;
   pauseBtn: HTMLButtonElement;
   spotlightBtn: HTMLButtonElement;
   peerId: string;
@@ -114,6 +117,16 @@ let peersById = new Map<string, PeerInfo>();
 let currentStatus: ViewerStatus = 'left';
 let lastErrorCode: string | null = null;
 let tileCounter = 0;
+
+/**
+ * Nem todo navegador honra `HTMLMediaElement.volume` (iOS Safari ignora o
+ * setter). Onde não honra, o slider é escondido e vale só o botão Som (muted).
+ */
+const VOLUME_SLIDER_SUPPORTED = (() => {
+  const probe = document.createElement('video');
+  probe.volume = 0.5;
+  return probe.volume === 0.5;
+})();
 
 function showError(message: string | null): void {
   if (message === null) {
@@ -242,13 +255,29 @@ function setStatus(status: ViewerStatus, message?: string): void {
 
 function syncSound(tile: Tile): void {
   const muted = tile.video.muted;
-  tile.soundBtn.textContent = muted ? 'Ativar som' : 'Som ligado';
-  tile.soundBtn.setAttribute('aria-pressed', String(!muted));
-  tile.soundBtn.setAttribute(
-    'aria-label',
-    `${muted ? 'Ativar' : 'Desativar'} som de ${peerTitle(tile.peerId)}`,
-  );
+  const btnText = muted ? 'Ativar som' : 'Som ligado';
+  if (tile.soundBtn.textContent !== btnText) tile.soundBtn.textContent = btnText;
+  const pressed = String(!muted);
+  if (tile.soundBtn.getAttribute('aria-pressed') !== pressed) {
+    tile.soundBtn.setAttribute('aria-pressed', pressed);
+  }
+  // Nome estável ("Som de X"); quem carrega o estado é o aria-pressed.
+  const soundLabel = `Som de ${peerTitle(tile.peerId)}`;
+  if (tile.soundBtn.getAttribute('aria-label') !== soundLabel) {
+    tile.soundBtn.setAttribute('aria-label', soundLabel);
+  }
   tile.soundBtn.classList.toggle('needs-attention', muted && tile.autoplayBlocked);
+  const pct = Math.round((muted ? 0 : tile.video.volume) * 100);
+  if (tile.volumeInput.value !== String(pct)) tile.volumeInput.value = String(pct);
+  const valueText = muted ? '0%, silenciado' : `${pct}%`;
+  if (tile.volumeInput.getAttribute('aria-valuetext') !== valueText) {
+    tile.volumeInput.setAttribute('aria-valuetext', valueText);
+  }
+  const sliderLabel = `Volume de ${peerTitle(tile.peerId)}`;
+  if (tile.volumeInput.getAttribute('aria-label') !== sliderLabel) {
+    tile.volumeInput.setAttribute('aria-label', sliderLabel);
+  }
+  if (tile.volumeValue.textContent !== `${pct}%`) tile.volumeValue.textContent = `${pct}%`;
 }
 
 function syncPause(tile: Tile): void {
@@ -318,6 +347,7 @@ function toggleSpotlight(tile: Tile): void {
 }
 
 function unmuteTile(tile: Tile): void {
+  tile.video.volume = tile.lastVolume;
   tile.video.muted = false;
   tile.userMuted = false;
   tile.autoplayBlocked = false;
@@ -363,6 +393,21 @@ function ensureTile(peerId: string, streamPeerId: string): Tile {
   soundBtn.type = 'button';
   soundBtn.textContent = 'Som';
 
+  const volumeInput = document.createElement('input');
+  volumeInput.type = 'range';
+  volumeInput.min = '0';
+  volumeInput.max = '100';
+  volumeInput.step = '5';
+  volumeInput.value = '100';
+  volumeInput.className = 'volume-slider';
+  volumeInput.setAttribute('aria-label', `Volume de ${peerTitle(peerId)}`);
+  if (!VOLUME_SLIDER_SUPPORTED) volumeInput.hidden = true;
+
+  const volumeValue = document.createElement('output');
+  volumeValue.className = 'volume-value';
+  volumeValue.setAttribute('aria-hidden', 'true');
+  volumeValue.textContent = '100%';
+
   const pauseBtn = document.createElement('button');
   pauseBtn.type = 'button';
   pauseBtn.textContent = 'Pausar';
@@ -379,7 +424,7 @@ function ensureTile(peerId: string, streamPeerId: string): Tile {
   const canFullscreen = Boolean(document.fullscreenEnabled || webkitVideo.webkitEnterFullscreen);
   if (!canFullscreen) fullscreenBtn.hidden = true;
 
-  bar.append(title, soundBtn, pauseBtn, spotlightBtn, fullscreenBtn);
+  bar.append(title, soundBtn, volumeInput, volumeValue, pauseBtn, spotlightBtn, fullscreenBtn);
   root.append(video, badge, bar);
 
   const tile: Tile = {
@@ -389,6 +434,9 @@ function ensureTile(peerId: string, streamPeerId: string): Tile {
     badge,
     title,
     soundBtn,
+    volumeInput,
+    volumeValue,
+    lastVolume: 1,
     pauseBtn,
     spotlightBtn,
     peerId,
@@ -413,6 +461,46 @@ function ensureTile(peerId: string, streamPeerId: string): Tile {
   });
   video.addEventListener('volumechange', () => syncSound(tile));
 
+  volumeInput.addEventListener('input', () => {
+    const level = Number(volumeInput.value) / 100;
+    tile.video.volume = level;
+    if (level > 0) {
+      tile.lastVolume = level;
+      tile.video.muted = false;
+      tile.userMuted = false;
+      muteOtherTiles(tile);
+      if (tile.video.paused) {
+        void tile.video
+          .play()
+          .then(() => {
+            if (tile.video.volume !== level || tile.userMuted) {
+              syncSound(tile);
+              return;
+            }
+            tile.autoplayBlocked = false;
+            syncSound(tile);
+          })
+          .catch(() => {
+            if (tile.video.volume !== level || tile.userMuted) {
+              syncSound(tile);
+              return;
+            }
+            tile.video.muted = true;
+            tile.userMuted = true;
+            tile.autoplayBlocked = true;
+            syncSound(tile);
+          });
+      } else {
+        tile.autoplayBlocked = false;
+      }
+    } else {
+      tile.video.muted = true;
+      tile.userMuted = true;
+      tile.autoplayBlocked = false;
+    }
+    syncSound(tile);
+  });
+
   pauseBtn.addEventListener('click', () => {
     if (!client) return;
     tile.pausedByButton = !tile.pausedByButton;
@@ -433,7 +521,7 @@ function ensureTile(peerId: string, streamPeerId: string): Tile {
   });
 
   root.addEventListener('click', (event) => {
-    if ((event.target as HTMLElement).closest('button')) return;
+    if ((event.target as HTMLElement).closest('button, input, .tile-bar')) return;
     if (tile.video.muted && tile.autoplayBlocked) {
       unmuteTile(tile);
       return;
@@ -512,14 +600,25 @@ function playWithSound(tile: Tile): void {
   // Tentamos com som ligado; se o navegador bloquear (sem gesto recente),
   // caímos para mudo e destacamos o botão de som.
   tile.video.muted = false;
+  const attemptVolume = tile.video.volume;
   void tile.video
     .play()
     .then(() => {
+      // O usuário pode ter mexido no slider/botão durante o play() pendente:
+      // a resolução tardia não pode roubar a intenção dele.
+      if (tile.video.muted || tile.userMuted || tile.video.volume !== attemptVolume) {
+        syncSound(tile);
+        return;
+      }
       tile.autoplayBlocked = false;
       muteOtherTiles(tile);
       syncSound(tile);
     })
     .catch(() => {
+      if (tile.video.muted || tile.userMuted || tile.video.volume !== attemptVolume) {
+        syncSound(tile);
+        return;
+      }
       tile.video.muted = true;
       tile.autoplayBlocked = true;
       void tile.video.play().catch(() => undefined);
