@@ -8,8 +8,10 @@
   ],
   "scripts": {
     "dev:signaling": "npm --workspace=@p2p/signaling run dev",
-    "build": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/signaling run build",
-    "typecheck": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/shared run typecheck && npm --workspace=@p2p/signaling run typecheck",
+    "dev:web": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/web run dev",
+    "build:web": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/web run build",
+    "build": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/signaling run build && npm --workspace=@p2p/web run build",
+    "typecheck": "npm --workspace=@p2p/shared run build && npm --workspace=@p2p/shared run typecheck && npm --workspace=@p2p/signaling run typecheck && npm --workspace=@p2p/web run typecheck",
     "test": "npm --workspace=@p2p/shared run build && vitest run",
     "lint": "eslint .",
     "format": "prettier --write .",

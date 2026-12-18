@@ -1,0 +1,10 @@
+name = "salinha-turn"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+# ID da chave TURN do Cloudflare Realtime. Não é segredo (vai na URL da API).
+# O segredo é TURN_API_TOKEN, via `wrangler secret put TURN_API_TOKEN` (nunca commitar).
+[vars]
+TURN_KEY_ID = "d38b6909781407f7ca9df46a19132712"
+TURN_TTL_SECONDS = "3600"

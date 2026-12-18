@@ -9,7 +9,11 @@ const ROOT_PKG = 'package.json';
 const RUST_WORKSPACE_TOML = 'rust/Cargo.toml';
 const RUST_LOCK = 'rust/Cargo.lock';
 const ANDROID_VERSION_PROPS = 'android/version.properties';
-const SYNC_TARGETS = ['packages/shared/package.json', 'apps/signaling/package.json'];
+const SYNC_TARGETS = [
+  'packages/shared/package.json',
+  'apps/signaling/package.json',
+  'apps/web/package.json',
+];
 const SALINHA_PACKAGE_PREFIX = 'salinha-';
 const CARGO_UPDATE_TIMEOUT_MS = 120_000;
 

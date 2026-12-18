@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23238636'/><path d='M38 28 L74 50 L38 72 Z' fill='white'/></svg>"
+    />
+    <title>Salinha — assistir</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>Salinha <span class="subtitle">assistir pelo navegador</span></h1>
+      <span id="status" class="status" role="status" data-status="left">Fora da sala</span>
+      <div class="topbar-actions">
+        <button id="copy-link-btn" type="button" class="secondary" disabled>
+          Copiar link da sala
+        </button>
+        <button id="leave-btn" type="button" class="secondary" disabled>Sair</button>
+      </div>
+    </header>
+
+    <p id="error-banner" class="error-banner" hidden role="alert"></p>
+
+    <form id="join-form" class="join-form">
+      <label>
+        Código da sala
+        <input
+          id="room-code"
+          type="text"
+          required
+          maxlength="20"
+          autocapitalize="characters"
+          autocorrect="off"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="ABC123"
+          aria-describedby="room-hint"
+        />
+        <span id="room-hint" class="hint">3–20 letras ou números</span>
+      </label>
+      <label>
+        Seu nome
+        <input
+          id="display-name"
+          type="text"
+          maxlength="32"
+          autocomplete="nickname"
+          placeholder="Convidado"
+        />
+      </label>
+      <label>
+        Senha da sala <span class="hint">(se houver)</span>
+        <input id="room-password" type="password" autocomplete="off" />
+        <button
+          id="password-toggle"
+          type="button"
+          class="secondary"
+          aria-pressed="false"
+          aria-label="Mostrar senha"
+        >
+          Mostrar
+        </button>
+      </label>
+      <label>
+        Servidor de sinalização
+        <input
+          id="signaling-url"
+          type="text"
+          required
+          inputmode="url"
+          autocomplete="off"
+          spellcheck="false"
+          aria-describedby="signaling-hint"
+        />
+        <span id="signaling-hint" class="hint">
+          preenchido automaticamente — altere só se quem transmite pedir
+        </span>
+      </label>
+      <div class="form-actions">
+        <button id="join-btn" type="submit">Assistir</button>
+      </div>
+    </form>
+
+    <p class="hint join-hint">
+      Quem transmite abre o Salinha no PC/Android, cria a sala e passa o código (e este endereço).
+      Não precisa de conta.
+    </p>
+
+    <ul id="peers-list" class="peers-list" aria-label="Participantes" hidden></ul>
+
+    <main id="stage" class="stage">
+      <p id="empty-state" class="empty-state" tabindex="-1">
+        Nenhuma transmissão aberta. Entre na sala e aguarde quem transmite iniciar a tela.
+      </p>
+    </main>
+
+    <span id="sr-announcer" class="visually-hidden" role="status"></span>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

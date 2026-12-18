@@ -1,0 +1,15 @@
+# Blueprint do Render — salinha-signaling (imagem Docker da raiz).
+# Serviço único: o estado das salas é em memória, então nada de escalar.
+# O plano Free dorme sem tráfego (acorda em ~1 min na primeira conexão);
+# com clientes na sala, o keepalive de 4 min os mantém acordados.
+services:
+  - type: web
+    name: salinha-signaling
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: RUST_LOG
+        value: info

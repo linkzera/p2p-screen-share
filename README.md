@@ -151,6 +151,10 @@ docker run --rm -p 8787:8787 salinha-signaling
 
 O servidor aceita `HOST` e `PORT` (padrões `0.0.0.0` e `8787`), registra logs via `RUST_LOG` e expõe `GET /healthz` e `GET /api/ice-servers` (lista ICE/TURN para clientes). Em produção, coloque-o atrás de TLS e use `wss://` para os clientes.
 
+## Assistir pelo navegador (viewer web)
+
+`apps/web` é um viewer **somente leitura**: abre no navegador, entra com o código da sala e assiste a quem transmite pelo app desktop/Android (mídia WebRTC P2P direta; a página é estática). Hospedagem sugerida: [Cloudflare Pages](https://developers.cloudflare.com/pages/) (build `npm ci && npm run build:web`, saída `apps/web/dist`, env `VITE_SIGNALING_URL=wss://...`) servindo espectadores, e o `salinha-signaling` em container de **1 instância** (blueprint `render.yaml` na raiz ou Fly.io) como ponto de encontro — o link de convite aceita `?room=&signaling=&name=`. Passo a passo, limites dos planos free e o caminho futuro para o Cloudflare Realtime (SFU/TURN) estão em [`apps/web/README.md`](apps/web/README.md).
+
 ## Configuração de rede
 
 - `VITE_SIGNALING_URL`: URL padrão do servidor, incorporada nos builds desktop e Android. Builds de release publicados exigem que esteja configurada.
