@@ -24,7 +24,6 @@ const JOIN_WINDOW_MS = 60_000;
 const ENDED_ROOM_TTL_MS = 10 * 60_000;
 const MAX_ENDED_ROOMS = 10_000;
 const HEARTBEAT_ALARM_MS = 30_000;
-const PEER_STALE_MS = 90_000;
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -157,22 +156,16 @@ export class SignalingDO {
   }
 
   async alarm() {
+    // Só expira tombstones. Não fechamos peer por silêncio: cliente idle
+    // legítimo pode ficar minutos sem mensagem de aplicação (keepalive de
+    // 4 min no desktop/web; Android só ping de protocolo, que a API
+    // hibernável do DO não expõe). A limpeza de peer acontece no
+    // webSocketClose, quando o runtime percebe a queda da conexão.
     const now = Date.now();
     for (const [code, expiresAt] of [...this.ended]) {
       if (expiresAt <= now) {
         this.ended.delete(code);
         await this.state.storage.delete(`ended:${code}`);
-      }
-    }
-
-    for (const peer of this.collectPeers().values()) {
-      if (now - (peer.lastSeen ?? now) > PEER_STALE_MS) {
-        try {
-          peer.ws.close();
-        } catch {
-          // já encerrado
-        }
-        await this.leaveCurrentRoom(peer.peerId, false);
       }
     }
 

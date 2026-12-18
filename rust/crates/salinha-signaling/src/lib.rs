@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use crate::handler::{health_handler, root_or_ws_handler, ws_fallback_handler};
 use crate::state::SignalingState;
 
-pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 25_000;
+pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 10_000;
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MAX_ROOMS: usize = 1_000;
 pub const DEFAULT_MAX_PEERS: usize = 2_000;

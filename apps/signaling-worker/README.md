@@ -5,8 +5,9 @@ Implementação do mesmo protocolo dos servidores Rust/TypeScript
 um Worker roteia WebSockets pra **um único Durable Object** (`global`) que
 guarda as salas. Salas e tombstones ficam em storage do DO; participantes
 são reconstruídos dos attachments dos WebSockets hibernáveis (o objeto pode
-dormir entre mensagens sem perder a sala). Heartbeat por alarm (30 s):
-fecha peers sem mensagem há >90 s e expira tombstones.
+dormir entre mensagens sem perder a sala). Alarm periódico (30 s) só para
+expirar tombstones; peer sai pelo fechamento do socket (sem ping de protocolo
+na API hibernável, silêncio de aplicação não prova morte — cliente idle é legítimo).
 
 Limites idênticos aos outros servidores: 7 participantes/sala, tetos de
 salas/peers/conexões por IP, token bucket por conexão, tentativas de sala
