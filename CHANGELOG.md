@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.8.13
+
+- **Viewer web (novo)**: página somente-leitura para assistir pelo navegador (mídia P2P com quem transmite), com convite por link, reconexão com backoff, pausa ao ocultar a aba e controles por transmissão (som, pausar, destacar, tela cheia); hospedada no Cloudflare Pages.
+- **Sinalização em Cloudflare (novo)**: servidor de sinalização em Worker + Durable Object com o mesmo protocolo e limites dos servidores Rust/TypeScript (`apps/signaling-worker`), como alternativa ao servidor em container.
+- **TURN no Cloudflare**: credenciais TURN curtas geradas sob demanda por Worker (`apps/turn-worker`, token só como secret) para atravessar CGNAT/NAT simétrico; o viewer as busca ao entrar na sala.
+
 ## v0.8.12
 
 - **Sala (desktop e Android)**: transmissões ocultas deixam de ocupar tiles ou o player principal; a grade reorganiza só as visíveis e uma faixa compacta permite mostrá-las de novo.
