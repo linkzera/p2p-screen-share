@@ -45,9 +45,11 @@ class FakePeerConnection implements PeerConnectionLike {
   localDescription: SessionDescriptionLike | null = null;
   closed = false;
   connectionState = 'new';
+  iceConnectionState = 'new';
   onicecandidate: ((event: { candidate: IceCandidateLike | null }) => void) | null = null;
   ontrack: ((event: { track: unknown; streams: unknown[] }) => void) | null = null;
   onconnectionstatechange: (() => void) | null = null;
+  oniceconnectionstatechange: (() => void) | null = null;
 
   constructor(readonly iceServers: IceServerLike[]) {}
 
@@ -91,6 +93,11 @@ class FakePeerConnection implements PeerConnectionLike {
   setConnectionState(state: string): void {
     this.connectionState = state;
     this.onconnectionstatechange?.();
+  }
+
+  setIceConnectionState(state: string): void {
+    this.iceConnectionState = state;
+    this.oniceconnectionstatechange?.();
   }
 }
 
@@ -650,6 +657,24 @@ describe('ViewerClient', () => {
     await flush();
 
     harness.pcs[0]!.setConnectionState('failed');
+
+    expect(harness.pcs[0]!.closed).toBe(true);
+    expect(harness.ended).toEqual([[STREAMER, STREAMER]]);
+    expect(harness.errors).toEqual([['MEDIA_FAILED', expect.any(String)]]);
+  });
+
+  it('falha de ICE (mesmo sem connectionState=failed) também reporta MEDIA_FAILED', async () => {
+    const harness = makeClient();
+    const socket = joinAndConnect(harness);
+    socket.emitMessage({
+      type: 'offer',
+      fromPeerId: STREAMER,
+      streamPeerId: STREAMER,
+      sdp: { type: 'offer', sdp: 'v=0 offer-sdp' },
+    });
+    await flush();
+
+    harness.pcs[0]!.setIceConnectionState('failed');
 
     expect(harness.pcs[0]!.closed).toBe(true);
     expect(harness.ended).toEqual([[STREAMER, STREAMER]]);

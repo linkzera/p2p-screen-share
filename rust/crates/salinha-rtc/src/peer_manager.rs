@@ -633,9 +633,16 @@ async fn bind_and_add_local_candidates(
     // Suportado: `turn:` UDP (IPv4+IPv6) e `turns:` TLS/TCP (IPv4+IPv6),
     // com MD5 ou SHA-256 negociado.
     let mut turn = None;
-    let turn_servers = stun::parse_turn_servers_from_env();
-    if !turn_servers.is_empty() {
-        let mut buffered = Vec::new();
+    let mut turn_servers = stun::parse_turn_servers_from_env();
+    let mut refreshed_after_failure = false;
+    let mut buffered = Vec::new();
+    let local_socket_addr = socket.local_addr()?;
+    // Credenciais TURN podem ter sido rotacionadas no servidor desde o último
+    // fetch (ex.: restart do signaling gerou novas credenciais Metered). Se o
+    // servidor rejeitar a autenticação, renova as credenciais uma vez e tenta
+    // de novo — sem isso a sessão fica sem relay por horas de cache.
+    'turn: while !turn_servers.is_empty() {
+        let mut last_err: Option<crate::turn::TurnError> = None;
         for config in &turn_servers {
             match TurnSession::establish(socket, sockets.v6.as_ref(), config, &mut buffered).await {
                 Ok(session) => {
@@ -656,7 +663,7 @@ async fn bind_and_add_local_candidates(
                             rtc.add_local_candidate(candidate);
                             debug!("[rtc] candidato relayed {relayed} adicionado");
                             turn = Some(session);
-                            break;
+                            break 'turn;
                         }
                         Err(err) => {
                             warn!("[rtc] candidato relayed inválido: {err:?}");
@@ -665,27 +672,43 @@ async fn bind_and_add_local_candidates(
                 }
                 Err(err) => {
                     warn!("[rtc] TURN indisponível, tentando o próximo servidor: {err}");
+                    last_err = Some(err);
                 }
             }
         }
-        // Reprocessa o que chegou durante o handshake (normalmente nada, pois
-        // nenhum candidato foi trocado ainda; por segurança, não descarta).
-        if !buffered.is_empty() {
-            let local_socket_addr = socket.local_addr()?;
-            if let Some(session) = turn.as_ref() {
-                let _ = feed_buffered(
-                    &mut *rtc,
-                    session,
-                    &mut buffered,
-                    local_socket_addr,
-                    primary_local_ip,
-                );
-            } else {
-                for (from, bytes) in buffered.drain(..) {
-                    let dest = normalize_local_dest(local_socket_addr, primary_local_ip, from);
-                    if let Ok(receive) = Receive::new(Protocol::Udp, from, dest, &bytes) {
-                        let _ = rtc.handle_input(Input::Receive(Instant::now(), receive));
-                    }
+        let credentials_rejected = last_err.as_ref().is_some_and(|err| {
+            matches!(
+                err,
+                crate::turn::TurnError::AuthFailed
+                    | crate::turn::TurnError::ServerError(401 | 403 | 438)
+            )
+        });
+        if credentials_rejected
+            && !refreshed_after_failure
+            && crate::ice_config::refresh_ice_servers_after_turn_failure().await
+        {
+            refreshed_after_failure = true;
+            turn_servers = stun::parse_turn_servers_from_env();
+            continue 'turn;
+        }
+        break;
+    }
+    // Reprocessa o que chegou durante o handshake (normalmente nada, pois
+    // nenhum candidato foi trocado ainda; por segurança, não descarta).
+    if !buffered.is_empty() {
+        if let Some(session) = turn.as_ref() {
+            let _ = feed_buffered(
+                &mut *rtc,
+                session,
+                &mut buffered,
+                local_socket_addr,
+                primary_local_ip,
+            );
+        } else {
+            for (from, bytes) in buffered.drain(..) {
+                let dest = normalize_local_dest(local_socket_addr, primary_local_ip, from);
+                if let Ok(receive) = Receive::new(Protocol::Udp, from, dest, &bytes) {
+                    let _ = rtc.handle_input(Input::Receive(Instant::now(), receive));
                 }
             }
         }
@@ -1479,7 +1502,18 @@ fn add_remote_candidate_safe(rtc: &mut Rtc, payload: &IceCandidatePayload) {
             rtc.add_remote_candidate(candidate);
         }
         Err(err) => {
-            warn!("[rtc] ignoring malformed remote ICE candidate: {err:?}");
+            // Navegadores ofuscam o IP local com hostnames mDNS `.local`; o
+            // candidato não é resolvível pelo str0m e não é erro de protocolo
+            // (o caminho real vem de srflx/relay ou de peer-reflexive).
+            let mdns_host = trimmed
+                .split_whitespace()
+                .nth(4)
+                .is_some_and(|addr| addr.ends_with(".local"));
+            if mdns_host {
+                debug!("[rtc] candidato mDNS do navegador ignorado: {err:?}");
+            } else {
+                warn!("[rtc] ignoring malformed remote ICE candidate: {err:?}");
+            }
         }
     }
 }

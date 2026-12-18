@@ -42,13 +42,24 @@ pub async fn ice_servers_handler(
         guard.record_ice_servers_fetch(&ip)
     };
     if !allowed {
-        return (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests").into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            ],
+            "Too Many Requests",
+        )
+            .into_response();
     }
 
     match shared_ice_servers_provider().get_ice_servers().await {
         Ok(servers) => (
             StatusCode::OK,
             [
+                // Viewer web (outra origem, Cloudflare Pages) busca credenciais
+                // TURN curtas daqui; o endpoint é público por design.
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
                 (header::CACHE_CONTROL, "private, no-store"),
                 (header::CONTENT_TYPE, "application/json"),
             ],
@@ -57,7 +68,10 @@ pub async fn ice_servers_handler(
             .into_response(),
         Err(()) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CACHE_CONTROL, "private, no-store")],
+            [
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                (header::CACHE_CONTROL, "private, no-store"),
+            ],
             "ICE servers unavailable",
         )
             .into_response(),

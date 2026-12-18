@@ -3,6 +3,8 @@ import {
   DEFAULT_ICE_SERVERS,
   DEFAULT_SIGNALING_URL,
   fetchRemoteIceServers,
+  fetchSignalingIceServers,
+  iceServersHttpUrlForSignaling,
   isValidSignalingUrl,
   parseIceServersJson,
   parseInvitePaste,
@@ -151,6 +153,62 @@ describe('fetchRemoteIceServers', () => {
       vi.useRealTimers();
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('ice servers do servidor de sinalização', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('deriva a URL HTTP(S) de /api/ice-servers a partir do ws/wss', () => {
+    expect(iceServersHttpUrlForSignaling('wss://sala.example.com')).toBe(
+      'https://sala.example.com/api/ice-servers',
+    );
+    expect(iceServersHttpUrlForSignaling('wss://sala.example.com/ws/')).toBe(
+      'https://sala.example.com/ws/api/ice-servers',
+    );
+    expect(iceServersHttpUrlForSignaling('ws://127.0.0.1:8787')).toBe(
+      'http://127.0.0.1:8787/api/ice-servers',
+    );
+    expect(iceServersHttpUrlForSignaling('https://sala.example.com')).toBeNull();
+    expect(iceServersHttpUrlForSignaling('lixo')).toBeNull();
+  });
+
+  it('aceita array cru (signaling) e objeto { iceServers } (turn-worker)', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => [
+        { urls: 'turn:turn.example.com:80?transport=udp', username: 'u', credential: 'c' },
+        { urls: 'stun:stun.example.com:3478' },
+        { urls: 'http://ataque.example.com/ice' },
+      ],
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(fetchSignalingIceServers('wss://sala.example.com')).resolves.toEqual([
+      { urls: ['turn:turn.example.com:80?transport=udp'], username: 'u', credential: 'c' },
+      { urls: ['stun:stun.example.com:3478'] },
+    ]);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://sala.example.com/api/ice-servers',
+      expect.objectContaining({ headers: { accept: 'application/json' } }),
+    );
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          iceServers: [
+            { urls: ['turns:turn.example.com:443?transport=tcp'], username: 'u', credential: 'c' },
+          ],
+        }),
+      })),
+    );
+    await expect(fetchSignalingIceServers('wss://sala.example.com')).resolves.toEqual([
+      { urls: ['turns:turn.example.com:443?transport=tcp'], username: 'u', credential: 'c' },
+    ]);
   });
 });
 

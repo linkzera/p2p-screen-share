@@ -187,8 +187,12 @@ export async function createSignalingServer(
     }
     if (pathname === '/api/ice-servers' && req.method === 'GET') {
       const ip = getClientIp(req);
+      // Viewer web em outra origem (Cloudflare Pages) busca credenciais TURN
+      // curtas aqui; o endpoint é público por design.
+      const corsHeaders = { 'access-control-allow-origin': '*' };
       if (!recordIceServersFetch(ip)) {
         res.writeHead(429, {
+          ...corsHeaders,
           'cache-control': 'private, no-store',
           'content-type': 'text/plain; charset=utf-8',
         });
@@ -198,6 +202,7 @@ export async function createSignalingServer(
       void getIceServersForClients()
         .then((iceServers) => {
           res.writeHead(200, {
+            ...corsHeaders,
             'content-type': 'application/json',
             'cache-control': 'private, no-store',
           });
@@ -205,6 +210,7 @@ export async function createSignalingServer(
         })
         .catch(() => {
           res.writeHead(503, {
+            ...corsHeaders,
             'cache-control': 'private, no-store',
             'content-type': 'application/json',
           });

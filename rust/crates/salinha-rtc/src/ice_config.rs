@@ -8,6 +8,10 @@ const CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 /// Metered creds ~48h from issuance; signaling may cache ICE lists up to 12h before a client fetch.
 const STALE_TURN_TTL: Duration = Duration::from_secs(126_000); // 48h − 12h − 1h safety margin
 const PREFETCH_JOIN_WAIT: Duration = Duration::from_secs(4);
+/// Após uma falha de credenciais no TURN, tenta renovar do servidor no máximo
+/// uma vez por janela (sessões outbound/inbound falham quase juntas).
+const REFRESH_ON_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+const REFRESH_ON_FAILURE_WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Clone)]
 struct CachedIce {
@@ -18,9 +22,21 @@ struct CachedIce {
 }
 
 static RUNTIME_CACHE: OnceLock<RwLock<Option<CachedIce>>> = OnceLock::new();
+/// Última base HTTP(s) de sinalização vista, preservada mesmo após invalidar o
+/// cache, para renovar credenciais TURN sem novo join.
+static LAST_SIGNALING_KEY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static LAST_REFRESH_ATTEMPT: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
 
 fn runtime_cache() -> &'static RwLock<Option<CachedIce>> {
     RUNTIME_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn last_signaling_key() -> &'static RwLock<Option<String>> {
+    LAST_SIGNALING_KEY.get_or_init(|| RwLock::new(None))
+}
+
+fn last_refresh_attempt() -> &'static RwLock<Option<Instant>> {
+    LAST_REFRESH_ATTEMPT.get_or_init(|| RwLock::new(None))
 }
 
 /// Signaling WebSocket URL (`ws://` / `wss://`) to HTTP(S) base for REST endpoints.
@@ -129,14 +145,25 @@ pub fn cached_ice_servers_json() -> Option<String> {
     None
 }
 
-pub fn effective_ice_servers_json() -> String {
+fn env_ice_servers_override() -> Option<String> {
     for var in ["SALINHA_ICE_SERVERS", "VITE_ICE_SERVERS"] {
         if let Ok(raw) = std::env::var(var) {
             if let Some(valid) = parse_valid_ice_json(&raw) {
-                return valid;
+                debug!("[ice] usando ICE servers de {var} (override de ambiente)");
+                return Some(valid);
             }
         }
     }
+    None
+}
+
+pub fn effective_ice_servers_json() -> String {
+    if let Some(override_json) = env_ice_servers_override() {
+        return override_json;
+    }
+    // Credenciais TURN do servidor (renovadas em runtime) têm precedência
+    // sobre um VITE_ICE_SERVERS embutido no build: builds antigos podem
+    // carregar credenciais já expiradas e travar toda a alocação TURN.
     if let Some(cached) = cached_ice_servers_json() {
         return cached;
     }
@@ -170,24 +197,55 @@ pub async fn prefetch_ice_servers_for_join(signaling_ws_url: &str) {
     }
 }
 
+async fn fetch_and_cache_ice_servers(signaling_key: &str, timeout: Duration) -> bool {
+    let url = format!("{}/api/ice-servers", signaling_key.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let response = match client.get(url).send().await {
+        Ok(res) => res,
+        Err(_) => {
+            warn!("[ice] falha de rede ao buscar ICE servers");
+            return false;
+        }
+    };
+    if !response.status().is_success() {
+        warn!("[ice] ICE servers HTTP {}", response.status());
+        return false;
+    }
+    let body = match response.text().await {
+        Ok(text) => text,
+        Err(_) => {
+            warn!("[ice] falha ao ler corpo ICE servers");
+            return false;
+        }
+    };
+    if parse_valid_ice_json(&body).is_some() && should_cache_signaling_response(&body) {
+        set_cached_ice_servers_json(signaling_key, body);
+        debug!("[ice] ICE servers obtidos do servidor de sinalização");
+        true
+    } else if parse_valid_ice_json(&body).is_some() {
+        debug!("[ice] resposta ICE sem TURN/credenciais; não armazenada em cache");
+        false
+    } else {
+        warn!("[ice] resposta /api/ice-servers inválida");
+        false
+    }
+}
+
 /// Fetches ICE/TURN servers from the signaling HTTP API unless env overrides exist.
 pub async fn prefetch_ice_servers_from_signaling(signaling_ws_url: &str) {
-    for var in ["SALINHA_ICE_SERVERS", "VITE_ICE_SERVERS"] {
-        if let Ok(raw) = std::env::var(var) {
-            if parse_valid_ice_json(&raw).is_some() {
-                debug!("[ice] usando ICE servers de {var} (override de ambiente)");
-                return;
-            }
-        }
-    }
-    if option_env!("VITE_ICE_SERVERS").is_some_and(|raw| parse_valid_ice_json(raw).is_some()) {
-        debug!("[ice] usando VITE_ICE_SERVERS embutido no build");
+    if env_ice_servers_override().is_some() {
         return;
     }
     let Some(signaling_key) = signaling_ws_to_http_base(signaling_ws_url) else {
         warn!("[ice] URL de sinalização inválida para buscar ICE servers");
         return;
     };
+    if let Ok(mut guard) = last_signaling_key().write() {
+        *guard = Some(signaling_key.clone());
+    }
     if let Ok(guard) = runtime_cache().read() {
         if let Some(entry) = guard.as_ref() {
             if entry.signaling_key == signaling_key && entry.fetched_at.elapsed() <= CACHE_TTL {
@@ -195,39 +253,48 @@ pub async fn prefetch_ice_servers_from_signaling(signaling_ws_url: &str) {
             }
         }
     }
-    let Some(url) = ice_servers_http_url(signaling_ws_url) else {
-        return;
-    };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let response = match client.get(url).send().await {
-        Ok(res) => res,
-        Err(_) => {
-            warn!("[ice] falha de rede ao buscar ICE servers");
-            return;
-        }
-    };
-    if !response.status().is_success() {
-        warn!("[ice] ICE servers HTTP {}", response.status());
-        return;
+    let _ = fetch_and_cache_ice_servers(&signaling_key, Duration::from_secs(12)).await;
+}
+
+/// Invalida o cache em memória (ex.: TURN rejeitou as credenciais atuais).
+pub fn invalidate_ice_servers_cache() {
+    if let Ok(mut guard) = runtime_cache().write() {
+        *guard = None;
     }
-    let body = match response.text().await {
-        Ok(text) => text,
-        Err(_) => {
-            warn!("[ice] falha ao ler corpo ICE servers");
-            return;
-        }
-    };
-    if parse_valid_ice_json(&body).is_some() && should_cache_signaling_response(&body) {
-        set_cached_ice_servers_json(&signaling_key, body);
-        debug!("[ice] ICE servers obtidos do servidor de sinalização");
-    } else if parse_valid_ice_json(&body).is_some() {
-        debug!("[ice] resposta ICE sem TURN/credenciais; não armazenada em cache");
-    } else {
-        warn!("[ice] resposta /api/ice-servers inválida");
+}
+
+/// Renova as credenciais ICE do servidor depois de uma falha de alocação TURN
+/// (ex.: credenciais rotacionadas/expiradas no servidor). Throttle para não
+/// transformar falha de rede em enxurrada de requisições; `true` quando o
+/// cache foi atualizado e vale tentar o TURN de novo.
+pub async fn refresh_ice_servers_after_turn_failure() -> bool {
+    if env_ice_servers_override().is_some() {
+        return false;
     }
+    let Some(signaling_key) = last_signaling_key()
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        return false;
+    };
+    {
+        let Ok(mut guard) = last_refresh_attempt().write() else {
+            return false;
+        };
+        if guard.is_some_and(|last| last.elapsed() < REFRESH_ON_FAILURE_COOLDOWN) {
+            return false;
+        }
+        *guard = Some(Instant::now());
+    }
+    // Descarta credenciais antigas antes de buscar: se o refetch falhar, o
+    // próximo join não reutiliza um TURN sabidamente rejeitado.
+    invalidate_ice_servers_cache();
+    let refreshed = fetch_and_cache_ice_servers(&signaling_key, REFRESH_ON_FAILURE_WAIT).await;
+    if refreshed {
+        debug!("[ice] credenciais ICE renovadas após falha no TURN");
+    }
+    refreshed
 }
 
 #[cfg(test)]
@@ -244,5 +311,53 @@ mod tests {
             ice_servers_http_url("ws://127.0.0.1:8787").as_deref(),
             Some("http://127.0.0.1:8787/api/ice-servers")
         );
+    }
+
+    #[tokio::test]
+    async fn refreshes_cached_turn_credentials_after_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let server = tokio::spawn(async move {
+            for body in [
+                r#"[{"urls":"turn:antigo.example.com:80","username":"u1","credential":"c1"}]"#,
+                r#"[{"urls":"turn:novo.example.com:80","username":"u2","credential":"c2"}]"#,
+            ] {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        *last_signaling_key().write().expect("key lock") = Some(base.clone());
+        *last_refresh_attempt().write().expect("attempt lock") = None;
+        invalidate_ice_servers_cache();
+
+        assert!(fetch_and_cache_ice_servers(&base, Duration::from_secs(2)).await);
+        assert!(cached_ice_servers_json()
+            .expect("cache")
+            .contains("antigo.example.com"));
+
+        assert!(refresh_ice_servers_after_turn_failure().await);
+        assert!(cached_ice_servers_json()
+            .expect("cache novo")
+            .contains("novo.example.com"));
+
+        // Throttle: uma segunda falha imediata não busca de novo.
+        assert!(!refresh_ice_servers_after_turn_failure().await);
+
+        server.await.expect("server task");
+        invalidate_ice_servers_cache();
+        *last_signaling_key().write().expect("key lock") = None;
+        *last_refresh_attempt().write().expect("attempt lock") = None;
     }
 }

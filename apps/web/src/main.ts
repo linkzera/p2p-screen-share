@@ -1,4 +1,5 @@
 import {
+  iceServersHaveTurn,
   isValidRoomCode,
   normalizeRoomCode,
   sanitizeDisplayName,
@@ -6,6 +7,7 @@ import {
 } from '@p2p/shared';
 import {
   fetchRemoteIceServers,
+  fetchSignalingIceServers,
   isValidSignalingUrl,
   parseInvitePaste,
   resolveWebConfig,
@@ -667,6 +669,8 @@ function mapErrorMessage(code: string, message: string): string {
       return 'O servidor de sinalização está desatualizado — avise quem hospeda ele.';
     case 'INVALID_MESSAGE':
       return 'Confira os campos — em especial a senha (4–64 caracteres) — e tente de novo.';
+    case 'MEDIA_FAILED':
+      return message;
     case 'WEBRTC_NEGOTIATION':
       return `${message} Tente sair e entrar de novo.`;
     default:
@@ -734,11 +738,22 @@ async function join(): Promise<void> {
   setStatus('connecting');
 
   const generation = ++joinGeneration;
+  // Credenciais TURN são buscadas em runtime: do próprio servidor de
+  // sinalização (mesma fonte do desktop/Android) e do turn-worker, quando
+  // configurado. TURN estático embutido no build pode estar expirado; se o
+  // runtime trouxer TURN, as entradas TURN antigas do build são descartadas.
+  const [signalingIce, workerIce] = await Promise.all([
+    fetchSignalingIceServers(signalingUrl),
+    turnCredentialsUrl ? fetchRemoteIceServers(turnCredentialsUrl) : Promise.resolve([]),
+  ]);
+  if (generation !== joinGeneration) return;
+  const runtimeIce: IceServerLike[] = [...signalingIce, ...workerIce];
   let iceServers = config.iceServers;
-  if (turnCredentialsUrl) {
-    const remote = await fetchRemoteIceServers(turnCredentialsUrl);
-    if (generation !== joinGeneration) return;
-    if (remote.length > 0) iceServers = [...remote, ...config.iceServers];
+  if (runtimeIce.length > 0) {
+    const baseIce = iceServersHaveTurn(runtimeIce)
+      ? config.iceServers.filter((server) => !iceServersHaveTurn([{ urls: server.urls }]))
+      : config.iceServers;
+    iceServers = [...runtimeIce, ...baseIce];
   }
 
   client = new ViewerClient({

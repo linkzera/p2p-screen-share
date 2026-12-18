@@ -2106,6 +2106,21 @@ async fn send_indication(
     io.send(session.server, &pkt).await
 }
 
+/// 401/438/403 sem integridade válida normalmente significa credenciais
+/// rejeitadas/rotacionadas no servidor (a resposta de erro é assinada com a
+/// chave atual, que difere da nossa se estivermos com credencial antiga).
+fn auth_error_from_unverified(resp: &ParsedMessage<'_>) -> Option<TurnError> {
+    if msg_class(resp.msg_type) != 3 {
+        return None;
+    }
+    let code = find_attr(resp, ATTR_ERROR_CODE).and_then(parse_error_code)?;
+    match code {
+        401 | 438 => Some(TurnError::AuthFailed),
+        403 => Some(TurnError::ServerError(403)),
+        _ => None,
+    }
+}
+
 fn check_authenticated_response_with_integrity<'a>(
     resp_raw: &'a [u8],
     tx_id: &[u8; 12],
@@ -2118,6 +2133,9 @@ fn check_authenticated_response_with_integrity<'a>(
         return Err(TurnError::Protocol("tx_id divergente".into()));
     }
     if !verify_integrity_with_algorithm(&resp, key, algo) {
+        if let Some(err) = auth_error_from_unverified(&resp) {
+            return Err(err);
+        }
         return Err(TurnError::Protocol(
             "MESSAGE-INTEGRITY ausente ou inválida para o esquema negociado".into(),
         ));
@@ -2136,9 +2154,17 @@ fn check_authenticated_response_integrity_flexible<'a>(
     if resp.tx_id != *tx_id {
         return Err(TurnError::Protocol("tx_id divergente".into()));
     }
-    let verified = verify_response_integrity(&resp, key, algo).ok_or_else(|| {
-        TurnError::Protocol("MESSAGE-INTEGRITY ausente ou inválida para o esquema negociado".into())
-    })?;
+    let verified = match verify_response_integrity(&resp, key, algo) {
+        Some(algo) => algo,
+        None => {
+            if let Some(err) = auth_error_from_unverified(&resp) {
+                return Err(err);
+            }
+            return Err(TurnError::Protocol(
+                "MESSAGE-INTEGRITY ausente ou inválida para o esquema negociado".into(),
+            ));
+        }
+    };
     Ok((resp, verified))
 }
 
@@ -2824,6 +2850,61 @@ mod tests {
         assert!(matches!(
             check_success_with_integrity(&response_438, &tx_id, &key, IntegrityAlgorithm::Sha1),
             Err(TurnError::ServerError(438))
+        ));
+    }
+
+    #[test]
+    fn unverified_401_and_438_map_to_auth_failed_for_credential_refresh() {
+        let key = [0x42u8; 16];
+        let stale_key = [0x43u8; 16];
+        let tx_id = [0x5Au8; 12];
+        let error_response = |code: u16, signing_key: &[u8]| {
+            let mut raw = Vec::new();
+            let number = (code % 100) as u8;
+            put_attr(
+                &mut raw,
+                ATTR_ERROR_CODE,
+                &[0, 0, (code / 100) as u8, number],
+            );
+            build_response_with_integrity(0x0113, tx_id, &raw, signing_key)
+        };
+        for code in [401u16, 438] {
+            let resp = error_response(code, &stale_key);
+            assert!(matches!(
+                check_success_with_integrity(&resp, &tx_id, &key, IntegrityAlgorithm::Sha1),
+                Err(TurnError::AuthFailed)
+            ));
+            assert!(matches!(
+                check_authenticated_response_integrity_flexible(
+                    &resp,
+                    &tx_id,
+                    &key,
+                    IntegrityAlgorithm::Sha1
+                ),
+                Err(TurnError::AuthFailed)
+            ));
+        }
+        // 403 sem integridade preserva o código de política para o retry.
+        let forbidden = error_response(403, &stale_key);
+        assert!(matches!(
+            check_authenticated_response_integrity_flexible(
+                &forbidden,
+                &tx_id,
+                &key,
+                IntegrityAlgorithm::Sha1
+            ),
+            Err(TurnError::ServerError(403))
+        ));
+        // Demais erros sem integridade válida continuam sendo protocolo.
+        let other = error_response(400, &stale_key);
+        assert!(matches!(
+            check_authenticated_response_integrity_flexible(
+                &other,
+                &tx_id,
+                &key,
+                IntegrityAlgorithm::Sha1
+            ),
+            Err(TurnError::Protocol(_))
         ));
     }
 

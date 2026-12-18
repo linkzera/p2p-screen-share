@@ -867,6 +867,7 @@ describe('signaling server', () => {
     handles.push(srv);
     const res = await fetch(`http://127.0.0.1:${srv.port}/api/ice-servers`);
     expect(res.status).toBe(200);
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
     const body = (await res.json()) as Array<{ urls: string | string[] }>;
     expect(body.length).toBeGreaterThan(0);
     const firstUrl = Array.isArray(body[0]!.urls) ? body[0]!.urls[0] : body[0]!.urls;

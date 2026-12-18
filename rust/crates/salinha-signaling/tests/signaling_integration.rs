@@ -880,12 +880,17 @@ async fn joining_an_ended_room_keeps_the_current_one() {
 async fn ice_servers_endpoint_returns_stun_defaults() {
     let srv = spawn_test_server(SignalingConfig::default()).await;
     let port = srv.port();
-    let body = reqwest::get(format!("http://127.0.0.1:{port}/api/ice-servers"))
+    let res = reqwest::get(format!("http://127.0.0.1:{port}/api/ice-servers"))
         .await
-        .expect("get ice servers")
-        .text()
-        .await
-        .expect("body");
+        .expect("get ice servers");
+    assert_eq!(
+        res.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*"),
+        "viewer web (outra origem) precisa de CORS para buscar TURN"
+    );
+    let body = res.text().await.expect("body");
     let arr: Vec<serde_json::Value> = serde_json::from_str(&body).expect("json array");
     assert!(!arr.is_empty());
     let first = arr[0].get("urls").and_then(|u| u.as_str()).unwrap_or("");

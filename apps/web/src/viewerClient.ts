@@ -33,9 +33,11 @@ export interface TrackEventLike {
 export interface PeerConnectionLike {
   localDescription?: SessionDescriptionLike | null;
   connectionState?: string;
+  iceConnectionState?: string;
   onicecandidate?: ((event: { candidate: IceCandidateLike | null }) => void) | null;
   ontrack?: ((event: TrackEventLike) => void) | null;
   onconnectionstatechange?: (() => void) | null;
+  oniceconnectionstatechange?: (() => void) | null;
   setRemoteDescription(description: SessionDescriptionLike): Promise<void>;
   createAnswer(): Promise<SessionDescriptionLike>;
   setLocalDescription(description: SessionDescriptionLike): Promise<void>;
@@ -447,15 +449,19 @@ export class ViewerClient {
         trackEvent: event,
       });
     };
-    pc.onconnectionstatechange = () => {
+    const failMedia = (): void => {
       if (!this.isCurrent(entry)) return;
-      if (pc.connectionState === 'failed') {
-        this.options.onError?.(
-          'MEDIA_FAILED',
-          'A conexão de vídeo falhou. Sair e entrar de novo costuma resolver.',
-        );
-        this.closeInbound(entry, true);
-      }
+      this.options.onError?.(
+        'MEDIA_FAILED',
+        'A conexão de vídeo falhou (a rede bloqueou o P2P). Tente outra rede (ex.: outro Wi-Fi/4G) ou sair e entrar de novo.',
+      );
+      this.closeInbound(entry, true);
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed') failMedia();
+    };
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed') failMedia();
     };
 
     entry.queue = entry.queue

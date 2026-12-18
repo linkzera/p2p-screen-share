@@ -75,13 +75,35 @@ function isValidTurnCredentialsUrl(raw: string): boolean {
 }
 
 /**
- * Busca credenciais TURN curtas de um endpoint próprio (ver apps/turn-worker).
- * Timeout curto e qualquer falha (rede, status, formato) retornam [] — o
- * viewer segue com os ICE servers estáticos; TURN é reforço, não requisito.
+ * Endpoint HTTP(S) de ICE servers do servidor de sinalização: mesmo contrato
+ * do desktop/Android (`GET /api/ice-servers`), que renova credenciais TURN no
+ * servidor. Aceita ws:// e wss://.
  */
-export async function fetchRemoteIceServers(url: string): Promise<IceServerLike[]> {
+export function iceServersHttpUrlForSignaling(signalingUrl: string): string | null {
+  try {
+    const url = new URL(signalingUrl.trim());
+    if ((url.protocol !== 'ws:' && url.protocol !== 'wss:') || !url.hostname) return null;
+    const scheme = url.protocol === 'wss:' ? 'https:' : 'http:';
+    const base = new URL(`${scheme}//${url.host}`);
+    base.pathname = `${url.pathname.replace(/\/+$/, '')}/api/ice-servers`;
+    return base.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Busca credenciais TURN curtas de um endpoint próprio (turn-worker ou
+ * `/api/ice-servers` do signaling). Aceita `{ iceServers: [...] }` e também
+ * um array cru. Timeout curto e qualquer falha (rede, status, formato)
+ * retornam [] — o viewer segue com os ICE servers estáticos; TURN é reforço.
+ */
+export async function fetchRemoteIceServers(
+  url: string,
+  timeoutMs = 4_000,
+): Promise<IceServerLike[]> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       headers: { accept: 'application/json' },
@@ -90,7 +112,7 @@ export async function fetchRemoteIceServers(url: string): Promise<IceServerLike[
     if (!res.ok) return [];
     const data: unknown = await res.json();
     if (typeof data !== 'object' || data === null) return [];
-    const list = (data as { iceServers?: unknown }).iceServers;
+    const list = Array.isArray(data) ? data : (data as { iceServers?: unknown }).iceServers;
     if (!Array.isArray(list)) return [];
     return list
       .map(parseIceServerEntry)
@@ -102,11 +124,26 @@ export async function fetchRemoteIceServers(url: string): Promise<IceServerLike[
   }
 }
 
+/** Busca os ICE servers (STUN/TURN) do próprio servidor de sinalização. */
+export async function fetchSignalingIceServers(
+  signalingUrl: string,
+  timeoutMs = 4_000,
+): Promise<IceServerLike[]> {
+  const url = iceServersHttpUrlForSignaling(signalingUrl);
+  if (!url) return [];
+  return fetchRemoteIceServers(url, timeoutMs);
+}
+
 function firstValidUrl(candidates: Array<string | null | undefined>): string {
   for (const candidate of candidates) {
     if (candidate && isValidSignalingUrl(candidate)) return candidate.trim();
   }
   return DEFAULT_SIGNALING_URL;
+}
+
+function isValidIceUrl(url: string): boolean {
+  const lower = url.trim().toLowerCase();
+  return lower.startsWith('stun:') || lower.startsWith('turn:') || lower.startsWith('turns:');
 }
 
 function parseIceServerEntry(entry: unknown): IceServerLike | null {
@@ -117,8 +154,12 @@ function parseIceServerEntry(entry: unknown): IceServerLike | null {
     typeof urlsRaw === 'string'
       ? [urlsRaw]
       : Array.isArray(urlsRaw)
-        ? urlsRaw.filter((url): url is string => typeof url === 'string' && url.trim().length > 0)
+        ? urlsRaw.filter(
+            (url): url is string =>
+              typeof url === 'string' && url.trim().length > 0 && isValidIceUrl(url),
+          )
         : [];
+  if (typeof urlsRaw === 'string' && !isValidIceUrl(urlsRaw)) return null;
   if (urls.length === 0) return null;
   const server: IceServerLike = { urls };
   if (typeof record.username === 'string' && record.username.length > 0) {
