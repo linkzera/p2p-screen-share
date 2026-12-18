@@ -2,6 +2,11 @@
 
 Todas as mudanças notáveis do **Salinha P2P** estão documentadas neste arquivo.
 
+## v0.8.14
+
+- **Correção de conexão P2P/viewer web**: o desktop renova automaticamente as credenciais TURN do servidor quando a alocação é rejeitada (em vez de ficar preso ao cache), e prioriza as credenciais obtidas em runtime sobre as embutidas no build.
+- **Viewer web**: busca STUN/TURN no `/api/ice-servers` do próprio servidor de sinalização (CORS habilitado nos servidores Rust e TypeScript) e no turn-worker, descarta TURN estático antigo e mostra erro acionável quando o ICE falha.
+
 ## v0.8.13
 
 - **Viewer web (novo)**: página somente-leitura para assistir pelo navegador (mídia P2P com quem transmite), com convite por link, reconexão com backoff, pausa ao ocultar a aba e controles por transmissão (som, pausar, destacar, tela cheia); hospedada no Cloudflare Pages.
