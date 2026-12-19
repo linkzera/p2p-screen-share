@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod gst_h264;
 #[cfg(target_os = "windows")]
 mod mf_h264;
 
@@ -42,6 +44,8 @@ fn hw_accel_disabled() -> bool {
 
 enum EncoderBackend {
     OpenH264(Box<Encoder>),
+    #[cfg(target_os = "linux")]
+    GstreamerHw(gst_h264::GstH264Encoder),
     #[cfg(target_os = "windows")]
     MediaFoundation(mf_h264::MfH264Encoder),
 }
@@ -80,7 +84,27 @@ impl H264Encoder {
                 }
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        if allow_hw {
+            match gst_h264::GstH264Encoder::new(bitrate_bps, max_fps) {
+                Ok(gst_enc) => {
+                    tracing::info!(
+                        "H264Encoder usando backend de hardware GStreamer ({})",
+                        gst_enc.encoder_name()
+                    );
+                    return Ok(Self {
+                        backend: EncoderBackend::GstreamerHw(gst_enc),
+                        bitrate_bps,
+                        max_fps,
+                        pending_keyframe: false,
+                    });
+                }
+                Err(err) => {
+                    tracing::info!("H264Encoder HW indisponível ({err}); usando fallback OpenH264");
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = allow_hw;
 
         let encoder = build_encoder(bitrate_bps, max_fps)?;
@@ -97,7 +121,11 @@ impl H264Encoder {
         {
             matches!(self.backend, EncoderBackend::MediaFoundation(_))
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self.backend, EncoderBackend::GstreamerHw(_))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             false
         }
@@ -111,6 +139,12 @@ impl H264Encoder {
                     return Ok(());
                 }
                 **encoder = build_encoder(bitrate_bps, self.max_fps)?;
+                self.bitrate_bps = bitrate_bps;
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            EncoderBackend::GstreamerHw(gst_enc) => {
+                gst_enc.set_target_bitrate(bitrate_bps)?;
                 self.bitrate_bps = bitrate_bps;
                 Ok(())
             }
@@ -130,6 +164,10 @@ impl H264Encoder {
                 encoder.force_intra_frame();
                 self.pending_keyframe = false;
             }
+            #[cfg(target_os = "linux")]
+            EncoderBackend::GstreamerHw(gst_enc) => {
+                gst_enc.force_keyframe();
+            }
             #[cfg(target_os = "windows")]
             EncoderBackend::MediaFoundation(mf) => {
                 mf.force_keyframe();
@@ -142,6 +180,27 @@ impl H264Encoder {
         i420: &I420Buffer,
         timestamp_ms: u64,
     ) -> Result<Option<EncodedH264Frame>, MediaError> {
+        #[cfg(target_os = "linux")]
+        if let EncoderBackend::GstreamerHw(gst_enc) = &mut self.backend {
+            match gst_enc.encode_i420(i420, timestamp_ms) {
+                Ok(frame) => {
+                    self.pending_keyframe = false;
+                    return Ok(frame);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Falha no encoder HW GStreamer ({err}); revertendo para OpenH264"
+                    );
+                    let mut sw = build_encoder(self.bitrate_bps, self.max_fps)?;
+                    if self.pending_keyframe {
+                        sw.force_intra_frame();
+                        self.pending_keyframe = false;
+                    }
+                    self.backend = EncoderBackend::OpenH264(Box::new(sw));
+                }
+            }
+        }
+
         #[cfg(target_os = "windows")]
         if let EncoderBackend::MediaFoundation(mf) = &mut self.backend {
             match mf.encode_i420(i420, timestamp_ms) {

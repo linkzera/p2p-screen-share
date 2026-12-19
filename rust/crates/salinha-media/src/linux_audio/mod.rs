@@ -710,4 +710,27 @@ mod tests {
         assert_eq!(apps[0].app_name, "Firefox");
         assert_eq!(apps[1].app_name, "Spotify");
     }
+
+    #[test]
+    fn collects_appimage_source_using_client_metadata() {
+        let dump = r#"[
+          {"id":10,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_playback.app","media.class":"Stream/Output/Audio","client.id":20}}},
+          {"id":20,"type":"PipeWire:Interface:Client","info":{"props":{"application.name":"CoolApp","application.process.binary":"CoolApp.AppImage","application.process.id":4321}}}
+        ]"#;
+        let graph = parse_pipewire_graph(dump);
+        let apps = collect_app_sources_from_graph(&graph, 9999, |node| {
+            let candidate = ExcludedAppCandidate {
+                app_name: node.app_name.as_deref(),
+                binary: node.binary.as_deref(),
+                pid: node.pid,
+                self_pid: Some(9999),
+                ..Default::default()
+            };
+            is_echo_excluded_app(&candidate)
+        });
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].pid, 4321);
+        assert_eq!(apps[0].app_name, "CoolApp");
+        assert_eq!(apps[0].binary.as_deref(), Some("CoolApp.AppImage"));
+    }
 }

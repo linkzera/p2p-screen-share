@@ -279,6 +279,9 @@ pub fn start_capture(
                     let convert = gst::ElementFactory::make("videoconvert").build().map_err(|e| {
                         map_portal_error(PortalErrorKind::PipeWire(format!("videoconvert: {e}")))
                     })?;
+                    if convert.has_property("n-threads") {
+                        convert.set_property("n-threads", 0_u32);
+                    }
                     let rate = gst::ElementFactory::make("videorate")
                         .property("drop-only", true)
                         .property("max-rate", fps as i32)
@@ -315,11 +318,11 @@ pub fn start_capture(
                         })?;
 
                     pipeline
-                        .add_many([&src, &convert, &rate, &capsfilter, &queue, &appsink])
+                        .add_many([&src, &rate, &convert, &capsfilter, &queue, &appsink])
                         .map_err(|e| {
                             map_portal_error(PortalErrorKind::PipeWire(format!("add_many: {e}")))
                         })?;
-                    gst::Element::link_many([&src, &convert, &rate, &capsfilter, &queue, &appsink])
+                    gst::Element::link_many([&src, &rate, &convert, &capsfilter, &queue, &appsink])
                         .map_err(|e| {
                             map_portal_error(PortalErrorKind::PipeWire(format!("link_many: {e}")))
                         })?;
@@ -337,7 +340,24 @@ pub fn start_capture(
                         let buffer = sample.buffer()?;
                         let map = buffer.map_readable().ok()?;
                         let src_bytes = map.as_slice();
+                        let row_bytes = (width as usize).checked_mul(4)?;
+                        let out_len = row_bytes.checked_mul(height as usize)?;
                         let stride = src_bytes.len() / (height as usize);
+                        let timestamp_us = buffer
+                            .pts()
+                            .map(|pts| pts.useconds())
+                            .unwrap_or_else(|| started_at.elapsed().as_micros() as u64);
+
+                        if stride == row_bytes && src_bytes.len() >= out_len {
+                            let _ = frame_tx.try_send(RawRgbaFrame {
+                                width,
+                                height,
+                                timestamp_us,
+                                data: src_bytes[..out_len].to_vec(),
+                            });
+                            return Some(gst::FlowReturn::Ok.to_value());
+                        }
+
                         let mut guard = scratch.lock().ok()?;
                         if convert_frame_to_rgba(
                             src_bytes,
@@ -349,10 +369,6 @@ pub fn start_capture(
                         )
                         .is_ok()
                         {
-                            let timestamp_us = buffer
-                                .pts()
-                                .map(|pts| pts.useconds())
-                                .unwrap_or_else(|| started_at.elapsed().as_micros() as u64);
                             let _ = frame_tx.try_send(RawRgbaFrame {
                                 width,
                                 height,
